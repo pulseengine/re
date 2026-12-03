@@ -1,0 +1,132 @@
+# re
+
+A fast, lightweight character-based TUI IDE for local LLMs served by
+[llmster](http://192.168.2.27:1234) (or any OpenAI-compatible / LM Studio server).
+Chat with the model, let it edit your files through built-in tools, review every
+change as a diff — all in one terminal, no browser.
+
+Built in Rust on [ratatui](https://github.com/ratatui/ratatui). Single binary,
+no runtime dependencies beyond libc.
+
+## Build
+
+```sh
+cargo build --release   # → target/release/re
+```
+
+## Quick start
+
+```sh
+re init         # write a default config to ~/.config/re/config.toml (never overwrites)
+re probe        # check the server: lists models, shows which one re will use
+re              # launch the TUI
+```
+
+On startup `re` asks the server for its model list and pins the **loaded**
+model automatically (`[model].name = ""`). The same resolution runs before every
+turn, so loading a different model in LM Studio is picked up live.
+
+## Keymap
+
+| key | action |
+| --- | --- |
+| `enter` | send message |
+| `ctrl+j` | newline in the input (multi-line messages) |
+| `esc` | cancel generation while it is running |
+| `d` | open the next file-edit diff (only while the input is empty) |
+| `s` | settings: server, sampling params, theme, system prompt |
+| `m` | model picker — pin a model or switch back to auto-detect |
+| `?` | in-app help |
+| `pgup` / `pgdn` | scroll the transcript (auto-repins at the bottom) |
+| arrows · `home` · `end` · `backspace` · `delete` | edit the input |
+| `ctrl+q` | quit |
+
+**Settings view:** `↑`/`↓` move between fields, `←`/`→` on the theme row toggles
+dark/light, `enter` on the prompt row opens the full system-prompt editor,
+`ctrl+s` saves to `config.toml` (applies from the next turn), `esc` discards.
+Arrow keys navigate — every other character types into the field, so tokens and
+URLs containing `j` or `k` work as-is.
+
+**Diff viewer:** arrows / `pgup` / `pgdn` / `space` scroll; `esc` or `q` closes.
+
+## Tools
+
+The model can call four built-in tools (all paths resolve against the directory
+you launched `re` from):
+
+| tool | what it does |
+| --- | --- |
+| `search` | regex over workspace files, respects `.gitignore`; returns `path:line:text` matches |
+| `read` | one file with line numbers; optional `start_line` / `end_line` range |
+| `write` | create or replace an entire file |
+| `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
+
+Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
+the transcript with a `+N −M` summary; press `d` to open the full diff viewer.
+
+## MCP servers
+
+Configured MCP servers become model-callable tools named
+`mcp__<server>__<tool>`. v1 speaks **stdio only**: `re` spawns each server as a
+child process and talks JSON-RPC 2.0 with `Content-Length` framing
+(`initialize` → `tools/list` at startup, `tools/call` per invocation). If the
+child dies, calls fail fast with `mcp server <name> is down`.
+
+```toml
+[[mcp]]
+name = "fs"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/projects"]
+env = { FOO = "bar" }   # optional, added to the inherited environment
+cwd = ""                # optional; empty = re's working directory
+```
+
+## Configuration
+
+Location: `--config <path>` flag → `$RE_CONFIG` → `~/.config/re/config.toml`.
+`re config-path` prints which one is in effect. **Unknown keys are rejected** —
+typos surface as a startup error instead of being silently ignored.
+
+```toml
+[server]
+url = "http://192.168.2.27:1234"  # base URL, no /v1 suffix
+api_token = ""                    # optional; sent as Bearer when non-empty
+
+[model]
+name = ""          # empty = auto-detect the loaded model from the server
+temperature = 0.7
+top_p = 0.95
+# top_k = 20       # omit the key to stop sending it (settings UI: "off")
+max_tokens = 4096
+
+[system]
+prompt = """You are re, a terminal coding agent ..."""   # editable in-app via s → prompt row
+
+[agent]
+max_steps = 8                    # max tool round-trips per turn (1–50)
+allow_tools = ["search", "read", "write", "edit"]
+
+# [[mcp]]                        # see MCP section above
+
+[ui]
+theme = "dark"     # dark | light
+sidebar = true     # models + tools sidebar in the main view
+```
+
+## Troubleshooting
+
+- **`re probe` is your first stop.** It prints every registered model with its
+  load state and which one `re` will use. If it can't reach the server: make
+  sure llmster is running (default port `1234`) and reachable from this machine,
+  then set `[server].url` explicitly if it isn't on the default address.
+- **`no models available`** — load a model in LM Studio, or pin one with
+  `[model].name`.
+- **Config errors at startup** (unknown key, bad value) are printed to stderr;
+  fix the TOML and relaunch. `re init` never overwrites an existing file.
+- **Logs:** `~/.local/state/re/re.log` (rotates once at 2 MB). Raise verbosity
+  with `RE_LOG=debug re`.
+
+## Roadmap
+
+- HTTP/SSE MCP transport (v1 is stdio only)
+- Session persistence — transcript and conversation history across restarts

@@ -1,0 +1,740 @@
+//! Rendering for all views. All layout math is done here; state mutation happens only in
+//! the event loop, except for transcript height caching (`App::block_heights`).
+
+use std::io;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph, Widget, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::agent::NoteKind;
+
+use super::theme::Theme;
+use super::{
+    App, Block, DiffState, ModelState, PromptEditState, SETTINGS_FIELDS, SPINNER, SettingsState,
+    ToolStatus, View,
+};
+
+pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    term.draw(|f| match &app.view {
+        View::Main => draw_main(f, app),
+        View::Settings(st) => draw_settings(f, app, st),
+        View::PromptEditor(st) => draw_prompt_editor(f, app, st),
+        View::Diff(st) => draw_diff(f, app, st),
+        View::Models(st) => draw_models(f, app, st),
+        View::Help => draw_help(f, app),
+    })?;
+    Ok(())
+}
+
+/// Measure how many visual lines `lines` occupy when word-wrapped to `width`.
+/// Renders into an off-screen buffer (exact, including unicode widths).
+fn measure_lines(lines: &[Line<'static>], width: u16) -> usize {
+    if lines.is_empty() || width == 0 {
+        return 0;
+    }
+    let mut cap = (lines.len() * 2 + 4).min(512);
+    loop {
+        let area = Rect::new(0, 0, width, cap as u16);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .render(area, &mut buf);
+        // A row counts if any cell holds a non-space symbol (background paint ignored).
+        match (0..cap).rev().find(|&y| {
+            (0..width).any(|x| buf.cell((x, y as u16)).is_some_and(|c| c.symbol() != " "))
+        }) {
+            None => return 0,
+            Some(y) if y + 1 < cap => return y + 1,
+            Some(_) if cap >= 512 => return cap, // content beyond the cap; approximate
+            _ => cap = (cap * 2).min(512),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main view
+// ---------------------------------------------------------------------------
+
+fn draw_main(f: &mut Frame, app: &mut App) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+
+    let n_input_lines = app.input.lines.len().clamp(1, 5) as u16;
+    let [title_a, body_a, input_a, status_a] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(n_input_lines + 2), // borders
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    f.render_widget(Line::from(title_spans(app, &theme, title_a.width)), title_a);
+
+    // ---- body: transcript (+ optional sidebar) -----------------------------
+    let body_chunks = if app.cfg.ui.sidebar {
+        vec![Constraint::Min(10), Constraint::Length(30)]
+    } else {
+        vec![Constraint::Min(10)]
+    };
+    let body_areas = Layout::horizontal(body_chunks).split(body_a);
+    let transcript_area = body_areas[0];
+
+    // Per-block lines + height cache.
+    let mut all: Vec<Line<'static>> = Vec::new();
+    if app.block_heights.len() != app.transcript.len() {
+        app.block_heights.resize(app.transcript.len(), 0);
+    }
+    for (i, b) in app.transcript.iter().enumerate() {
+        let bl = block_lines(b, &theme);
+        // Re-measure everything while generating (blocks mutate), otherwise only on resize.
+        if app.measure_width != transcript_area.width || app.generating {
+            app.block_heights[i] = measure_lines(&bl, transcript_area.width);
+        }
+        all.extend(bl);
+        all.push(Line::default()); // separator row
+    }
+    if app.transcript.is_empty() && app.measure_width == 0 {
+        all.push(Line::from(Span::styled(
+            "ask for anything — the model can search, read and edit files in this directory",
+            theme.muted_style(),
+        )));
+    }
+
+    let total: usize = app.block_heights.iter().sum::<usize>() + app.transcript.len();
+    let visible_h = transcript_area.height as usize;
+    let max_off = total.saturating_sub(visible_h);
+    if !app.at_bottom {
+        app.scroll = app.scroll.min(max_off);
+        if app.scroll >= max_off && max_off > 0 {
+            app.at_bottom = true; // scrolled all the way down: re-pin
+        }
+    }
+    let offset = if app.at_bottom { max_off } else { app.scroll };
+
+    f.render_widget(
+        Paragraph::new(all)
+            .wrap(Wrap { trim: false })
+            .scroll((offset as u16, 0)),
+        transcript_area,
+    );
+    app.measure_width = transcript_area.width;
+
+    if app.cfg.ui.sidebar && body_areas.len() > 1 {
+        f.render_widget(Paragraph::new(sidebar_lines(app, &theme)), body_areas[1]);
+    }
+
+    // ---- input box -----------------------------------------------------------
+    let inner = Rect::new(
+        input_a.x + 1,
+        input_a.y + 1,
+        input_a.width.saturating_sub(2),
+        n_input_lines,
+    );
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(Span::styled(
+                " message · ctrl+j newline ",
+                theme.muted_style(),
+            )),
+        input_a,
+    );
+    if inner.width > 0 && inner.height > 0 {
+        let h = inner.height as usize;
+        let start = app.input.row.saturating_sub(h - 1);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for r in start..(start + h).min(app.input.lines.len()) {
+            lines.push(input_line(&app.input, r, inner.width, &theme));
+        }
+        while lines.len() < h {
+            lines.push(Line::default());
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    // ---- status bar ----------------------------------------------------------
+    let left = if app.generating {
+        "esc cancel · ctrl+q quit"
+    } else {
+        "enter send · d diff · s settings · m models · ? help"
+    };
+    let (right, right_style) = match &app.status_msg {
+        Some((msg, kind)) => {
+            let style = match kind {
+                super::MsgKind::Error => theme.base().fg(theme.error),
+                _ => theme.muted_style(),
+            };
+            (msg.clone(), style)
+        }
+        None => {
+            let model = app.active_model.as_deref().unwrap_or("no model");
+            (
+                format!("{model} · {}", app.cfg.ui.theme),
+                theme.muted_style(),
+            )
+        }
+    };
+    f.render_widget(
+        Line::from(status_spans(left, &right, right_style, status_a.width)),
+        status_a,
+    );
+
+    app.frame_count += 1;
+}
+
+fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
+    let mut spans = vec![
+        Span::styled(" re", theme.accent_style().add_modifier(Modifier::BOLD)),
+        Span::raw("  "),
+    ];
+    match &app.active_model {
+        Some(m) => spans.push(Span::styled(m.clone(), theme.base())),
+        None => spans.push(Span::styled("no model", theme.muted_style())),
+    }
+    let right = if app.generating {
+        format!("{} thinking…", SPINNER[app.frame_count % SPINNER.len()])
+    } else {
+        String::new()
+    };
+    let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (width as usize).saturating_sub(left_w + right.chars().count());
+    spans.push(Span::raw(" ".repeat(pad)));
+    if !right.is_empty() {
+        spans.push(Span::styled(right, theme.base().fg(theme.warning)));
+    }
+    spans
+}
+
+fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        left.to_string(),
+        Style::default().fg(Color::DarkGray),
+    )];
+    let pad = (width as usize).saturating_sub(left.chars().count() + right.chars().count());
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.push(Span::styled(right.to_string(), right_style));
+    spans
+}
+
+fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = vec![];
+    match b {
+        Block::User(t) => {
+            for (i, l) in t.split('\n').enumerate() {
+                if i == 0 {
+                    out.push(Line::from(vec![
+                        Span::styled(
+                            "❯ ",
+                            theme.base().fg(theme.user).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(l.to_string(), theme.base().fg(theme.user)),
+                    ]));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        format!("  {l}"),
+                        theme.base().fg(theme.user),
+                    )));
+                }
+            }
+        }
+        Block::Assistant { text } => {
+            for l in text.split('\n') {
+                out.push(Line::from(Span::styled(l.to_string(), theme.base())));
+            }
+        }
+        Block::Tool {
+            name,
+            args_preview,
+            summary,
+            status,
+            diff_stats,
+            ..
+        } => {
+            let mut head = vec![Span::styled(
+                format!("[tool] {name} "),
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            )];
+            if !args_preview.is_empty() {
+                head.push(Span::styled(args_preview.clone(), theme.muted_style()));
+            }
+            match status {
+                ToolStatus::Running => {
+                    head.push(Span::styled(" …", theme.base().fg(theme.warning)))
+                }
+                ToolStatus::Success => {
+                    head.push(Span::styled(" ✓", theme.base().fg(theme.success)));
+                    if let Some((a, d)) = diff_stats {
+                        head.push(Span::styled(
+                            format!(" (+{a} −{d})"),
+                            theme.base().fg(theme.info),
+                        ));
+                    }
+                }
+                ToolStatus::Failed => head.push(Span::styled(" ✗", theme.base().fg(theme.error))),
+            }
+            out.push(Line::from(head));
+            if !summary.is_empty() && *status != ToolStatus::Running {
+                let style = match status {
+                    ToolStatus::Success => theme.muted_style(),
+                    _ => theme.base().fg(theme.error),
+                };
+                for l in summary.split('\n').take(3) {
+                    out.push(Line::from(Span::styled(format!("  {l}"), style)));
+                }
+            }
+        }
+        Block::Note(kind, msg) => {
+            let (icon, color) = match kind {
+                NoteKind::Info => ("ℹ", theme.info),
+                _ => ("✗", theme.error),
+            };
+            out.push(Line::from(Span::styled(
+                format!("{icon} {msg}"),
+                theme.base().fg(color),
+            )));
+        }
+    }
+    out
+}
+
+fn input_line(editor: &super::Editor, r: usize, width: u16, theme: &Theme) -> Line<'static> {
+    let line = editor.lines[r].clone();
+    let is_caret_row = r == editor.row;
+    // Horizontal clip so the caret stays visible.
+    let col = if is_caret_row { editor.col } else { 0 };
+    let shift = col.saturating_sub(width as usize).saturating_sub(1);
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans = vec![];
+    for (i, ch) in chars.iter().enumerate() {
+        if i < shift {
+            continue;
+        }
+        let at_caret = is_caret_row && i == editor.col;
+        spans.push(Span::styled(
+            ch.to_string(),
+            theme.base().patch(if at_caret {
+                Modifier::REVERSED
+            } else {
+                Modifier::empty()
+            }),
+        ));
+    }
+    // Caret at end of line: a reversed space.
+    if is_caret_row && editor.col == chars.len() {
+        spans.push(Span::styled(
+            " ",
+            theme.base().add_modifier(Modifier::REVERSED),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = vec![Line::from(Span::styled(
+        "MODELS",
+        theme.accent_style().add_modifier(Modifier::BOLD),
+    ))];
+    if app.models.is_empty() {
+        out.push(Line::from(Span::styled(
+            "  (none listed)",
+            theme.muted_style(),
+        )));
+    }
+    for m in &app.models {
+        let active = app.active_model.as_deref() == Some(m.id.as_str());
+        let mark = if m.loaded { "⚡" } else { "·" };
+        let style = if active {
+            theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else if m.loaded {
+            theme.base()
+        } else {
+            theme.muted_style()
+        };
+        out.push(Line::from(vec![
+            Span::styled(format!("  {mark} "), style),
+            Span::styled(m.id.clone(), style),
+        ]));
+    }
+    out.push(Line::default());
+    out.push(Line::from(Span::styled(
+        "TOOLS",
+        theme.accent_style().add_modifier(Modifier::BOLD),
+    )));
+    out.push(Line::from(Span::styled(
+        format!("  {}", app.cfg.agent.allow_tools.join(" ")),
+        theme.base(),
+    )));
+    for (name, alive) in &app.mcp_status {
+        let dot = if *alive { "●" } else { "○" };
+        let style = if *alive {
+            theme.base().fg(theme.success)
+        } else {
+            theme.base().fg(theme.error)
+        };
+        out.push(Line::from(vec![
+            Span::styled(format!("  mcp {name} "), theme.muted_style()),
+            Span::styled(dot, style),
+        ]));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Settings view
+// ---------------------------------------------------------------------------
+
+fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    for (i, label) in SETTINGS_FIELDS.iter().enumerate() {
+        let sel = st.sel == i;
+        let marker_style = if sel {
+            theme.accent_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted_style()
+        };
+        let label_style = if sel {
+            theme.base().add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.base()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", if sel { "→" } else { "  " }), marker_style),
+            Span::styled(format!("{label:<28}"), label_style),
+            Span::styled(st.edits[i].clone(), theme.base()),
+        ]));
+    }
+    // Prompt pseudo-row.
+    let sel = st.sel == 8;
+    let preview: String = app.cfg.system.prompt.chars().take(60).collect();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", if sel { "→" } else { "  " }),
+            theme.accent_style(),
+        ),
+        Span::styled(
+            "[system] prompt",
+            if sel {
+                theme.base().add_modifier(Modifier::UNDERLINED)
+            } else {
+                theme.base()
+            },
+        ),
+        Span::styled(
+            format!(" → enter to edit · {preview}…"),
+            theme.muted_style(),
+        ),
+    ]));
+    lines.push(Line::default());
+    // Save/validate feedback lands in status_msg; the settings box covers the main
+    // status bar, so mirror it into the footer or Ctrl+S would look like a no-op.
+    let footer = match &app.status_msg {
+        Some((msg, kind)) => {
+            let style = match kind {
+                super::MsgKind::Error => theme.base().fg(theme.error),
+                _ => theme.muted_style(),
+            };
+            Line::from(vec![
+                Span::styled("ctrl+s save & apply · esc discard   ", theme.muted_style()),
+                Span::styled(msg.clone(), style),
+            ])
+        }
+        None => Line::from(Span::styled(
+            "ctrl+s save & apply · esc discard",
+            theme.muted_style(),
+        )),
+    };
+    lines.push(footer);
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" settings ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Prompt editor view
+// ---------------------------------------------------------------------------
+
+fn draw_prompt_editor(f: &mut Frame, app: &App, st: &PromptEditState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+    let inner_h = (area.height.saturating_sub(2)) as usize;
+    let start = st.editor.row.saturating_sub(inner_h / 2);
+    let mut lines: Vec<Line<'static>> = vec![];
+    for r in start..(start + inner_h).min(st.editor.lines.len()) {
+        let line = st.editor.lines[r].clone();
+        let is_caret_row = r == st.editor.row;
+        let col = if is_caret_row { st.editor.col } else { 0 };
+        let width = area.width.saturating_sub(2) as usize;
+        let shift = col.saturating_sub(width).saturating_sub(1);
+        let chars: Vec<char> = line.chars().collect();
+        let mut spans = vec![];
+        for (i, ch) in chars.iter().enumerate() {
+            if i < shift {
+                continue;
+            }
+            let at_caret = is_caret_row && i == st.editor.col;
+            spans.push(Span::styled(
+                ch.to_string(),
+                theme.base().patch(if at_caret {
+                    Modifier::REVERSED
+                } else {
+                    Modifier::empty()
+                }),
+            ));
+        }
+        if is_caret_row && st.editor.col == chars.len() {
+            spans.push(Span::styled(
+                " ",
+                theme.base().add_modifier(Modifier::REVERSED),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" system prompt — esc back to settings ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Diff viewer
+// ---------------------------------------------------------------------------
+
+fn draw_diff(f: &mut Frame, app: &App, st: &DiffState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+
+    let (title, diff_text): (String, Option<String>) = match app.transcript.get(st.block_idx) {
+        Some(Block::Tool {
+            name,
+            args_preview,
+            diff,
+            ..
+        }) => (format!("diff — {name} {args_preview}"), diff.clone()),
+        _ => ("diff".to_string(), None),
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![];
+    if let Some(d) = &diff_text {
+        for l in d.lines() {
+            let style = if l.starts_with('+') {
+                theme.base().fg(theme.success)
+            } else if l.starts_with('-') {
+                theme.base().fg(theme.error)
+            } else if l.starts_with("@@") {
+                theme.base().fg(theme.info).add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style()
+            };
+            lines.push(Line::from(Span::styled(l.to_string(), style)));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "no diff available",
+            theme.muted_style(),
+        )));
+    }
+
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_off = lines.len().saturating_sub(inner_h);
+    let offset = st.scroll.min(max_off);
+    let visible: Vec<Line<'static>> = lines.iter().skip(offset).take(inner_h).cloned().collect();
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(title)
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(visible), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Models view
+// ---------------------------------------------------------------------------
+
+fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+
+    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    if app.models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no models listed — press r to retry",
+            theme.muted_style(),
+        )));
+    }
+    for (i, m) in app.models.iter().enumerate() {
+        let sel = st.sel == i;
+        let active = app.active_model.as_deref() == Some(m.id.as_str());
+        let mark = if m.loaded { "⚡" } else { "·" };
+        let style = if active {
+            theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else if m.loaded {
+            theme.base()
+        } else {
+            theme.muted_style()
+        };
+        let ctx = m
+            .context_length
+            .map(|c| format!(" · {}k ctx", c / 1024))
+            .unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", if sel { "→" } else { "  " }),
+                theme.accent_style(),
+            ),
+            Span::styled(format!("{mark} "), style),
+            Span::styled(m.id.clone(), style),
+            Span::styled(format!(" {}{ctx}", m.display_name), theme.muted_style()),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "enter pin · a auto-detect · r refresh · esc close",
+        theme.muted_style(),
+    )));
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" models ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+// ---------------------------------------------------------------------------
+// Help view
+// ---------------------------------------------------------------------------
+
+fn draw_help(f: &mut Frame, app: &App) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+    let rows: [(&str, &str); 14] = [
+        ("enter", "send message"),
+        ("ctrl+j", "newline in input"),
+        ("esc", "cancel generation (while running)"),
+        ("d", "next file-edit diff (input must be empty)"),
+        (
+            "s",
+            "settings: server, sampling params, theme, system prompt",
+        ),
+        ("m", "model picker — pin a model or switch to auto-detect"),
+        ("?", "this help"),
+        ("ctrl+q", "quit"),
+        (
+            "pgup / pgdn",
+            "scroll transcript (auto-repins at the bottom)",
+        ),
+        ("arrows · home · end", "move caret in input"),
+        ("backspace · delete", "edit input"),
+        (
+            "settings: ctrl+s",
+            "save settings to config.toml (applies next turn)",
+        ),
+        (
+            "models: enter / a / r",
+            "pin model / auto-detect / refresh list",
+        ),
+        (
+            "diff viewer: esc or q",
+            "close; arrows/pgup/pgdn/space scroll",
+        ),
+    ];
+    let mut lines = vec![Line::default()];
+    for (k, v) in rows {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{k:<24}"),
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(v.to_string(), theme.base()),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "any key closes",
+        theme.muted_style(),
+    )));
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" help ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}

@@ -1,0 +1,307 @@
+//! Unified diffs and stats built on `similar`.
+
+use similar::{DiffOp, TextDiff};
+
+/// Map a `similar` op to concrete (old_start, old_end, new_start, new_end) line ranges.
+fn ranges(op: &DiffOp) -> (usize, usize, usize, usize) {
+    match op {
+        DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } => (*old_index, *old_index + len, *new_index, *new_index + len),
+        DiffOp::Delete {
+            old_index,
+            old_len,
+            new_index,
+        } => (*old_index, *old_index + old_len, *new_index, *new_index),
+        DiffOp::Insert {
+            old_index,
+            new_index,
+            new_len,
+        } => (*old_index, *old_index, *new_index, *new_index + new_len),
+        DiffOp::Replace {
+            old_index,
+            old_len,
+            new_index,
+            new_len,
+        } => (
+            *old_index,
+            *old_index + old_len,
+            *new_index,
+            *new_index + new_len,
+        ),
+    }
+}
+
+/// Split text into display lines. A single trailing newline is not an extra line.
+fn lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let t = if text.ends_with('\n') {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    t.split('\n').map(str::to_string).collect()
+}
+
+const CTX: usize = 3;
+
+/// One aligned line in the diff sequence.
+enum Ev {
+    /// Context line present on both sides (kept only when near a change).
+    Ctx { old_i: usize, new_i: usize },
+    /// Removed line; `new_pos` is its insertion point in the new text (for headers).
+    Del { old_i: usize, new_pos: usize },
+    /// Added line; `old_pos` is its deletion point in the old text (for headers).
+    Ins { new_i: usize, old_pos: usize },
+}
+
+impl Ev {
+    fn active(&self, kept_ctx: bool) -> bool {
+        match self {
+            Ev::Ctx { .. } => kept_ctx,
+            _ => true,
+        }
+    }
+}
+
+/// Build a unified diff (3 lines of context) between two texts.
+/// Returns an empty string when the line content is identical.
+pub fn unified_diff(old: &str, new: &str) -> String {
+    let old_l = lines(old);
+    let new_l = lines(new);
+    if old_l == new_l {
+        return String::new();
+    }
+
+    // Pass 1: aligned event sequence + per-line "kept" flags (within CTX of a change).
+    // similar 3.x from_slices takes slices of *references* to items.
+    let old_r: Vec<&str> = old_l.iter().map(String::as_str).collect();
+    let new_r: Vec<&str> = new_l.iter().map(String::as_str).collect();
+    let ops: Vec<DiffOp> = TextDiff::from_slices(&old_r, &new_r).ops().to_vec();
+    let mut old_keep = vec![false; old_l.len()];
+    let mut new_keep = vec![false; new_l.len()];
+    for op in &ops {
+        if matches!(op, DiffOp::Equal { .. }) {
+            continue; // equal segment: context only near real changes
+        }
+        let (o0, o1, n0, n1) = ranges(op);
+        for i in o0.saturating_sub(CTX)..o1 + CTX {
+            if i < old_keep.len() {
+                old_keep[i] = true;
+            }
+        }
+        for i in n0.saturating_sub(CTX)..n1 + CTX {
+            if i < new_keep.len() {
+                new_keep[i] = true;
+            }
+        }
+    }
+
+    let mut evs: Vec<Ev> = Vec::new();
+    for op in &ops {
+        let (o0, o1, n0, n1) = ranges(op);
+        match op {
+            DiffOp::Equal { .. } => {
+                for i in o0..o1 {
+                    evs.push(Ev::Ctx {
+                        old_i: i,
+                        new_i: n0 + (i - o0),
+                    });
+                }
+            }
+            DiffOp::Delete { .. } => {
+                for i in o0..o1 {
+                    evs.push(Ev::Del {
+                        old_i: i,
+                        new_pos: n0.min(new_l.len()),
+                    });
+                }
+            }
+            DiffOp::Insert { .. } => {
+                for i in n0..n1 {
+                    evs.push(Ev::Ins {
+                        new_i: i,
+                        old_pos: o0.min(old_l.len()),
+                    });
+                }
+            }
+            DiffOp::Replace { .. } => {
+                for i in o0..o1 {
+                    evs.push(Ev::Del {
+                        old_i: i,
+                        new_pos: n0.min(new_l.len()),
+                    });
+                }
+                for i in n0..n1 {
+                    evs.push(Ev::Ins {
+                        new_i: i,
+                        old_pos: o1.min(old_l.len()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Pass 2: maximal runs of active events are hunks (non-kept context = gap).
+    // No `---`/`+++` file headers: the TUI shows the path in the tool block, and
+    // header-less output keeps line-prefix parsing unambiguous.
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < evs.len() {
+        if !evs[i].active(kept_ctx_flag(&evs[i], &old_keep, &new_keep)) {
+            i += 1;
+            continue;
+        }
+        // collect the run
+        let start = i;
+        while i < evs.len() && evs[i].active(kept_ctx_flag(&evs[i], &old_keep, &new_keep)) {
+            i += 1;
+        }
+        let run = &evs[start..i];
+
+        // header positions: first real old/new index in the run (or insertion/deletion point)
+        let mut o_start: Option<usize> = None;
+        let mut n_start: Option<usize> = None;
+        let mut o_cnt = 0usize;
+        let mut n_cnt = 0usize;
+        for ev in run {
+            match ev {
+                Ev::Ctx { old_i, new_i } => {
+                    o_start.get_or_insert(*old_i);
+                    n_start.get_or_insert(*new_i);
+                    o_cnt += 1;
+                    n_cnt += 1;
+                }
+                Ev::Del { old_i, new_pos } => {
+                    o_start.get_or_insert(*old_i);
+                    // insertion point in the new text: merge as a candidate start (min)
+                    n_start = Some(n_start.map(|c| c.min(*new_pos)).unwrap_or(*new_pos));
+                }
+                Ev::Ins { new_i, old_pos } => {
+                    n_start.get_or_insert(*new_i);
+                    o_start = Some(o_start.map(|c| c.min(*old_pos)).unwrap_or(*old_pos));
+                }
+            }
+        }
+        let (o_start, n_start) = (o_start.unwrap_or(0), n_start.unwrap_or(0));
+
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            o_start.saturating_add(1),
+            o_cnt.max(1),
+            n_start.saturating_add(1),
+            n_cnt.max(1)
+        ));
+        for ev in run {
+            match ev {
+                Ev::Ctx { old_i, .. } => out.push_str(&format!(" {}\n", old_l[*old_i])),
+                Ev::Del { old_i, .. } => out.push_str(&format!("-{}\n", old_l[*old_i])),
+                Ev::Ins { new_i, .. } => out.push_str(&format!("+{}\n", new_l[*new_i])),
+            }
+        }
+    }
+    out
+}
+
+fn kept_ctx_flag(ev: &Ev, old_keep: &[bool], new_keep: &[bool]) -> bool {
+    match ev {
+        Ev::Ctx { old_i, new_i } => old_keep[*old_i] && new_keep[*new_i],
+        _ => true,
+    }
+}
+
+/// Count added/removed lines.
+pub fn diff_stats(old: &str, new: &str) -> (usize, usize) {
+    let old_l = lines(old);
+    let new_l = lines(new);
+    let old_r: Vec<&str> = old_l.iter().map(String::as_str).collect();
+    let new_r: Vec<&str> = new_l.iter().map(String::as_str).collect();
+    let (mut add, mut del) = (0usize, 0usize);
+    for op in TextDiff::from_slices(&old_r, &new_r).ops() {
+        if matches!(op, DiffOp::Equal { .. }) {
+            continue; // unchanged lines count on neither side
+        }
+        let (o0, o1, n0, n1) = ranges(op);
+        del += o1 - o0; // 0 for pure inserts
+        add += n1 - n0; // 0 for pure deletes
+    }
+    (add, del)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_produces_empty() {
+        assert_eq!(unified_diff("a\nb\n", "a\nb\n"), "");
+        let (a, d) = diff_stats("x\ny\n", "x\ny\n");
+        assert_eq!((a, d), (0, 0));
+    }
+
+    #[test]
+    fn insert_has_plus_line_and_full_context() {
+        // change at line index 4 of 7 → full 3 ctx before + 3 after
+        let d = unified_diff("1\n2\n3\n4\n5\n6\n7\n", "1\n2\n3\n4\nX\n5\n6\n7\n");
+        assert!(d.starts_with("@@"), "{d}");
+        let plus: Vec<&str> = d.lines().filter(|l| l.starts_with('+')).collect();
+        assert_eq!(plus, vec!["+X"], "{d}");
+        let ctx: Vec<&str> = d.lines().filter(|l| l.starts_with(' ')).collect();
+        assert_eq!(ctx.len(), CTX * 2, "3 lines before + 3 after: {d}");
+        let (add, del) = diff_stats("1\n2\n3\n", "1\nX\n2\n3\n");
+        assert_eq!((add, del), (1, 0));
+    }
+
+    #[test]
+    fn leading_context_present_at_hunk_start() {
+        // first change is deep in the file: hunk must still open with context lines
+        let old: String = (0..20).map(|i| format!("l{i}\n")).collect();
+        let mut v: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        v[15] = "CHANGED".into();
+        let d = unified_diff(&old, &v.join("\n"));
+        assert_eq!(d.matches("@@ -").count(), 1, "{d}");
+        // hunk body: first non-header line must be a context line ' l12'
+        let body = d
+            .lines()
+            .skip_while(|l| !l.starts_with("@@"))
+            .nth(1)
+            .unwrap();
+        assert_eq!(body, " l12", "{d}");
+    }
+
+    #[test]
+    fn replace_counts_both_sides() {
+        let d = unified_diff("one\ntwo\nthree\n", "ONE\ntwo\nthree\n");
+        assert!(d.contains("-one") && d.contains("+ONE"), "{d}");
+        let (add, del) = diff_stats("one\ntwo\nthree\n", "ONE\ntwo\nthree\n");
+        assert_eq!((add, del), (1, 1));
+    }
+
+    #[test]
+    fn far_apart_changes_yield_two_hunks() {
+        let old: String = (0..40).map(|i| format!("l{i}\n")).collect();
+        let mut v: Vec<String> = (0..40).map(|i| format!("l{i}")).collect();
+        v[2] = "CHANGED_TWO".into();
+        v[35] = "CHANGED_THIRTYFIVE".into();
+        let d = unified_diff(&old, &v.join("\n"));
+        assert_eq!(d.matches("@@ -").count(), 2, "{d}");
+    }
+
+    #[test]
+    fn pure_insert_at_eof() {
+        let d = unified_diff("a\nb\n", "a\nb\nc\n");
+        assert!(d.contains("+c"), "{d}");
+        assert!(!d.lines().any(|l| l.starts_with('-')), "{d}");
+    }
+
+    #[test]
+    fn trailing_newline_is_not_a_line() {
+        assert_eq!(lines("a\nb\n"), vec!["a", "b"]);
+        assert!(lines("").is_empty());
+        assert_eq!(unified_diff("a", "a\n"), ""); // same display lines
+    }
+}

@@ -1,0 +1,212 @@
+//! re — a fast character-based IDE for local LLMs (llmster / LM Studio).
+
+mod agent;
+mod config;
+mod diff;
+mod llmster;
+mod mcp;
+mod openai;
+mod tools;
+mod tui;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[derive(Parser)]
+#[command(
+    name = "re",
+    version,
+    about = "re — terminal IDE for local LLMs (llmster)"
+)]
+struct Cli {
+    /// Path to config file (default: $RE_CONFIG or ~/.config/re/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check connectivity to the llmster server and list models (no TUI)
+    Probe,
+    /// Create a default config file at the resolved path (and exit)
+    Init,
+    /// Show where re looks for its config
+    ConfigPath,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cli = Cli::parse();
+    init_logging();
+
+    if let Err(e) = run(cli).await {
+        eprintln!("re: error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        None => tui::run_app(cli.config).await,
+        Some(Command::Probe) => probe(cli.config).await,
+        Some(Command::Init) => {
+            let path = config::config_path(cli.config.as_deref())?;
+            init_config(&path)?;
+            println!("wrote default config to {}", path.display());
+            Ok(())
+        }
+        Some(Command::ConfigPath) => {
+            let path = config::config_path(cli.config.as_deref())?;
+            if path.exists() {
+                println!("{}", path.display());
+            } else {
+                println!(
+                    "{} (does not exist yet — `re init` creates it)",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn probe(config_override: Option<PathBuf>) -> Result<()> {
+    let path = config::config_path(config_override.as_deref())?;
+    let cfg = if path.exists() {
+        config::Config::load(&path)?
+    } else {
+        eprintln!(
+            "no config at {} — using defaults (server={})",
+            path.display(),
+            config::Config::default().server.url
+        );
+        config::Config::default()
+    };
+
+    println!("re probe — server {}", cfg.server.url);
+    let client = llmster::ServerClient::new(&cfg.server.url, &cfg.server.api_token);
+    match client.list_models().await {
+        Ok(models) => {
+            if models.is_empty() {
+                println!("server reachable; no models registered");
+            }
+            for m in &models {
+                let mark = if m.loaded { "⚡ loaded" } else { "   idle  " };
+                let ctx = m
+                    .context_length
+                    .map(|c| format!("  ctx={c}"))
+                    .unwrap_or_default();
+                let extra = if m.id == m.display_name {
+                    String::new()
+                } else {
+                    format!("  ({})", m.id)
+                };
+                println!("{mark} {}{}{}", m.display_name, ctx, extra);
+            }
+            match client.resolve_model(&cfg.model.name).await? {
+                (id, info) => {
+                    let ctx = info
+                        .and_then(|i| i.context_length)
+                        .map(|c| format!("  ctx={c}"))
+                        .unwrap_or_default();
+                    println!("\nactive model: {}{}", id, ctx);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("cannot reach server: {e:#}");
+            eprintln!(
+                "hint: make sure llmster is running (default port 1234) and reachable from this machine."
+            );
+            return Ok(()); // not an exit-code error — the point of probe is diagnostics
+        }
+    }
+    Ok(())
+}
+
+fn init_logging() {
+    let log_dir = dirs::state_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("re");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let file = log_dir.join("re.log");
+    let env = tracing_subscriber::EnvFilter::new(
+        std::env::var("RE_LOG").unwrap_or_else(|_| "re=info".into()),
+    );
+    let writer = open_log(file);
+    match tracing_subscriber::registry()
+        .with(env)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false),
+        )
+        .try_init()
+    {
+        Ok(()) => {}
+        Err(e) => eprintln!("re: cannot init logging: {e}"),
+    }
+}
+
+/// Thread-safe append-only log writer; rotates once to `.old` on open when > 2 MB.
+#[derive(Clone)]
+struct LogWriter {
+    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+fn open_log(path: PathBuf) -> LogWriter {
+    if path
+        .metadata()
+        .map(|m| m.len() > 2_000_000)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, path.with_extension("old"));
+    }
+    let f = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("re: cannot open log file {}: {e}", path.display());
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open("/tmp/re.log")
+                .expect("opening /tmp/re.log")
+        }
+    };
+    LogWriter {
+        file: std::sync::Arc::new(std::sync::Mutex::new(f)),
+    }
+}
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut g = self.file.lock().expect("log mutex poisoned");
+        g.write_all(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut g = self.file.lock().expect("log mutex poisoned");
+        g.flush()
+    }
+}
+
+/// Create the default config (never overwrites an existing file).
+fn init_config(path: &std::path::Path) -> Result<()> {
+    if path.exists() {
+        return Err(anyhow::anyhow!("{} already exists", path.display()));
+    }
+    let cfg = config::Config::default();
+    config::Config::save(path, &cfg).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}

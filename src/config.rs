@@ -1,0 +1,286 @@
+//! Configuration: single TOML file, loaded at start, editable from the TUI.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// Default llmster base URL for this deployment (user's LAN server).
+pub const DEFAULT_SERVER_URL: &str = "http://192.168.2.227:1234";
+
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are re, a terminal coding agent working inside the user's workspace. \
+Tools resolve relative paths against the app's working directory.
+
+Available tools:
+- search: regex over workspace files (respects .gitignore); returns path:line:text matches
+- read: view one file with line numbers; supports start_line/end_line ranges
+- write: create or replace an entire file
+- edit: replace an exact existing text fragment in a file (old_string must match exactly)
+MCP tools may also be available, named mcp__<server>__<tool>.
+
+Rules:
+1. Read before you modify; never invent file contents.
+2. In edit, old_string must occur exactly once unless replace_all is true. Prefer the smallest unique fragment (include a line or two of context).
+3. Keep changes minimal and consistent with surrounding code style.
+4. After changing files, say briefly what changed and why. No filler.
+5. If a tool call fails, read the error, adjust, retry once.
+6. Be concise: plain text answers, no markdown headers unless asked.";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub model: ModelConfig,
+    pub system: SystemConfig,
+    pub agent: AgentConfig,
+    pub mcp: Vec<McpServer>,
+    pub ui: UiConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            model: ModelConfig::default(),
+            system: SystemConfig::default(),
+            agent: AgentConfig::default(),
+            mcp: Vec::new(),
+            ui: UiConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Base URL of the llmster / OpenAI-compatible server (no `/v1` suffix).
+    pub url: String,
+    /// Optional bearer token sent as `Authorization: Bearer <token>`.
+    pub api_token: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_SERVER_URL.into(),
+            api_token: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    /// Model id to use. Empty = auto-detect the active model from the server at start.
+    pub name: String,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// Sampling top-k; omit the key to disable sending it.
+    /// Field-level default (None) overrides the struct Default (Some(20)), which
+    /// only applies when the whole `[model]` table is absent from a fresh config.
+    #[serde(default)]
+    pub top_k: Option<i64>,
+    pub max_tokens: u32,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            temperature: 0.2,
+            top_p: 0.95,
+            top_k: Some(20),
+            max_tokens: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemConfig {
+    pub prompt: String,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            prompt: DEFAULT_SYSTEM_PROMPT.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Maximum tool round-trips per user turn.
+    pub max_steps: usize,
+    /// Built-in tools enabled for the model (others are silently dropped).
+    pub allow_tools: Vec<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 12,
+            allow_tools: vec![
+                "search".into(),
+                "read".into(),
+                "write".into(),
+                "edit".into(),
+            ],
+        }
+    }
+}
+
+/// One stdio MCP server. See `mcp.rs` for the wire protocol.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Extra environment variables (in addition to inherited env).
+    pub env: BTreeMap<String, String>,
+    /// Optional working directory for the server process.
+    pub cwd: String,
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// `dark` or `light`.
+    pub theme: String,
+    pub sidebar: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            sidebar: true,
+        }
+    }
+}
+
+/// Resolve the config file path.
+/// Precedence: explicit flag > `$RE_CONFIG` > `$XDG_CONFIG_HOME/re/config.toml` (or `~/.config/...`).
+pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(p) = std::env::var("RE_CONFIG") {
+        if !p.is_empty() {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    match dirs::config_dir() {
+        Some(base) => Ok(base.join("re").join("config.toml")),
+        None => anyhow::bail!("cannot determine config directory (no HOME?)"),
+    }
+}
+
+impl Config {
+    /// Load from `path`; missing file yields the defaults without writing anything.
+    pub fn load(path: &Path) -> Result<Config> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| {
+                format!(
+                    "parsing config file {} (fix it or delete the file)",
+                    path.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => bail_io(path, e),
+        }
+    }
+
+    /// Serialize and replace `path` atomically (tmp file + rename).
+    pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating config directory {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(cfg)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text.as_bytes())
+            .with_context(|| format!("writing temp config {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("replacing config at {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn bail_io(path: &Path, e: std::io::Error) -> Result<Config> {
+    Err(anyhow::anyhow!(
+        "reading config file {}: {e}",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_preserves_fields() {
+        let mut c = Config::default();
+        c.server.url = "http://10.0.0.9:8080/".into();
+        c.model.temperature = 0.7;
+        c.model.top_k = None;
+        c.system.prompt = "be brief".into();
+        c.mcp.push(McpServer {
+            name: "x".into(),
+            command: "/bin/x".into(),
+            args: vec!["--fast".into()],
+            env: BTreeMap::from([("K".to_string(), "V".to_string())]),
+            cwd: String::new(),
+        });
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.server.url, c.server.url);
+        assert_eq!(back.model.temperature, 0.7);
+        assert_eq!(back.model.top_k, None);
+        assert_eq!(back.system.prompt, "be brief");
+        assert_eq!(back.mcp.len(), 1);
+        assert_eq!(back.mcp[0].args, vec!["--fast"]);
+    }
+
+    #[test]
+    fn partial_file_fills_defaults() {
+        let c: Config = toml::from_str(
+            r#"
+[server]
+url = "http://a:1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.server.url, "http://a:1");
+        assert_eq!(c.model.max_tokens, 4096);
+        assert!(!c.agent.allow_tools.is_empty());
+        assert_eq!(c.ui.theme, "dark");
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        // We own the schema; a typo'd key should be a loud error, not silently dropped.
+        let r = toml::from_str::<Config>(r#"bogus_key = 1"#);
+        assert!(
+            r.is_err(),
+            "unknown top-level keys must fail: {:?}",
+            r.err()
+        );
+    }
+}
