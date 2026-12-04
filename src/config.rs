@@ -114,8 +114,6 @@ impl Default for SystemConfig {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
-    /// Maximum tool round-trips per user turn.
-    pub max_steps: usize,
     /// Built-in tools enabled for the model (others are silently dropped).
     pub allow_tools: Vec<String>,
 }
@@ -123,7 +121,6 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_steps: 12,
             allow_tools: vec![
                 "search".into(),
                 "read".into(),

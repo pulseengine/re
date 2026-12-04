@@ -32,7 +32,7 @@ flowchart LR
     SM -- send prompt / cancel | save config | pin model --> AG
   end
   subgraph Agent task [same runtime, spawned]
-    AG[Agent loop: steps ≤ max_steps] --> OA[OpenAI streaming client]
+    AG[Agent loop: stream → tools → repeat] --> OA[OpenAI streaming client]
     AG --> REG[Tool registry]
     REG --> BUILTIN[built-ins search/read/write/edit/bash]
     REG --> MCP[MCP clients ×N]
@@ -56,7 +56,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `config.rs` | TOML schema, defaults, load/save (atomic tmp+rename), path precedence `--config > $RE_CONFIG > ~/.config/re/config.toml` |
 | `llmster.rs` | model discovery + active-model detection; server health probe |
 | `openai.rs` | `/v1/chat/completions` streaming client: SSE line parser, tool-call delta accumulation by index |
-| `agent.rs` | the loop: system+history → stream → execute tool calls → append results → repeat until stop or `max_steps` |
+| `agent.rs` | the loop: system+history → stream → execute tool calls → append results → repeat until the model stops calling tools (esc cancels) |
 | `tools/mod.rs` | registry + built-ins; output contracts (truncation caps, binary detection) |
 | `diff.rs` | `similar`-based unified diff (+context 3) and `+N −M` stats |
 | `mcp.rs` | stdio JSON-RPC 2.0 client: Content-Length framing, id-correlated requests, initialize handshake, `tools/list`, `tools/call`; dead-process detection |
@@ -80,7 +80,6 @@ max_tokens = 4096
 prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 
 [agent]
-max_steps = 12     # max tool round-trips per user turn
 allow_tools = ["search", "read", "write", "edit", "bash"]
 
 [[mcp]]            # repeatable; stdio servers only in v1

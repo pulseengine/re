@@ -43,7 +43,6 @@ pub struct TurnConfig {
     pub model: String,
     pub params: SamplingParams,
     pub system_prompt: String,
-    pub max_steps: usize,
 }
 
 pub struct Agent {
@@ -73,7 +72,7 @@ impl Agent {
 
         let mut last_usage: Option<(u64, u64)> = None;
 
-        for step in 1..=cfg.max_steps.max(1) {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 self.abort(&mut history, start_len);
                 return Ok((history, last_usage));
@@ -135,12 +134,6 @@ impl Agent {
 
             // ---- branch: tools or final text ----------------------------------
             if turn.wants_tools() {
-                if step == cfg.max_steps.max(1) {
-                    let _ = tx.send(AgentEvent::Note(
-                        NoteKind::Info,
-                        "stopped at max tool steps; last answer may be incomplete".into(),
-                    ));
-                }
                 // record the assistant message with its tool calls
                 history.push(json!({
                     "role": "assistant",
@@ -201,9 +194,6 @@ impl Agent {
             history.push(json!({ "role": "assistant", "content": turn.content }));
             return Ok((history, last_usage));
         }
-
-        self.abort(&mut history, start_len + 1);
-        Ok((history, last_usage))
     }
 
     /// Roll the conversation back to before this turn (or keep just the user message),

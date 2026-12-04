@@ -6,6 +6,7 @@ pub mod theme;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
@@ -184,7 +185,7 @@ pub enum ToolStatus {
 pub struct SettingsState {
     pub sel: usize,
     /// One text buffer per settings field (see `SETTINGS_FIELDS`), plus the prompt row.
-    pub edits: [String; 8],
+    pub edits: [String; 7],
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +251,10 @@ pub struct App {
     pub scroll: usize,
     pub at_bottom: bool,
     pub frame_count: usize,
+    /// When the current turn started; None when idle (drives tokens/sec).
+    pub turn_start: Option<Instant>,
+    /// Content tokens streamed so far in the current turn.
+    pub tokens_this_turn: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -323,6 +328,8 @@ pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
         scroll: 0,
         at_bottom: true,
         frame_count: 0,
+        turn_start: None,
+        tokens_this_turn: 0,
         cfg,
     };
 
@@ -373,6 +380,9 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
 
     loop {
         render::draw(term, app)?;
+        // Recreated each iteration: a fired Sleep cannot be re-polled.
+        let tick = tokio::time::sleep(std::time::Duration::from_millis(100));
+        tokio::pin!(tick);
         tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) if k.kind == ratatui::crossterm::event::KeyEventKind::Press => {
@@ -386,6 +396,11 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 Some(ev) => apply_agent_event(app, ev),
                 None => break, // all senders dropped — should not happen (app holds one)
             },
+            // 10 Hz redraw while a turn runs: keeps the spinner and the tok/s
+            // figure live between token events (e.g. during tool execution).
+            _ = &mut tick, if app.generating => {
+                app.frame_count += 1;
+            }
         }
     }
     Ok(())
@@ -503,7 +518,6 @@ fn open_settings(app: &mut App) {
                 None => "off".into(),
             },
             app.cfg.model.max_tokens.to_string(),
-            app.cfg.agent.max_steps.to_string(),
             app.cfg.ui.theme.clone(),
         ],
     };
@@ -553,6 +567,8 @@ async fn send_turn(app: &mut App) {
     app.cancel.store(false, Ordering::Relaxed);
     app.at_bottom = true;
     app.status_msg = None;
+    app.turn_start = Some(Instant::now());
+    app.tokens_this_turn = 0;
 
     let history = std::mem::take(&mut app.history);
     let fallback_history = history.clone(); // only used if the agent task fails structurally
@@ -568,7 +584,6 @@ async fn send_turn(app: &mut App) {
             max_tokens: app.cfg.model.max_tokens,
         },
         system_prompt: app.cfg.system.prompt.clone(),
-        max_steps: app.cfg.agent.max_steps,
     };
 
     let tx_task = tx.clone(); // run_turn owns this; the outer tx sends Finished
@@ -618,6 +633,8 @@ fn diff_counts(diff_text: &str) -> (usize, usize) {
 fn apply_agent_event(app: &mut App, ev: AgentEvent) {
     match ev {
         AgentEvent::Token(t) => {
+            // Each SSE delta is one streamed token (llmster streams per-token).
+            app.tokens_this_turn += 1;
             if let Some(Block::Assistant { text }) = app.transcript.last_mut() {
                 text.push_str(&t);
             } else {
@@ -674,6 +691,7 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         AgentEvent::Finished { usage, history } => {
             app.history = history;
             app.generating = false;
+            app.turn_start = None;
             if let Some((prompt, completion)) = usage {
                 app.status_msg = Some((
                     format!("tokens: {prompt} in / {completion} out"),
@@ -688,14 +706,13 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
 // Settings view keys + save
 // ---------------------------------------------------------------------------
 
-pub const SETTINGS_FIELDS: [&str; 8] = [
+pub const SETTINGS_FIELDS: [&str; 7] = [
     "server.url",
     "server.api_token",
     "model.temperature",
     "model.top_p",
     "model.top_k (off = none)",
     "model.max_tokens",
-    "agent.max_steps",
     "ui.theme (←/→ toggles)",
 ];
 
@@ -710,7 +727,7 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             app.view = View::Main;
             return Ok(Action::Continue);
         }
-        KeyCode::Enter if matches!(&app.view, View::Settings(s) if s.sel == 8) => {
+        KeyCode::Enter if matches!(&app.view, View::Settings(s) if s.sel == 7) => {
             let editor = Editor {
                 lines: app
                     .cfg
@@ -737,23 +754,23 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             st.sel = st.sel.saturating_sub(1);
         }
         KeyCode::Down => {
-            st.sel = (st.sel + 1).min(8); // 8 = prompt row
+            st.sel = (st.sel + 1).min(7); // 7 = prompt row
         }
-        KeyCode::Left if st.sel == 7 => {
-            st.edits[7] = if st.edits[7] == "dark" {
+        KeyCode::Left if st.sel == 6 => {
+            st.edits[6] = if st.edits[6] == "dark" {
                 "light".into()
             } else {
                 "dark".into()
             };
         }
-        KeyCode::Right if st.sel == 7 => {
-            st.edits[7] = if st.edits[7] == "dark" {
+        KeyCode::Right if st.sel == 6 => {
+            st.edits[6] = if st.edits[6] == "dark" {
                 "light".into()
             } else {
                 "dark".into()
             };
         }
-        KeyCode::Backspace if st.sel < 8 => {
+        KeyCode::Backspace if st.sel < 7 => {
             st.edits[st.sel].pop();
         }
         _ => {}
@@ -761,7 +778,7 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     // Arrows navigate; every other printable goes into the field, so values
     // containing j or k (tokens, URLs) can be typed.
     if let Some(c) = is_printable(&k) {
-        if st.sel < 8 {
+        if st.sel < 7 {
             st.edits[st.sel].push(c);
         }
     }
@@ -800,11 +817,7 @@ fn save_settings(app: &mut App) {
         Ok(v) => v,
         Err(_) => return fail("model.max_tokens", "not a number".into()),
     };
-    let max_steps: usize = match e[6].parse() {
-        Ok(v) if (1..=50).contains(&v) => v,
-        _ => return fail("agent.max_steps", "number 1–50".into()),
-    };
-    let theme = e[7].trim().to_lowercase();
+    let theme = e[6].trim().to_lowercase();
     if theme != "dark" && theme != "light" {
         return fail("ui.theme", "`dark` or `light`".into());
     }
@@ -815,7 +828,6 @@ fn save_settings(app: &mut App) {
     app.cfg.model.top_p = top_p;
     app.cfg.model.top_k = top_k;
     app.cfg.model.max_tokens = max_tokens;
-    app.cfg.agent.max_steps = max_steps;
     app.cfg.ui.theme = theme;
 
     match Config::save(&app.cfg_path, &app.cfg) {

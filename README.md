@@ -113,7 +113,6 @@ max_tokens = 4096
 prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row
 
 [agent]
-max_steps = 8                    # max tool round-trips per turn (1–50)
 allow_tools = ["search", "read", "write", "edit", "bash"]
 
 # [[mcp]]                        # see MCP section above

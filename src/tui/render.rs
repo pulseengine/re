@@ -196,7 +196,25 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             };
             (msg.clone(), style)
         }
-        None if app.generating => ("esc cancel · ctrl+q quit".to_string(), theme.muted_style()),
+        None if app.generating => {
+            let mut r = "esc cancel · ctrl+q quit".to_string();
+            // Turn-average throughput; hidden until at least one token has streamed.
+            if app.tokens_this_turn > 0 {
+                if let Some(t0) = app.turn_start {
+                    let secs = t0.elapsed().as_secs_f64();
+                    if secs >= 1.0 {
+                        r.insert_str(
+                            0,
+                            &format!(
+                                "{} tok/s · ",
+                                (app.tokens_this_turn as f64 / secs).round() as u64
+                            ),
+                        );
+                    }
+                }
+            }
+            (r, theme.muted_style())
+        }
         None => {
             let model = app.active_model.as_deref().unwrap_or("no model");
             (
@@ -468,7 +486,7 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
         ]));
     }
     // Prompt pseudo-row.
-    let sel = st.sel == 8;
+    let sel = st.sel == 7;
     let preview: String = app.cfg.system.prompt.chars().take(60).collect();
     lines.push(Line::from(vec![
         Span::styled(
