@@ -57,7 +57,7 @@ URLs containing `j` or `k` work as-is.
 
 ## Tools
 
-The model can call five built-in tools (all paths resolve against the directory
+The model can call six built-in tools (all paths resolve against the directory
 you launched `re` from):
 
 | tool | what it does |
@@ -67,6 +67,7 @@ you launched `re` from):
 | `write` | create or replace an entire file |
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 | `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
+| `web_search` | keyless web search (Bing with DuckDuckGo fallback); numbered title/url/snippet results, no API key needed |
 
 Commands run with your permissions in the launch directory — the same trust model as any
 coding agent. Disable it by removing `"bash"` from `agent.allow_tools`.
@@ -113,7 +114,7 @@ max_tokens = 4096
 prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_search"]
 
 # [[mcp]]                        # see MCP section above
 

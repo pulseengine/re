@@ -18,6 +18,7 @@ Available tools:
 - write: create or replace an entire file
 - edit: replace an exact existing text fragment in a file (old_string must match exactly)
 - bash: run a shell command in the workspace directory (Unix /bin/sh, Windows powershell.exe); returns exit code, stdout and stderr
+- web_search: search the web (Bing with DuckDuckGo fallback, no API key); returns numbered title/url/snippet results
 MCP tools may also be available, named mcp__<server>__<tool>.
 
 Rules:
@@ -137,6 +138,7 @@ impl Default for AgentConfig {
                 "write".into(),
                 "edit".into(),
                 "bash".into(),
+                "web_search".into(),
             ],
         }
     }

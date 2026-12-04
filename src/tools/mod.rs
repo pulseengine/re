@@ -19,6 +19,10 @@ const OUTPUT_CAP_CHARS: usize = 30_000; // hard cap on any tool output
 const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 const BASH_MAX_TIMEOUT_SECS: u64 = 300;
 const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global OUTPUT_CAP_CHARS
+const WEB_SEARCH_DEFAULT_RESULTS: usize = 8;
+const WEB_SEARCH_MAX_RESULTS_CAP: usize = 20;
+const WEB_SEARCH_TIMEOUT_SECS: u64 = 15;
+const WEB_SNIPPET_CAP_CHARS: usize = 300; // per-result snippet cap, before the global OUTPUT_CAP_CHARS
 
 pub struct ToolSpec {
     pub name: String,
@@ -117,6 +121,7 @@ impl Registry {
             "write" => self.sync(move || do_write(&root, &args)).await,
             "edit" => self.sync(move || do_edit(&root, &args)).await,
             "bash" => self.run_bash(&args).await,
+            "web_search" => self.run_web_search(&args).await,
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
         }
     }
@@ -210,6 +215,138 @@ impl Registry {
                     summary: bash_summary(code, &stdout, &stderr),
                 }
             }
+        }
+    }
+
+    /// Web search over keyless HTML endpoints. Async-native like bash; a fixed timeout keeps
+    /// the agent loop responsive when the network is slow or blocked. Provider chain: Bing
+    /// first (works from most networks, incl. datacenter), DuckDuckGo as fallback — both are
+    /// best-effort and can be rate-limited per IP.
+    async fn run_web_search(&self, args: &Value) -> ToolOutcome {
+        let query = match arg_str(args, "query") {
+            Ok(q) => q.to_string(),
+            Err(e) => return ToolOutcome::err(format!("{e:#}")),
+        };
+        if query.trim().is_empty() {
+            return ToolOutcome::err("query is empty");
+        }
+        let max_results = (args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(WEB_SEARCH_DEFAULT_RESULTS as u64) as usize)
+            .clamp(1, WEB_SEARCH_MAX_RESULTS_CAP);
+
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return ToolOutcome::err(format!("http client: {e}")),
+        };
+
+        let count = max_results.to_string();
+        // (name, base url, query params) per provider, tried in order
+        type Provider<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let providers: [Provider; 2] = [
+            (
+                "bing",
+                "https://www.bing.com/search",
+                &[("q", query.as_str()), ("count", count.as_str())],
+            ),
+            (
+                "duckduckgo",
+                "https://html.duckduckgo.com/html/",
+                &[("q", query.as_str())],
+            ),
+        ];
+
+        let mut blocked: Vec<String> = Vec::new();
+        for (name, base, params) in providers {
+            let resp = match client
+                .get(base)
+                // a browser-like UA; bare client UAs get challenged more often
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+                )
+                .query(params)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    blocked.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                let status = resp.status();
+                blocked.push(format!("{name}: HTTP {status}"));
+                continue;
+            }
+            let html = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    blocked.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+
+            // known bot-challenge markers → treat as blocked, not "no results"
+            let challenged = html.contains("challenge-form") || html.contains("anomaly.js");
+            let results = if name == "bing" {
+                parse_bing_results(&html)
+            } else {
+                parse_ddg_results(&html)
+            };
+            if !results.is_empty() {
+                return self.format_web_results(&query, &results, max_results);
+            }
+            if challenged {
+                blocked.push(format!("{name}: bot challenge"));
+                continue;
+            }
+            // clean 200 with zero results — a genuine "no results" from this provider
+            return ToolOutcome {
+                ok: true,
+                output: format!("no results for `{query}`"),
+                diff: None,
+                summary: "web_search: no results".into(),
+            };
+        }
+
+        ToolOutcome::err(format!(
+            "web search unavailable ({}) — retry later",
+            blocked.join("; ")
+        ))
+    }
+
+    /// Numbered title/url/snippet lines for the model, capped per snippet and globally.
+    fn format_web_results(
+        &self,
+        query: &str,
+        results: &[WebResult],
+        max_results: usize,
+    ) -> ToolOutcome {
+        let shown = results.len().min(max_results);
+        let mut out = String::new();
+        for (i, r) in results.iter().take(shown).enumerate() {
+            out.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
+            if !r.snippet.is_empty() {
+                let s: String = r.snippet.chars().take(WEB_SNIPPET_CAP_CHARS).collect();
+                out.push_str(&format!("   {s}\n"));
+            }
+        }
+        ToolOutcome {
+            ok: true,
+            output: cap(&out),
+            diff: None,
+            summary: format!(
+                "web_search: {} result{} for `{}`",
+                shown,
+                if shown == 1 { "" } else { "s" },
+                first_line_capped(query, 40)
+            ),
         }
     }
 
@@ -374,6 +511,19 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     "timeout": {"type": "integer", "minimum": 1, "maximum": BASH_MAX_TIMEOUT_SECS, "description": "Timeout in seconds. Defaults to 60; capped at 300."}
                 },
                 "required": ["command"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "web_search".into(),
+            description: "Search the web (Bing/DuckDuckGo, no API key) and return top results as numbered title/url/snippet lines. Use for current events, library docs, or anything not in the workspace. Snippets only — use bash curl to fetch a full page when needed.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_SEARCH_MAX_RESULTS_CAP}
+                },
+                "required": ["query"],
                 "additionalProperties": false
             }),
         },
@@ -605,6 +755,276 @@ fn rel(root: &Path, p: &Path) -> String {
         .unwrap_or_else(|_| p.display().to_string())
 }
 
+// ---- web_search parsing (Bing + DuckDuckGo HTML) ------------------------------
+
+#[derive(Debug)]
+struct WebResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// Parse organic results from Bing's HTML SERP (`www.bing.com/search`). Each result is an
+/// `<li class="b_algo">` block with an `<h2><a href>` title (the href is a `bing.com/ck/a`
+/// redirect carrying the real URL base64-encoded in its `u=a1…` parameter) and a snippet in
+/// the first following `<p>`. Blocks are sliced between consecutive markers so page-level
+/// junk outside results cannot leak in.
+fn parse_bing_results(html: &str) -> Vec<WebResult> {
+    let title_re =
+        Regex::new(r#"(?s)<h2[^>]*>\s*<a\b[^>]+href=["']([^"']*)["'][^>]*>(.*?)</a>"#).unwrap();
+    let p_re = Regex::new(r#"(?s)<p\b[^>]*>(.*?)</p>"#).unwrap();
+
+    // positions of result blocks
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while let Some(p) = html[i..].find("b_algo") {
+        starts.push(i + p);
+        i += p + "b_algo".len();
+    }
+
+    let mut out = Vec::new();
+    for (idx, s) in starts.iter().enumerate() {
+        // cap the block: next marker, or 20 KB if markup changed and markers vanished
+        let e = starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or_else(|| (*s).saturating_add(20_000))
+            .min(html.len());
+        let block = &html[*s..e];
+
+        let Some(m) = title_re.captures(block) else {
+            continue;
+        };
+        let url = bing_result_url(&m[1]);
+        let title = collapse_ws(&strip_tags(&m[2]));
+        if url.is_empty() || title.trim().is_empty() {
+            continue;
+        }
+        // snippet: first <p> after the title anchor (skips scripts/templates before it)
+        let after_title = m.get(0).unwrap().end();
+        let snippet = p_re
+            .captures(&block[after_title..])
+            .map(|c| collapse_ws(&strip_tags(&c[1])))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_default();
+        out.push(WebResult {
+            title,
+            url,
+            snippet,
+        });
+    }
+    out
+}
+
+/// Resolve a Bing result href to the real URL. Redirect links (`bing.com/ck/a`) carry it in
+/// `u=a1<base64url>`; anything else is used as-is, with protocol-relative fixed up.
+fn bing_result_url(href_raw: &str) -> String {
+    let href = decode_entities(href_raw.trim());
+    if let Some(qs) = href.split('?').nth(1) {
+        for pair in qs.split('&') {
+            // the real URL is base64url-encoded in `u=a1…` on redirect links
+            let url = pair
+                .strip_prefix("u=")
+                .filter(|v| v.starts_with("a1"))
+                .and_then(|v| v.strip_prefix("a1"))
+                .and_then(b64_url_decode);
+            if let Some(url) = url {
+                return url;
+            }
+        }
+    }
+    match href.strip_prefix("//") {
+        Some(rest) => format!("https://{rest}"),
+        None => href,
+    }
+}
+
+/// Decode url-safe base64 (padding optional) to a UTF-8 string.
+fn b64_url_decode(s: &str) -> Option<String> {
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    let mut out: Vec<u8> = Vec::with_capacity(s.len() * 3 / 4);
+    for c in s.chars() {
+        let v = match c {
+            'A'..='Z' => (c as u32) - ('A' as u32),
+            'a'..='z' => (c as u32) - ('a' as u32) + 26,
+            '0'..='9' => (c as u32) - ('0' as u32) + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            '=' => break, // padding: stop
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse organic results from DuckDuckGo's HTML endpoint (`html.duckduckgo.com/html/`).
+/// Each result has a `result__a` anchor whose href wraps the real URL in the `uddg` query
+/// parameter, plus an optional `result__snippet` anchor. Regex-based on purpose — no HTML
+/// parser dependency for one well-known page shape; if DDG changes its markup this degrades
+/// to "no results" rather than garbage output.
+fn parse_ddg_results(html: &str) -> Vec<WebResult> {
+    let anchor = Regex::new(r#"(?s)<a\b([^>]*)>(.*?)</a>"#).unwrap();
+    let href_re = Regex::new(r#"href=["']([^"']*)["']"#).unwrap();
+
+    // (position, url/text) for titles and snippets in document order.
+    let mut titles: Vec<(usize, String, String)> = Vec::new();
+    let mut snippets: Vec<(usize, String)> = Vec::new();
+    for m in anchor.captures_iter(html) {
+        let attrs = &m[1];
+        let text = collapse_ws(&strip_tags(&m[2]));
+        if attrs.contains("result__a") {
+            if let Some(h) = href_re.captures(attrs).map(|c| ddg_result_url(&c[1])) {
+                if !h.is_empty() && !text.trim().is_empty() {
+                    titles.push((m.get(0).unwrap().start(), h, text));
+                }
+            }
+        } else if attrs.contains("result__snippet") && !text.trim().is_empty() {
+            snippets.push((m.get(0).unwrap().start(), text));
+        }
+    }
+
+    titles
+        .iter()
+        .enumerate()
+        .map(|(i, (pos, url, title))| {
+            let next = titles.get(i + 1).map(|t| t.0).unwrap_or(usize::MAX);
+            // a snippet belongs to this result only if it sits between its title and the
+            // next one — never steal a neighbour's snippet
+            let snippet = snippets
+                .iter()
+                .find(|(p, _)| *p > *pos && *p < next)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            WebResult {
+                title: title.clone(),
+                url: url.clone(),
+                snippet,
+            }
+        })
+        .collect()
+}
+
+/// Resolve a DDG result href to the real URL. Redirect links carry it in `uddg=`
+/// (percent-encoded); anything else is used as-is, with protocol-relative fixed up.
+fn ddg_result_url(href_raw: &str) -> String {
+    let href = decode_entities(href_raw.trim());
+    if let Some(qs) = href.split('?').nth(1) {
+        for pair in qs.split('&') {
+            if let Some(v) = pair.strip_prefix("uddg=") {
+                return url_decode(v);
+            }
+        }
+    }
+    match href.strip_prefix("//") {
+        Some(rest) => format!("https://{rest}"),
+        None => href,
+    }
+}
+
+/// Percent-decode a URL-encoded query value (`+` = space, form-encoding convention).
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(h) => {
+                    out.push(h);
+                    i += 3;
+                }
+                Err(_) => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decode the HTML entities that appear in DDG markup: named basics + numeric refs.
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('&') {
+        out.push_str(&rest[..a]);
+        let tail = &rest[a + 1..];
+        if let Some(semi) = tail.find(';') {
+            if let Some(decoded) = decode_entity(&tail[..semi]) {
+                out.push_str(&decoded);
+                rest = &tail[semi + 1..];
+                continue;
+            }
+        }
+        // not an entity — keep the '&' literally and move on
+        out.push('&');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(ent: &str) -> Option<String> {
+    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    if let Some(dec) = ent.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    Some(match ent {
+        "amp" => "&".into(),
+        "lt" => "<".into(),
+        "gt" => ">".into(),
+        "quot" => "\"".into(),
+        "apos" => "'".into(),
+        "nbsp" => " ".into(),
+        _ => return None,
+    })
+}
+
+/// Drop HTML tags (no nesting in DDG anchor text) and decode entities.
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    decode_entities(&out)
+}
+
+/// Collapse runs of whitespace (newlines/indentation from the HTML source).
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +1235,120 @@ mod tests {
         let reg2 = Registry::new(dir.path.clone(), &["read".into()]);
         let o = reg2.run("bash", &json!({"command":"echo hi"})).await;
         assert!(!o.ok && o.output.contains("not enabled"), "{}", o.output);
+    }
+
+    #[test]
+    fn bing_parse_extracts_title_url_and_snippet() {
+        let html = r#"<html><body>
+      <p class="js-junk">var x = 1;</p>
+      <li class="b_algo" data-id iid=SERP.5359><link rel="stylesheet" href="https://r.bing.com/rp/x.css"/>
+        <h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;ptn=3&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3Jn&amp;ntb=1">Rust Programming Language</a></h2>
+        <div class="b_caption"><p class="b_lineclamp2">Rust is a general-purpose programming language that emphasizes performance.</p></div>
+      </li>
+      <li class="b_algo" data-id iid=SERP.5360>
+        <h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;u=a1aHR0cHM6Ly9leC5jb20vYS1iX2MrZC9l&amp;ntb=1">Second &amp; Result</a></h2>
+      </li>
+    </body></html>"#;
+        let r = parse_bing_results(html);
+        assert_eq!(r.len(), 2, "{r:?}");
+        // the redirect's u=a1<base64url> parameter decodes to the real URL
+        assert_eq!(r[0].title, "Rust Programming Language");
+        assert_eq!(r[0].url, "https://rust-lang.org");
+        assert_eq!(
+            r[0].snippet,
+            "Rust is a general-purpose programming language that emphasizes performance."
+        );
+        // url-safe alphabet round-trips; entities decoded in the title
+        assert_eq!(r[1].title, "Second & Result");
+        assert_eq!(r[1].url, "https://ex.com/a-b_c+d/e");
+        assert!(r[1].snippet.is_empty());
+    }
+
+    #[test]
+    fn b64_url_decode_handles_urlsafe_and_missing_padding() {
+        assert_eq!(
+            b64_url_decode("aHR0cHM6Ly9ydXN0LWxhbmcub3Jn").as_deref(),
+            Some("https://rust-lang.org")
+        );
+        // url-safe alphabet: - and _ stand in for + and /
+        assert_eq!(
+            b64_url_decode("aHR0cHM6Ly9leC5jb20vYS1iX2MrZC9l").as_deref(),
+            Some("https://ex.com/a-b_c+d/e")
+        );
+        // invalid character → None, not a panic
+        assert!(b64_url_decode("abc$def").is_none());
+    }
+
+    #[test]
+    fn ddg_parse_extracts_title_url_and_snippet() {
+        let html = r#"<html><body>
+      <div class="result results_links web-result">
+        <h2 class="result__title"><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2Fbooks%2Frust&amp;rut=xyz123" class='result__a'>The Rust Programming Language</a></h2>
+        <a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2Fbooks%2Frust&amp;rut=xyz124">Rust is a language empowering everyone to build reliable and efficient software.</a>
+      </div>
+      <div class="result results_links web-result">
+        <h2 class="result__title"><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%26b%3D1&amp;rut=abc" class='result__a'>Second &amp; Result</a></h2>
+      </div>
+    </body></html>"#;
+        let r = parse_ddg_results(html);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(r[0].title, "The Rust Programming Language");
+        assert_eq!(r[0].url, "https://rust-lang.org/books/rust");
+        assert_eq!(
+            r[0].snippet,
+            "Rust is a language empowering everyone to build reliable and efficient software."
+        );
+        // entities decoded in the title; the & inside the URL comes from %26, not the separator
+        assert_eq!(r[1].title, "Second & Result");
+        assert_eq!(r[1].url, "https://example.com/a&b=1");
+        // a result without its own snippet must not steal the previous one's
+        assert!(r[1].snippet.is_empty());
+    }
+
+    #[test]
+    fn ddg_parse_no_results_page_is_empty() {
+        let html =
+            r#"<html><body><div class="no-results-search">No results found</div></body></html>"#;
+        assert!(parse_ddg_results(html).is_empty());
+    }
+
+    #[test]
+    fn entity_decoder_handles_named_and_numeric_refs() {
+        assert_eq!(
+            decode_entities("a &amp; b &#x27;c&#39; &lt;d&gt;"),
+            "a & b 'c' <d>"
+        );
+        // a bare '&' without ';' stays literal
+        assert_eq!(decode_entities("5 & 6"), "5 & 6");
+    }
+
+    #[test]
+    fn url_decode_handles_percent_and_plus() {
+        assert_eq!(
+            url_decode("https%3A%2F%2Fa.com%2Fx%2By%3D1"),
+            "https://a.com/x+y=1"
+        );
+        assert_eq!(url_decode("a+b+c"), "a b c");
+    }
+
+    #[tokio::test]
+    async fn web_search_refused_when_not_allowed() {
+        let dir = tmpdir("ws");
+        let reg = Registry::new(dir.path.clone(), &["read".into()]);
+        let o = reg.run("web_search", &json!({"query":"rust"})).await;
+        assert!(!o.ok && o.output.contains("not enabled"), "{}", o.output);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network — run with `cargo test -- --ignored`"]
+    async fn web_search_live_returns_results() {
+        let dir = tmpdir("wsl");
+        let reg = Registry::new(dir.path.clone(), &["web_search".into()]);
+        let o = reg
+            .run("web_search", &json!({"query":"rust programming language"}))
+            .await;
+        assert!(o.ok, "{}", o.output);
+        assert!(o.output.contains("http"), "{}", o.output);
+        eprintln!("---- live output ----\n{}", o.output);
     }
 }

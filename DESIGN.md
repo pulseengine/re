@@ -13,7 +13,8 @@ MCP tools defined in TOML config.
 - Sub-second startup; streaming token output straight from llmster (SSE).
 - Auto-detect the *active* model: `GET /api/v1/models` → first LLM with
   `loaded_instances`; fallback to `GET /v1/models` first entry.
-- Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped).
+- Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped),
+  `web_search` (keyless web search: Bing → DuckDuckGo fallback chain).
   Every file mutation renders a unified diff (inline summary + full-screen viewer).
 - MCP servers declared in config (stdio JSON-RPC) become model-callable tools.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
@@ -80,7 +81,7 @@ max_tokens = 4096
 prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_search"]
 
 [[mcp]]            # repeatable; stdio servers only in v1
 name = "myserver"
@@ -124,6 +125,7 @@ models must cope, so caps are stated in tool descriptions.
 | `write` | `path`, `content` | creates parents; **diff against previous content when the file existed** |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
+| `web_search` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints, no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; fixed 15 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a
@@ -178,7 +180,9 @@ Keys: `Enter` send · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff 
 ## Testing strategy
 
 Unit: SSE parser (split/multi-line/`[DONE]`, tool-call delta merge incl. split ids), edit
-uniqueness semantics, diff stats, config round-trip + unknown-field tolerance (serde
-default), MCP frame codec (encode/decode/split frames).
+uniqueness semantics, diff stats, config round-trip + defaults for omitted keys
+(unknown fields are rejected via `deny_unknown_fields`), MCP frame codec
+(encode/decode/split frames), web SERP parsers (Bing redirect
+base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership).
 E2E: a local mock llmster (SSE chat completions with one scripted tool call) driven through
 the real TUI in a PTY — verify streaming render, tool execution, diff display, settings save.
