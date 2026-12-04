@@ -1,6 +1,6 @@
 //! Color palettes and style helpers for both themes.
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -54,6 +54,12 @@ impl Theme {
 
     pub fn muted_style(&self) -> Style {
         self.base().fg(self.muted)
+    }
+
+    /// Chain-of-thought: dimmer than body text, italic — the convention used by
+    /// Claude Code / Crush for reasoning blocks.
+    pub fn thinking_style(&self) -> Style {
+        self.base().fg(self.muted).add_modifier(Modifier::ITALIC)
     }
 
     pub fn accent_style(&self) -> Style {

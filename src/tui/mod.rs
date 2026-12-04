@@ -161,6 +161,10 @@ impl Editor {
 #[derive(Debug, Clone)]
 pub enum Block {
     User(String),
+    /// Model chain-of-thought (`reasoning_content`); rendered de-emphasized.
+    Thinking {
+        text: String,
+    },
     Assistant {
         text: String,
     },
@@ -646,6 +650,14 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 text.push_str(&t);
             } else {
                 app.transcript.push(Block::Assistant { text: t });
+            }
+        }
+        AgentEvent::Reasoning(t) => {
+            // Not counted in tok/s: it is chain-of-thought, not the answer.
+            if let Some(Block::Thinking { text }) = app.transcript.last_mut() {
+                text.push_str(&t);
+            } else {
+                app.transcript.push(Block::Thinking { text: t });
             }
         }
         AgentEvent::ToolStart { name, args_preview } => {

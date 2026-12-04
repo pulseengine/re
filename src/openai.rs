@@ -32,6 +32,10 @@ pub struct SamplingParams {
 #[derive(Debug)]
 pub enum ChunkEvent {
     Token(String),
+    /// A reasoning/thinking token (`delta.reasoning_content`, DeepSeek-style;
+    /// some servers use `delta.thinking`). Kept separate from content so the UI
+    /// can render it de-emphasized.
+    Reasoning(String),
     ToolCallDelta {
         index: usize,
         id: Option<String>,
@@ -49,6 +53,8 @@ pub enum ChunkEvent {
 #[derive(Debug, Default)]
 pub struct AssistantTurn {
     pub content: String,
+    /// Accumulated reasoning/thinking text (models that stream it).
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCallPart>,
     pub finish_reason: Option<String>,
     pub usage: Option<(u64, u64)>,
@@ -66,6 +72,7 @@ impl AssistantTurn {
     pub fn apply(&mut self, ev: &ChunkEvent) {
         match ev {
             ChunkEvent::Token(t) => self.content.push_str(t),
+            ChunkEvent::Reasoning(t) => self.reasoning.push_str(t),
             ChunkEvent::ToolCallDelta {
                 index,
                 id,
@@ -309,6 +316,16 @@ fn parse_chunk(data: &str) -> Result<Vec<ChunkEvent>> {
                     out.push(ChunkEvent::Token(t.to_string()));
                 }
             }
+            // Reasoning models stream the chain of thought separately. DeepSeek
+            // uses `reasoning_content`; some OpenAI-compatible servers use `thinking`.
+            let reasoning = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("thinking"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty());
+            if let Some(t) = reasoning {
+                out.push(ChunkEvent::Reasoning(t.to_string()));
+            }
             for tc in delta
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -381,6 +398,17 @@ mod tests {
         assert_eq!(turn.content, "Hello");
         assert_eq!(turn.finish_reason.as_deref(), Some("stop"));
         assert!(!turn.wants_tools());
+    }
+
+    #[test]
+    fn reasoning_content_streams_separately() {
+        let turn = feed(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"Let me "},"index":0}]}"#,
+            r#"{"choices":[{"delta":{"content":"42"},"index":0}]}"#,
+            r#"{"choices":[{"delta":{"thinking":"think"},"index":0}]}"#,
+        ]);
+        assert_eq!(turn.reasoning, "Let me think");
+        assert_eq!(turn.content, "42"); // reasoning never leaks into content
     }
 
     #[test]

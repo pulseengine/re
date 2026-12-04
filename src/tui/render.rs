@@ -4,7 +4,7 @@
 use std::io;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph, Widget, Wrap};
@@ -312,6 +312,8 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
                 }
             }
         }
+        // Chain-of-thought: dimmed italic with a left rail (see format::render_thinking).
+        Block::Thinking { text } => out.extend(super::format::render_thinking(text, theme)),
         // Assistant output follows the OUTPUT_FORMAT contract; render it as styled lines.
         Block::Assistant { text } => out.extend(super::format::render(text, theme)),
         Block::Tool {
@@ -356,14 +358,13 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
             }
         }
         Block::Note(kind, msg) => {
-            let (icon, color) = match kind {
-                NoteKind::Info => ("ℹ", theme.info),
-                _ => ("✗", theme.error),
+            let color = match kind {
+                NoteKind::Info => theme.info,
+                _ => theme.error,
             };
-            out.push(Line::from(Span::styled(
-                format!("{icon} {msg}"),
-                theme.base().fg(color),
-            )));
+            let mut note = Line::from(Span::styled(msg.clone(), theme.base().fg(color)));
+            note.alignment = Some(Alignment::Center);
+            out.push(note);
         }
     }
     out
@@ -432,10 +433,9 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         "TOOLS",
         theme.accent_style().add_modifier(Modifier::BOLD),
     )));
-    out.push(Line::from(Span::styled(
-        format!("  {}", app.cfg.agent.allow_tools.join(" ")),
-        theme.base(),
-    )));
+    for t in &app.cfg.agent.allow_tools {
+        out.push(Line::from(Span::styled(format!("  {t}"), theme.base())));
+    }
     for (name, alive) in &app.mcp_status {
         let dot = if *alive { "●" } else { "○" };
         let style = if *alive {

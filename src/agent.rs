@@ -21,6 +21,8 @@ pub enum NoteKind {
 pub enum AgentEvent {
     /// A content token from the current assistant message (for live streaming).
     Token(String),
+    /// A reasoning/thinking token — rendered de-emphasized, kept out of `content`.
+    Reasoning(String),
     ToolStart {
         name: String,
         args_preview: String,
@@ -101,8 +103,14 @@ impl Agent {
             let stream_err: Option<String> = loop {
                 match src.next_event(&cancel).await {
                     Ok(Some(ev)) => {
-                        if let ChunkEvent::Token(t) = &ev {
-                            let _ = tx.send(AgentEvent::Token(t.clone()));
+                        match &ev {
+                            ChunkEvent::Token(t) => {
+                                let _ = tx.send(AgentEvent::Token(t.clone()));
+                            }
+                            ChunkEvent::Reasoning(t) => {
+                                let _ = tx.send(AgentEvent::Reasoning(t.clone()));
+                            }
+                            _ => {}
                         }
                         turn.apply(&ev);
                     }
@@ -127,8 +135,8 @@ impl Agent {
                 // Keep any partial assistant text so it is sent on the next turn and the
                 // model can finish what it started; in-flight tool-call fragments are
                 // dropped (their JSON may be incomplete).
-                if !turn.content.is_empty() {
-                    history.push(json!({ "role": "assistant", "content": turn.content }));
+                if !turn.content.is_empty() || !turn.reasoning.is_empty() {
+                    history.push(assistant_msg(&turn, false));
                 }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                 return Ok((history, last_usage));
@@ -138,16 +146,9 @@ impl Agent {
 
             // ---- branch: tools or final text ----------------------------------
             if turn.wants_tools() {
-                // record the assistant message with its tool calls
-                history.push(json!({
-                    "role": "assistant",
-                    "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
-                    "tool_calls": turn.tool_calls.iter().map(|t| json!({
-                        "id": t.id,
-                        "type": "function",
-                        "function": { "name": t.name, "arguments": t.arguments }
-                    })).collect::<Vec<_>>(),
-                }));
+                // record the assistant message with its tool calls; reasoning is attached
+                // and carried forward for the next step (DeepSeek requires it back)
+                history.push(assistant_msg(&turn, true));
 
                 for call in &turn.tool_calls {
                     if cancel.load(Ordering::Relaxed) {
@@ -198,7 +199,7 @@ impl Agent {
             }
 
             // ---- final text ----------------------------------------------------
-            history.push(json!({ "role": "assistant", "content": turn.content }));
+            history.push(assistant_msg(&turn, false));
             return Ok((history, last_usage));
         }
     }
@@ -210,6 +211,32 @@ impl Agent {
         let keep = (start_len + 1).min(history.len());
         history.truncate(keep);
     }
+}
+
+/// Build an assistant history entry, attaching `reasoning_content` when the model streamed
+/// reasoning (required back by DeepSeek-style servers on tool-carrying requests; harmless —
+/// ignored — for others). `with_tools` adds the accumulated tool calls.
+fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
+    });
+    if !turn.reasoning.is_empty() {
+        msg["reasoning_content"] = json!(turn.reasoning);
+    }
+    if with_tools {
+        msg["tool_calls"] = json!(
+            turn.tool_calls
+                .iter()
+                .map(|t| json!({
+                    "id": t.id,
+                    "type": "function",
+                    "function": { "name": t.name, "arguments": t.arguments }
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    msg
 }
 
 fn first_line(s: &str) -> String {

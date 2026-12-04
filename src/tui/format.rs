@@ -43,6 +43,32 @@ pub fn render(md: &str, theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
+/// Render a chain-of-thought block: dimmed italic body with a `⚡ thinking` header and a
+/// left rail on every content line (the convention used by Claude Code / Crush for
+/// reasoning). Markdown is not parsed — raw text, verbatim.
+pub fn render_thinking(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let style = theme.thinking_style();
+    let mut out: Vec<Line<'static>> = vec![Line::from(vec![
+        Span::styled("⚡ ", theme.accent_style()),
+        Span::styled("thinking", style),
+    ])];
+    for raw in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if raw.trim().is_empty() {
+            out.push(Line::default());
+            continue;
+        }
+        out.push(Line::from(vec![
+            Span::styled("│ ", style),
+            Span::styled(raw.to_string(), style),
+        ]));
+    }
+    // Drop trailing blank lines.
+    while matches!(out.last(), Some(l) if l.spans.iter().all(|s| s.content.as_ref().is_empty())) {
+        out.pop();
+    }
+    out
+}
+
 /// One non-code line: optional quote prefixes, then heading / bullet / numbered / plain.
 fn line(raw: &str, theme: &Theme) -> Line<'static> {
     let trimmed = raw.trim_start();
@@ -334,5 +360,23 @@ mod tests {
     fn trailing_blank_lines_are_trimmed() {
         let lines = render("text\n\n", &dark());
         assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn thinking_block_has_header_rail_and_italic() {
+        let lines = render_thinking("step one\nstep two\n", &dark());
+        assert_eq!(lines.len(), 3); // header + 2 content lines, trailing blank trimmed
+        assert_eq!(text(&lines[0]), "⚡ thinking");
+        assert_eq!(text(&lines[1]), "│ step one");
+        let body = &lines[1].spans[1];
+        assert!(body.style.has_modifier(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn thinking_block_keeps_raw_text() {
+        // No markdown parsing: markers stay literal.
+        let lines = render_thinking("- not a bullet\n**bold**", &dark());
+        assert_eq!(text(&lines[1]), "│ - not a bullet");
+        assert_eq!(text(&lines[2]), "│ **bold**");
     }
 }
