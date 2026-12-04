@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -14,6 +16,9 @@ use crate::mcp::McpServer;
 const SEARCH_MAX_RESULTS_CAP: usize = 500;
 const READ_FILE_CAP_BYTES: u64 = 1_000_000; // skip files larger than ~1 MB in search
 const OUTPUT_CAP_CHARS: usize = 30_000; // hard cap on any tool output
+const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
+const BASH_MAX_TIMEOUT_SECS: u64 = 300;
+const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global OUTPUT_CAP_CHARS
 
 pub struct ToolSpec {
     pub name: String,
@@ -98,6 +103,11 @@ impl Registry {
         if let Some((server, mcp_tool_name)) = split_mcp_name(name) {
             return self.run_mcp(server, mcp_tool_name, args).await;
         }
+        if !self.builtin_specs.iter().any(|s| s.name == name) {
+            return ToolOutcome::err(format!(
+                "tool `{name}` is not enabled (see agent.allow_tools)"
+            ));
+        }
         // clone inputs so the blocking closure is 'static (spawn_blocking)
         let root = self.root.clone();
         let args = args.clone();
@@ -106,6 +116,7 @@ impl Registry {
             "read" => self.sync(move || do_read(&root, &args)).await,
             "write" => self.sync(move || do_write(&root, &args)).await,
             "edit" => self.sync(move || do_edit(&root, &args)).await,
+            "bash" => self.run_bash(&args).await,
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
         }
     }
@@ -125,6 +136,70 @@ impl Registry {
             },
             Ok(Err(e)) => ToolOutcome::err(format!("{e:#}")),
             Err(_) => ToolOutcome::err("tool execution failed (task join error)"),
+        }
+    }
+
+    /// Run a shell command in the workspace root. Async-native rather than spawn_blocking:
+    /// `timeout` + `kill_on_drop` manage the child process directly.
+    async fn run_bash(&self, args: &Value) -> ToolOutcome {
+        let command = match arg_str(args, "command") {
+            Ok(c) => c.to_string(),
+            Err(e) => return ToolOutcome::err(format!("{e:#}")),
+        };
+        if command.trim().is_empty() {
+            return ToolOutcome::err("command is empty");
+        }
+        let timeout_secs = args
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(BASH_DEFAULT_TIMEOUT_SECS)
+            .max(1)
+            .min(BASH_MAX_TIMEOUT_SECS);
+
+        let child = match tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(&self.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
+        };
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+            .await
+        {
+            Err(_) => ToolOutcome {
+                ok: false,
+                output: format!("error: command timed out after {}s", timeout_secs),
+                diff: None,
+                summary: format!("bash timed out ({}s)", timeout_secs),
+            },
+            Ok(Err(e)) => ToolOutcome::err(format!("shell failed: {e}")),
+            Ok(Ok(out)) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stdout = cap_stream(&String::from_utf8_lossy(&out.stdout));
+                let stderr = cap_stream(&String::from_utf8_lossy(&out.stderr));
+                let mut parts = vec![format!("exit code: {code}")];
+                if !stdout.is_empty() {
+                    parts.push(format!("stdout:\n{stdout}"));
+                }
+                if !stderr.is_empty() {
+                    parts.push(format!("stderr:\n{stderr}"));
+                }
+                if parts.len() == 1 {
+                    parts.push("(no output)".into());
+                }
+                ToolOutcome {
+                    ok: code == 0,
+                    output: cap(&parts.join("\n")),
+                    diff: None,
+                    summary: bash_summary(code, &stdout, &stderr),
+                }
+            }
         }
     }
 
@@ -165,6 +240,47 @@ fn cap(s: &str) -> String {
     } else {
         let t: String = s.chars().take(OUTPUT_CAP_CHARS).collect();
         format!("{t}\n… [output truncated at {} chars]", OUTPUT_CAP_CHARS)
+    }
+}
+
+/// Trim trailing newlines and cap one shell stream for the model.
+fn cap_stream(s: &str) -> String {
+    let t = s.trim_end_matches('\n');
+    if t.chars().count() <= BASH_STREAM_CAP_CHARS {
+        t.to_string()
+    } else {
+        let head: String = t.chars().take(BASH_STREAM_CAP_CHARS).collect();
+        format!("{head}\n… [truncated at {} chars]", BASH_STREAM_CAP_CHARS)
+    }
+}
+
+/// One-line transcript summary for a bash call.
+fn bash_summary(code: i32, stdout: &str, stderr: &str) -> String {
+    if code == 0 {
+        match first_nonempty(stdout) {
+            "" => "(no output)".into(),
+            l => first_line_capped(l, 60),
+        }
+    } else {
+        let detail = first_nonempty(stderr);
+        if detail.is_empty() {
+            format!("exit {code}")
+        } else {
+            format!("exit {code}: {}", first_line_capped(detail, 50))
+        }
+    }
+}
+
+fn first_nonempty(s: &str) -> &str {
+    s.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
+fn first_line_capped(s: &str, max_chars: usize) -> String {
+    let t: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        format!("{t}…")
+    } else {
+        t
     }
 }
 
@@ -235,6 +351,19 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     "replace_all": {"type": "boolean"}
                 },
                 "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "bash".into(),
+            description: "Run a shell command in the workspace directory via /bin/sh -c and return its exit code, stdout and stderr. Use for builds, tests, git, and anything the file tools cannot do. Commands run with your permissions; prefer non-interactive ones.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command line to execute."},
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": BASH_MAX_TIMEOUT_SECS, "description": "Timeout in seconds. Defaults to 60; capped at 300."}
+                },
+                "required": ["command"],
                 "additionalProperties": false
             }),
         },
@@ -623,5 +752,62 @@ mod tests {
 
         let o = reg.run("read", &json!({"path":"missing.txt"})).await;
         assert!(!o.ok, "expected error for missing file");
+    }
+
+    #[tokio::test]
+    async fn bash_runs_and_reports_exit_codes() {
+        let dir = tmpdir("sh");
+        std::fs::write(dir.path.join("marker.txt"), "m\n").unwrap();
+        let reg = Registry::new(dir.path.clone(), &["bash".into()]);
+
+        // success: exit code, stdout captured; cwd is the workspace root
+        let o = reg
+            .run("bash", &json!({"command":"echo hello && cat marker.txt"}))
+            .await;
+        assert!(o.ok, "{}", o.output);
+        assert!(
+            o.output.contains("exit code: 0")
+                && o.output.contains("hello")
+                && o.output.contains('m'),
+            "{}",
+            o.output
+        );
+
+        // non-zero exit is reported with stderr and marked failed
+        let o = reg
+            .run("bash", &json!({"command":"echo boom >&2; exit 3"}))
+            .await;
+        assert!(!o.ok, "{}", o.output);
+        assert!(
+            o.output.contains("exit code: 3") && o.output.contains("boom"),
+            "{}",
+            o.output
+        );
+
+        // missing argument → clean error
+        let o = reg.run("bash", &json!({})).await;
+        assert!(!o.ok && o.output.contains("command"), "{}", o.output);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_kills_and_allowlist_enforced() {
+        let dir = tmpdir("sh2");
+        let reg = Registry::new(dir.path.clone(), &["bash".into()]);
+
+        // timeout kills the child well before `sleep 5` finishes
+        let t0 = std::time::Instant::now();
+        let o = reg
+            .run("bash", &json!({"command":"sleep 5","timeout":1}))
+            .await;
+        assert!(
+            t0.elapsed().as_secs() < 4,
+            "timeout did not kill the process"
+        );
+        assert!(!o.ok && o.output.contains("timed out"), "{}", o.output);
+
+        // a tool that exists but is not in allow_tools is refused at dispatch
+        let reg2 = Registry::new(dir.path.clone(), &["read".into()]);
+        let o = reg2.run("bash", &json!({"command":"echo hi"})).await;
+        assert!(!o.ok && o.output.contains("not enabled"), "{}", o.output);
     }
 }

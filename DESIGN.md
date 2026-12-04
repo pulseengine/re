@@ -4,8 +4,8 @@ A fast, lightweight terminal (character) IDE for chatting with and delegating to
 models served by **llmster** (LM Studio's headless daemon), OpenAI-compatible.
 
 `re` = rust editor: a ratatui TUI around an agent loop that can read, search, write and
-edit files in your workspace, show diffs for every mutation, and call MCP tools defined
-in TOML config.
+edit files in your workspace, run shell commands, show diffs for every mutation, and call
+MCP tools defined in TOML config.
 
 ## Goals / non-goals
 
@@ -13,8 +13,8 @@ in TOML config.
 - Sub-second startup; streaming token output straight from llmster (SSE).
 - Auto-detect the *active* model: `GET /api/v1/models` → first LLM with
   `loaded_instances`; fallback to `GET /v1/models` first entry.
-- Built-in tools: `search`, `read`, `write`, `edit`. Every file mutation renders a
-  unified diff (inline summary + full-screen viewer).
+- Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped).
+  Every file mutation renders a unified diff (inline summary + full-screen viewer).
 - MCP servers declared in config (stdio JSON-RPC) become model-callable tools.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
   server URL/token all live in one TOML file **and** are editable from the TUI at runtime.
@@ -34,7 +34,7 @@ flowchart LR
   subgraph Agent task [same runtime, spawned]
     AG[Agent loop: steps ≤ max_steps] --> OA[OpenAI streaming client]
     AG --> REG[Tool registry]
-    REG --> BUILTIN[built-ins search/read/write/edit]
+    REG --> BUILTIN[built-ins search/read/write/edit/bash]
     REG --> MCP[MCP clients ×N]
   end
   OA -- SSE chunks --> SM
@@ -44,7 +44,9 @@ flowchart LR
 One runtime, two cooperating async tasks. The agent task never touches the terminal; it
 emits an `AgentEvent` stream (`Token`, `ToolStart/Done`, `Note`, `Finished`). Cancellation
 is a shared `AtomicBool`; Ctrl+C flips it and drops the SSE body mid-stream. File tools run
-via `spawn_blocking` so a slow search cannot stall rendering.
+via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60 s, cap
+300 s) plus `kill_on_drop`, so neither can stall rendering. Dispatch enforces
+`agent.allow_tools`: a tool that exists but is not enabled is refused at call time.
 
 ## Modules
 
@@ -79,7 +81,7 @@ prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 
 [agent]
 max_steps = 12     # max tool round-trips per user turn
-allow_tools = ["search", "read", "write", "edit"]
+allow_tools = ["search", "read", "write", "edit", "bash"]
 
 [[mcp]]            # repeatable; stdio servers only in v1
 name = "myserver"
@@ -122,6 +124,7 @@ models must cope, so caps are stated in tool descriptions.
 | `read` | `path`, `start_line?`, `end_line?` | numbered lines `   12→code`; binary detect = NUL in first 8 KB → error; 30 KB cap with note |
 | `write` | `path`, `content` | creates parents; **diff against previous content when the file existed** |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
+| `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a

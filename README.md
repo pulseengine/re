@@ -57,7 +57,7 @@ URLs containing `j` or `k` work as-is.
 
 ## Tools
 
-The model can call four built-in tools (all paths resolve against the directory
+The model can call five built-in tools (all paths resolve against the directory
 you launched `re` from):
 
 | tool | what it does |
@@ -66,6 +66,10 @@ you launched `re` from):
 | `read` | one file with line numbers; optional `start_line` / `end_line` range |
 | `write` | create or replace an entire file |
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
+| `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
+
+Commands run with your permissions in the launch directory — the same trust model as any
+coding agent. Disable it by removing `"bash"` from `agent.allow_tools`.
 
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
@@ -110,7 +114,7 @@ prompt = """You are re, a terminal coding agent ..."""   # editable in-app via c
 
 [agent]
 max_steps = 8                    # max tool round-trips per turn (1–50)
-allow_tools = ["search", "read", "write", "edit"]
+allow_tools = ["search", "read", "write", "edit", "bash"]
 
 # [[mcp]]                        # see MCP section above
 

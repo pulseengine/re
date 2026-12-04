@@ -17,6 +17,7 @@ Available tools:
 - read: view one file with line numbers; supports start_line/end_line ranges
 - write: create or replace an entire file
 - edit: replace an exact existing text fragment in a file (old_string must match exactly)
+- bash: run a shell command in the workspace directory (/bin/sh -c); returns exit code, stdout and stderr
 MCP tools may also be available, named mcp__<server>__<tool>.
 
 Rules:
@@ -128,6 +129,7 @@ impl Default for AgentConfig {
                 "read".into(),
                 "write".into(),
                 "edit".into(),
+                "bash".into(),
             ],
         }
     }
