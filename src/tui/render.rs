@@ -14,8 +14,8 @@ use crate::agent::NoteKind;
 
 use super::theme::Theme;
 use super::{
-    App, Block, DiffState, ModelState, PromptEditState, SETTINGS_FIELDS, SPINNER, SettingsState,
-    ToolStatus, View,
+    App, Block, DiffState, ModelState, PromptEditState, SessionState, SETTINGS_FIELDS, SPINNER,
+    SettingsState, ToolStatus, View, INPUT_FOLD_COLS, caret_seg, segs,
 };
 
 pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -25,6 +25,7 @@ pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         View::PromptEditor(st) => draw_prompt_editor(f, app, st),
         View::Diff(st) => draw_diff(f, app, st),
         View::Models(st) => draw_models(f, app, st),
+        View::Sessions(st) => draw_sessions(f, app, st),
         View::Help => draw_help(f, app),
     })?;
     Ok(())
@@ -66,7 +67,22 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     }
     let area = f.area();
 
-    let n_input_lines = app.input.lines.len().clamp(1, 5) as u16;
+    // Input lines are soft-wrapped at min(INPUT_FOLD_COLS, terminal width) so long
+    // messages stay readable; the sent text is never modified. The renderer records
+    // the fold width for Up/Down visual-row navigation (like `measure_width`).
+    let fold_w = ((area.width.saturating_sub(2)) as usize).min(INPUT_FOLD_COLS);
+    app.fold_width = if area.width >= 4 { fold_w.max(1) } else { 0 };
+    let total_visual: usize = app
+        .input
+        .lines
+        .iter()
+        .map(|l| segs(l.chars().count(), fold_w.max(1)))
+        .sum();
+    let n_input_lines = if area.width >= 4 {
+        total_visual.clamp(1, 5) as u16
+    } else {
+        1
+    };
     let [title_a, body_a, input_a, status_a] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -149,10 +165,21 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     );
     if inner.width > 0 && inner.height > 0 {
         let h = inner.height as usize;
-        let start = app.input.row.saturating_sub(h - 1);
+        let w = (inner.width as usize).clamp(1, INPUT_FOLD_COLS);
+        // A window of `h` visual rows around the caret's visual row.
+        let start = app.input.visual_row(w).saturating_sub(h - 1);
         let mut lines: Vec<Line<'static>> = Vec::new();
-        for r in start..(start + h).min(app.input.lines.len()) {
-            lines.push(input_line(&app.input, r, inner.width, &theme));
+        let mut v = 0usize;
+        for (r, l) in app.input.lines.iter().enumerate() {
+            let len = l.chars().count();
+            let s = segs(len, w);
+            for k in 0..s {
+                if lines.len() < h && v >= start {
+                    let is_caret_seg = r == app.input.row && caret_seg(app.input.col, len, w) == k;
+                    lines.push(input_segment_line(l, k * w, w, is_caret_seg, app.input.col, &theme));
+                }
+                v += 1;
+            }
         }
         while lines.len() < h {
             lines.push(Line::default());
@@ -186,7 +213,8 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        "enter send · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help".to_string()
+        "enter send · ctrl+o sessions · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help"
+            .to_string()
     };
     let (right, right_style) = match &app.status_msg {
         Some((msg, kind)) => {
@@ -237,6 +265,11 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
     match &app.active_model {
         Some(m) => spans.push(Span::styled(m.clone(), theme.base())),
         None => spans.push(Span::styled("no model", theme.muted_style())),
+    }
+    // Which session is being written to (short id; full ids in the ctrl+o picker).
+    if let Some(s) = &app.session {
+        let short: String = s.meta.id.chars().take(8).collect();
+        spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
     let right = if app.generating {
         format!("{} thinking…", SPINNER[app.frame_count % SPINNER.len()])
@@ -370,19 +403,24 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-fn input_line(editor: &super::Editor, r: usize, width: u16, theme: &Theme) -> Line<'static> {
-    let line = editor.lines[r].clone();
-    let is_caret_row = r == editor.row;
-    // Horizontal clip so the caret stays visible.
-    let col = if is_caret_row { editor.col } else { 0 };
-    let shift = col.saturating_sub(width as usize).saturating_sub(1);
+/// One visual row of the input: a `fold_w`-char segment of logical line `line`. The caret
+/// (at absolute column `caret_col`) is highlighted when it falls in this segment.
+fn input_segment_line(
+    line: &str,
+    seg_start: usize,
+    fold_w: usize,
+    is_caret_seg: bool,
+    caret_col: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let w = fold_w.max(1);
+    let lo = seg_start.min(len);
+    let hi = (seg_start + w).min(len);
     let mut spans = vec![];
-    for (i, ch) in chars.iter().enumerate() {
-        if i < shift {
-            continue;
-        }
-        let at_caret = is_caret_row && i == editor.col;
+    for (i, ch) in chars.iter().enumerate().skip(lo).take(hi - lo) {
+        let at_caret = is_caret_seg && i == caret_col;
         spans.push(Span::styled(
             ch.to_string(),
             theme.base().patch(if at_caret {
@@ -392,8 +430,8 @@ fn input_line(editor: &super::Editor, r: usize, width: u16, theme: &Theme) -> Li
             }),
         ));
     }
-    // Caret at end of line: a reversed space.
-    if is_caret_row && editor.col == chars.len() {
+    // Caret at the end of this segment: a reversed space.
+    if is_caret_seg && caret_col >= hi {
         spans.push(Span::styled(
             " ",
             theme.base().add_modifier(Modifier::REVERSED),
@@ -730,6 +768,98 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
 }
 
 // ---------------------------------------------------------------------------
+// Sessions view
+// ---------------------------------------------------------------------------
+
+fn draw_sessions(f: &mut Frame, app: &App, st: &SessionState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+
+    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    if st.list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no sessions for this directory yet — they appear after the first completed turn",
+            theme.muted_style(),
+        )));
+    }
+    let now = crate::session::now_ms();
+    for (i, info) in st.list.iter().enumerate() {
+        let sel = st.sel == i;
+        let active = app
+            .session
+            .as_ref()
+            .is_some_and(|s| s.meta.id == info.meta.id);
+        let marker_style = if sel {
+            theme.accent_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted_style()
+        };
+        let base = if active {
+            theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            theme.base()
+        };
+        let short_id: String = info.meta.id.chars().take(12).collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", if sel { "→" } else { "  " }), marker_style),
+            Span::styled(
+                format!("{:<9}", crate::session::format_age(info.updated_ms, now)),
+                theme.muted_style(),
+            ),
+            Span::styled(format!("s:{short_id}"), base),
+            if active {
+                Span::styled("  ● current", base)
+            } else {
+                Span::raw("")
+            },
+            Span::styled(
+                format!("  {} ", info.meta.model),
+                theme.muted_style(),
+            ),
+            Span::styled(format!("“{}”", info.title), base),
+            Span::styled(format!("  ({} msgs)", info.msg_count), theme.muted_style()),
+        ]));
+    }
+    lines.push(Line::default());
+    let footer = match st.pending_delete {
+        Some(i) if st.list.get(i).is_some() => Line::from(vec![
+            Span::styled(
+                "enter resume · d delete (twice) · n new · r refresh · esc close   ",
+                theme.muted_style(),
+            ),
+            Span::styled(
+                format!("press d again to delete {}", st.list[i].meta.id),
+                theme.base().fg(theme.error).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        _ => Line::from(Span::styled(
+            "enter resume · d delete (twice) · n new · r refresh · esc close",
+            theme.muted_style(),
+        )),
+    };
+    lines.push(footer);
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(format!(" sessions — {} ", app.root.display()))
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+// ---------------------------------------------------------------------------
 // Help view
 // ---------------------------------------------------------------------------
 
@@ -739,7 +869,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 14] = [
+    let rows: [(&str, &str); 15] = [
         ("enter", "send message"),
         ("ctrl+j", "newline in input"),
         ("esc", "cancel generation (while running)"),
@@ -752,6 +882,7 @@ fn draw_help(f: &mut Frame, app: &App) {
             "ctrl+l",
             "model picker — pin a model or switch to auto-detect",
         ),
+        ("ctrl+o", "sessions: resume / new / delete"),
         ("ctrl+h", "this help"),
         ("ctrl+q", "quit"),
         (

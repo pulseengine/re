@@ -6,6 +6,7 @@ mod diff;
 mod llmster;
 mod mcp;
 mod openai;
+mod session;
 mod tools;
 mod tui;
 
@@ -27,6 +28,10 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
+    /// Start a fresh session instead of resuming the most recent one for this directory
+    #[arg(long)]
+    new: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -39,6 +44,11 @@ enum Command {
     Init,
     /// Show where re looks for its config
     ConfigPath,
+    /// List sessions for this directory; `--rm <id>` deletes one
+    Sessions {
+        #[arg(long)]
+        rm: Option<String>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -53,9 +63,11 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    let new_session = cli.new;
     match cli.command {
-        None => tui::run_app(cli.config).await,
+        None => tui::run_app(cli.config, new_session).await,
         Some(Command::Probe) => probe(cli.config).await,
+        Some(Command::Sessions { rm }) => sessions_cli(rm),
         Some(Command::Init) => {
             let path = config::config_path(cli.config.as_deref())?;
             init_config(&path)?;
@@ -126,6 +138,47 @@ async fn probe(config_override: Option<PathBuf>) -> Result<()> {
                 "hint: make sure llmster is running (default port 1234) and reachable from this machine."
             );
             return Ok(()); // not an exit-code error — the point of probe is diagnostics
+        }
+    }
+    Ok(())
+}
+
+/// `re sessions` — list the sessions for this directory, or delete one with `--rm <id>`.
+fn sessions_cli(rm: Option<String>) -> Result<()> {
+    let cwd = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .to_string();
+    match session::Store::open() {
+        None => println!("no sessions (cannot determine the state directory)"),
+        Some(store) => {
+            if let Some(id) = rm {
+                store.delete(&id)?;
+                println!("deleted session {id}");
+                return Ok(());
+            }
+            let list = store.list(&cwd);
+            if list.is_empty() {
+                println!("no sessions for {cwd}");
+                return Ok(());
+            }
+            println!(
+                "{} session(s) for {} (most recent first):",
+                list.len(),
+                cwd
+            );
+            let now = session::now_ms();
+            for info in &list {
+                println!(
+                    "  {}  {:<9}  s:{}  {}  “{}”  ({} msgs)",
+                    session::format_utc_ms(info.meta.created_ms),
+                    session::format_age(info.updated_ms, now),
+                    info.meta.id,
+                    info.meta.model,
+                    info.title,
+                    info.msg_count,
+                );
+            }
         }
     }
     Ok(())

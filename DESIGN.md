@@ -20,8 +20,8 @@ MCP tools defined in TOML config.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
   server URL/token all live in one TOML file **and** are editable from the TUI at runtime.
 
-**Non-goals (v1)**: multi-session persistence, HTTP/SSE MCP transport, image/vision
-input, remote editors, model management actions (load/unload) — listed as roadmap.
+**Non-goals (v1)**: HTTP/SSE MCP transport, image/vision input, remote editors, model
+management actions (load/unload) — listed as roadmap.
 
 ## Architecture
 
@@ -53,7 +53,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 
 | file | responsibility |
 |---|---|
-| `main.rs` | clap CLI: `re` (chat, default), `re probe`, `re init`, `re config path`; tracing → `$XDG_STATE_HOME/re/re.log` |
+| `main.rs` | clap CLI: `re` (chat, default; `--new` skips auto-resume), `re probe`, `re init`, `re config path`, `re sessions [--rm <id>]`; tracing → `$XDG_STATE_HOME/re/re.log` |
 | `config.rs` | TOML schema, defaults, load/save (atomic tmp+rename), path precedence `--config > $RE_CONFIG > ~/.config/re/config.toml` |
 | `llmster.rs` | model discovery + active-model detection; server health probe |
 | `openai.rs` | `/v1/chat/completions` streaming client: SSE line parser, tool-call delta accumulation by index |
@@ -61,7 +61,8 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `tools/mod.rs` | registry + built-ins; output contracts (truncation caps, binary detection) |
 | `diff.rs` | `similar`-based unified diff (+context 3) and `+N −M` stats |
 | `mcp.rs` | stdio JSON-RPC 2.0 client: Content-Length framing, id-correlated requests, initialize handshake, `tools/list`, `tools/call`; dead-process detection |
-| `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, help), line-based renderer for model output (the `OUTPUT_FORMAT` contract appended to every system prompt), theme (dark/light) |
+| `session.rs` | session store + persistence: JSONL files under `$XDG_STATE_HOME/re/sessions/`, pid-file locking with stale reclamation, append-or-atomic-rewrite sync, torn-line tolerance on load |
+| `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, sessions picker, help), line-based renderer for model output (the `OUTPUT_FORMAT` contract appended to every system prompt), theme (dark/light) |
 
 ## Config schema (`~/.config/re/config.toml`)
 
@@ -89,6 +90,9 @@ command = "/usr/local/bin/mcpsrv"
 args = []
 env = {}
 cwd = ""           # optional working directory for the server process
+
+[session]
+auto_resume = true   # resume the most recent session for this cwd on start
 
 [ui]
 theme = "dark"     # dark | light
@@ -141,6 +145,33 @@ pending-id map of oneshots; server notifications are logged, not acted on. If th
 the client marks itself dead: configured tools remain listed (with an error note in the
 sidebar) but calls fail fast with `mcp server <name> is down`.
 
+## Sessions
+
+Conversations persist per working directory so a disconnected or killed run loses nothing:
+the next start resumes the most recent session for that cwd (unless `--new` or
+`[session].auto_resume = false`).
+
+- **Storage**: one JSONL file per session at `$XDG_STATE_HOME/re/sessions/<id>.jsonl`.
+  Line 1 is a meta record (`v`, `t:"meta"`, id, created_ms, cwd, model); every later line
+  wraps one protocol message as `{v:1, t:"msg", m:<message>}`. Ids are
+  `<millis>-<nanos^pid-hex>` — sortable and collision-proof in practice.
+- **Sync point**: the file is written only at turn boundaries (`AgentEvent::Finished`),
+  mirroring `app.history`. The agent rolls back history on failed/cancelled turns, so a
+  persisted file always contains a protocol-consistent conversation the server would
+  accept — even if the process dies mid-turn. Sync appends new messages or atomically
+  rewrites (tmp + rename) when the tail shrank; no-op when already in sync.
+- **Crash safety**: load tolerates a torn final line (dropped); any other parse failure
+  skips the file rather than crashing startup.
+- **Locking**: `<id>.lock` holds the owning pid. `try_lock` refuses only *live* foreign
+  pids, reclaims stale ones (crash), and is re-entrant for its owner. A second `re` in the
+  same directory starts fresh instead of double-writing one file; the lock is removed on
+  clean exit.
+- **Resume**: startup loads the most recent non-empty session for the cwd, replays it into
+  the transcript (display state — tool status, summaries — is *derived* from the messages
+  via the `error:` prefix convention, never stored), and takes its lock. The title bar
+  shows a short session id; `ctrl+o` opens the picker (resume / new / delete-with-confirmation
+  / refresh). `re sessions [--rm <id>]` does the same from the shell.
+
 ## TUI state machine
 
 ```mermaid
@@ -148,6 +179,7 @@ stateDiagram-v2
   Main --> Settings : ctrl+s
   Main --> DiffViewer : ctrl+d (cycles diffs)
   Main --> Models : ctrl+l
+  Main --> Sessions : ctrl+o
   Main --> Help : ctrl+h
   Main --> Generating : Enter (non-empty input)
   Generating --> Main : Finished / Esc cancel
@@ -157,13 +189,15 @@ stateDiagram-v2
 ```
 
 Layout: title bar · transcript (scrollable, word-wrapped; tool blocks show status + diff
-summary) · input box (multiline: `Ctrl+J` newline, `Enter` send) · status line with key
-hints. Right sidebar (toggle with `ui.sidebar`) lists models (⚡ = loaded/active) and tools
-(built-in + per-MCP-server counts). During generation the title bar shows a spinner; input
-is locked; `Esc` cancels.
+summary) · input box (multiline: `Ctrl+J` newline, `Enter` send; long lines soft-wrap at
+100 columns — or the terminal width when narrower — and Up/Down navigate *visual* rows so
+the caret stays reachable) · status line with key hints. Right sidebar (toggle with
+`ui.sidebar`) lists models (⚡ = loaded/active) and tools (built-in + per-MCP-server
+counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
 
 Keys: `Enter` send · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
-`s` settings · `m` models (Enter pins model, `a` back to auto) · `?` help · `Ctrl+Q` quit.
+`s` settings · `m` models (Enter pins model, `a` back to auto) · `o` sessions picker ·
+`?` help · `Ctrl+Q` quit.
 
 ## Error handling
 
@@ -183,6 +217,13 @@ Unit: SSE parser (split/multi-line/`[DONE]`, tool-call delta merge incl. split i
 uniqueness semantics, diff stats, config round-trip + defaults for omitted keys
 (unknown fields are rejected via `deny_unknown_fields`), MCP frame codec
 (encode/decode/split frames), web SERP parsers (Bing redirect
-base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership).
+base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership), session
+store (append vs. rewrite sync, torn-line tolerance, per-cwd listing order, lock
+reclamation of dead pids, id uniqueness) and transcript replay from persisted history
+(tool status/summary derivation, dangling-call marking). Input folding is unit-tested at
+the editor level (`segs`/`caret_seg`/`visual_row`, offset-preserving up/down round trips).
 E2E: a local mock llmster (SSE chat completions with one scripted tool call) driven through
 the real TUI in a PTY — verify streaming render, tool execution, diff display, settings save.
+Session behavior is smoke-tested the same way (pyte screen assertions): auto-resume replay,
+`ctrl+o` picker rows/footer, `--new` suppression, 100-column input folding, and that a
+second instance skips a locked session until the first exits cleanly.

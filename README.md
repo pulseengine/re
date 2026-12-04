@@ -34,6 +34,28 @@ On startup `re` asks the server for its model list and pins the **loaded**
 model automatically (`[model].name = ""`). The same resolution runs before every
 turn, so loading a different model in LM Studio is picked up live.
 
+## Sessions
+
+Conversations are saved per working directory after every completed turn, under
+`~/.local/state/re/sessions/`. Relaunching `re` in the same directory resumes the
+most recent session automatically — a disconnected or killed run loses nothing.
+
+```sh
+re --new            # start fresh instead of resuming
+re sessions         # list this directory's sessions (age, model, first message)
+re sessions --rm <id>   # delete one
+```
+
+Inside the TUI, `ctrl+o` opens the same picker: `enter` resumes, `n` starts a new
+session, `d` deletes (press twice to confirm), `r` refreshes. The title bar shows
+the short id of the session being written to. A second `re` in the same directory
+starts fresh rather than double-writing an open session; crashed instances are
+detected via pid locks and reclaimed automatically.
+
+Long input lines wrap at 100 columns (or your terminal width when narrower) so
+messages stay readable — the text you send is never modified, and `↑`/`↓` move by
+visual row so the caret stays reachable on wrapped lines.
+
 ## Keymap
 
 | key | action |
@@ -44,9 +66,10 @@ turn, so loading a different model in LM Studio is picked up live.
 | `ctrl+d` | open the next file-edit diff (cycles through them) |
 | `ctrl+s` | settings: server, sampling params, theme, system prompt |
 | `ctrl+l` | model picker — pin a model or switch back to auto-detect |
+| `ctrl+o` | sessions: resume another, start new (`n`), delete (`d`, twice) |
 | `ctrl+h` | in-app help |
 | `pgup` / `pgdn` | scroll the transcript (auto-repins at the bottom) |
-| arrows · `home` · `end` · `backspace` · `delete` | edit the input |
+| arrows · `home` · `end` · `backspace` · `delete` | edit the input (`↑`/`↓` follow wrapped lines) |
 | `ctrl+q` | quit |
 
 View switching is on Ctrl combos only, so plain typing is never intercepted —
@@ -126,6 +149,10 @@ allow_tools = ["search", "read", "write", "edit", "bash", "web_search"]
 
 # [[mcp]]                        # see MCP section above
 
+[session]
+auto_resume = true   # resume this directory's most recent session on start
+                     # (re --new always starts fresh, regardless)
+
 [ui]
 theme = "dark"     # dark | light
 sidebar = true     # models + tools sidebar in the main view
@@ -147,4 +174,3 @@ sidebar = true     # models + tools sidebar in the main view
 ## Roadmap
 
 - HTTP/SSE MCP transport (v1 is stdio only)
-- Session persistence — transcript and conversation history across restarts

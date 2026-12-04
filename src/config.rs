@@ -48,6 +48,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub mcp: Vec<McpServer>,
     pub ui: UiConfig,
+    pub session: SessionConfig,
 }
 
 impl Default for Config {
@@ -59,6 +60,23 @@ impl Default for Config {
             agent: AgentConfig::default(),
             mcp: Vec::new(),
             ui: UiConfig::default(),
+            session: SessionConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Resume the most recent session for this directory on start (instead of a fresh
+    /// chat). `re --new` always starts fresh regardless.
+    pub auto_resume: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            auto_resume: true,
         }
     }
 }
@@ -267,6 +285,17 @@ mod tests {
         assert_eq!(back.system.prompt, "be brief");
         assert_eq!(back.mcp.len(), 1);
         assert_eq!(back.mcp[0].args, vec!["--fast"]);
+        c.session.auto_resume = false;
+        let text2 = toml::to_string_pretty(&c).unwrap();
+        let back2: Config = toml::from_str(&text2).unwrap();
+        assert!(!back2.session.auto_resume);
+    }
+
+    #[test]
+    fn session_defaults_to_auto_resume() {
+        // Old configs without a [session] table must still parse.
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
+        assert!(c.session.auto_resume);
     }
 
     #[test]

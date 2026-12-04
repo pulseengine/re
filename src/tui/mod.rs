@@ -20,9 +20,14 @@ use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
 use crate::config::{self, Config};
 use crate::llmster::{ModelInfo, ServerClient};
 use crate::openai::{LlmClient, SamplingParams};
+use crate::session;
 use crate::tools::Registry;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Input lines are soft-wrapped (display only — the sent text is untouched) at this
+/// many characters, or at the terminal width when it is narrower.
+pub(crate) const INPUT_FOLD_COLS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Multi-line text editor (logical lines + row/col caret, no wrapping)
@@ -152,6 +157,92 @@ impl Editor {
     pub fn end(&mut self) {
         self.col = self.line_len(self.row);
     }
+
+    /// Visual row of the caret when lines are folded at `w` chars (0 = no folding).
+    pub fn visual_row(&self, w: usize) -> usize {
+        if w == 0 {
+            return self.row;
+        }
+        let mut v = 0usize;
+        for (i, l) in self.lines.iter().enumerate() {
+            if i == self.row {
+                return v + caret_seg(self.col, l.chars().count(), w);
+            }
+            v += segs(l.chars().count(), w);
+        }
+        v
+    }
+
+    /// Up/Down across *visual* rows when folding at `w` (0 = plain logical-line moves).
+    /// The offset within the current segment is preserved, so up/down round-trips are
+    /// stable.
+    pub fn move_up_folded(&mut self, w: usize) {
+        if w == 0 {
+            self.move_up();
+            return;
+        }
+        let cur = self.visual_row(w);
+        if cur == 0 {
+            return;
+        }
+        let len = self.lines[self.row].chars().count();
+        let off = self.col - caret_seg(self.col, len, w) * w;
+        self.goto_visual(cur - 1, w, off);
+    }
+
+    pub fn move_down_folded(&mut self, w: usize) {
+        if w == 0 {
+            self.move_down();
+            return;
+        }
+        let total: usize = self.lines.iter().map(|l| segs(l.chars().count(), w)).sum();
+        let cur = self.visual_row(w);
+        if cur + 1 >= total {
+            return;
+        }
+        let len = self.lines[self.row].chars().count();
+        let off = self.col - caret_seg(self.col, len, w) * w;
+        self.goto_visual(cur + 1, w, off);
+    }
+
+    /// Move the caret to visual row `target` (folding at `w`) at offset `off` from the
+    /// segment start, clamped to the target segment.
+    fn goto_visual(&mut self, target: usize, w: usize, off: usize) {
+        let mut v = 0usize;
+        for (i, l) in self.lines.iter().enumerate() {
+            let s = segs(l.chars().count(), w);
+            if target < v + s {
+                let k = target - v; // local visual row within this logical line
+                let len = l.chars().count();
+                let lo = k * w;
+                let hi = ((k + 1) * w).min(len);
+                self.row = i;
+                self.col = (lo + off).min(hi);
+                return;
+            }
+            v += s;
+        }
+    }
+}
+
+/// Visual rows a logical line of `len` chars occupies when folded at `w`.
+pub(crate) fn segs(len: usize, w: usize) -> usize {
+    if len == 0 {
+        1
+    } else {
+        (len + w - 1) / w.max(1)
+    }
+}
+
+/// Which folded segment (0-based) the caret at `col` belongs to in a line of `len`.
+fn caret_seg(col: usize, len: usize, w: usize) -> usize {
+    if col == 0 || len == 0 {
+        0
+    } else if col >= len {
+        (len - 1) / w.max(1) // caret at end of line sits in the last segment
+    } else {
+        col / w.max(1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,12 +301,22 @@ pub struct ModelState {
     pub sel: usize,
 }
 
+/// Session picker state; `list` is a snapshot taken when the view opened.
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    pub sel: usize,
+    pub list: Vec<session::SessionInfo>,
+    /// Two-step delete: Some(idx) means "press d again to confirm".
+    pub pending_delete: Option<usize>,
+}
+
 pub enum View {
     Main,
     Settings(SettingsState),
     PromptEditor(PromptEditState),
     Diff(DiffState),
     Models(ModelState),
+    Sessions(SessionState),
     Help,
 }
 
@@ -234,14 +335,24 @@ pub(crate) enum MsgKind {
 pub struct App {
     pub cfg: Config,
     pub cfg_path: PathBuf,
+    /// Canonicalized launch directory — the scope of sessions and tool paths.
+    pub root: PathBuf,
     pub models: Vec<ModelInfo>,
     /// Resolved model id for the current server (None = unresolved / auto failed).
     pub active_model: Option<String>,
     pub mcp_status: Vec<(String, bool)>,
+    /// Session store; None when no state dir exists (persistence disabled).
+    pub sessions_store: Option<session::Store>,
+    /// The session being written to; created lazily on the first completed turn.
+    pub session: Option<session::Session>,
+    /// True once a persistence failure has been surfaced (avoids note spam per turn).
+    pub session_warned: bool,
     pub transcript: Vec<Block>,
     /// Wrapped line count per block at `measure_width` (0 = stale).
     pub block_heights: Vec<usize>,
     pub measure_width: u16,
+    /// Input fold width used by the last render (drives Up/Down visual-row moves); 0 = unknown.
+    pub fold_width: usize,
     pub history: Vec<Value>,
     pub input: Editor,
     pub generating: bool,
@@ -266,8 +377,9 @@ pub struct App {
 // Startup
 // ---------------------------------------------------------------------------
 
-/// Run the interactive TUI. `config_override` is the `--config` path if given.
-pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
+/// Run the interactive TUI. `config_override` is the `--config` path if given;
+/// `new_session` forces a fresh session instead of auto-resuming.
+pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Result<()> {
     let cfg_path = config::config_path(config_override.as_deref())?;
     let cfg = if cfg_path.exists() {
         Config::load(&cfg_path)?
@@ -277,6 +389,32 @@ pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
 
     // Tool registry + MCP servers (best effort: failures become notes, never abort startup).
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = std::fs::canonicalize(&root).unwrap_or(root); // stable session scope across symlinked launches
+
+    // Session store + auto-resume (before the terminal is initialized, so a resume never
+    // flashes an empty screen). A locked or unreadable session is skipped.
+    let sessions_store = session::Store::open();
+    let mut resumed: Option<(session::Session, Vec<Value>)> = None;
+    if !new_session && cfg.session.auto_resume {
+        if let Some(store) = &sessions_store {
+            let cwd = root.to_string_lossy().to_string();
+            for info in store.list(&cwd) { // most recently active first
+                let path = store.dir().join(format!("{}.jsonl", info.meta.id));
+                match session::Session::load(&path) {
+                    Ok((meta, msgs)) if !msgs.is_empty() => {
+                        let s = session::Session::from_loaded(store.dir(), &path, meta, msgs.len());
+                        if s.try_lock() {
+                            resumed = Some((s, msgs));
+                        } else {
+                            tracing::info!("skipping locked session (open in another re)");
+                        }
+                        break; // only the most recent candidate is considered
+                    }
+                    _ => continue,
+                }
+            }
+        }
+    }
     let mut registry = Registry::new(root.clone(), &cfg.agent.allow_tools);
     let mut mcp_status: Vec<(String, bool)> = Vec::new();
     for entry in cfg.mcp.iter() {
@@ -313,15 +451,25 @@ pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
     let (agent_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    // A resumed session replaces the empty transcript/history with its replay.
+    let (resumed_session, resumed_msgs) = match resumed {
+        Some((s, m)) => (Some(s), Some(m)),
+        None => (None, None),
+    };
     let mut app = App {
         cfg_path: cfg_path.clone(),
+        root,
         models,
         active_model,
         mcp_status,
+        sessions_store,
+        session: resumed_session,
+        session_warned: false,
         transcript: Vec::new(),
         block_heights: Vec::new(),
         measure_width: 0,
-        history: Vec::new(),
+        fold_width: 0,
+        history: resumed_msgs.clone().unwrap_or_default(),
         input: Editor::default(),
         generating: false,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -343,7 +491,7 @@ pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
             NoteKind::Info,
             format!(
                 "model: {id} ({} — `re probe` to check the server)",
-                root.display()
+                app.root.display()
             ),
         ));
     } else {
@@ -355,10 +503,27 @@ pub async fn run_app(config_override: Option<PathBuf>) -> Result<()> {
             ),
         ));
     }
+    if let Some(s) = &app.session {
+        app.transcript.push(Block::Note(
+            NoteKind::Info,
+            format!(
+                "resumed session {} · {} messages (ctrl+o for other sessions)",
+                s.meta.id,
+                app.history.len()
+            ),
+        ));
+    }
+    // The resumed conversation goes below the header notes.
+    if let Some(msgs) = &resumed_msgs {
+        app.transcript.extend(replay_history(msgs));
+    }
 
     let mut term = ratatui::init();
     let res = run_loop(&mut term, &mut app).await;
     ratatui::restore();
+    if let Some(s) = &app.session {
+        s.release_lock();
+    }
     res
 }
 
@@ -423,6 +588,7 @@ async fn handle_key(app: &mut App, k: KeyEvent) -> Result<Action> {
         View::PromptEditor(_) => prompt_editor_keys(app, k),
         View::Diff(_) => diff_keys(app, k),
         View::Models(_) => models_keys(app, k).await,
+        View::Sessions(_) => sessions_keys(app, k),
         View::Help => {
             app.view = View::Main;
             Ok(Action::Continue)
@@ -453,6 +619,7 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         match k.code {
             KeyCode::Char('s') => open_settings(app),
             KeyCode::Char('l') => app.view = View::Models(ModelState::default()),
+            KeyCode::Char('o') => open_sessions(app),
             KeyCode::Char('d') => open_next_diff(app),
             KeyCode::Char('h') => app.view = View::Help,
             _ => {}
@@ -487,8 +654,9 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         KeyCode::Delete => app.input.delete_forward(),
         KeyCode::Left => app.input.move_left(),
         KeyCode::Right => app.input.move_right(),
-        KeyCode::Up => app.input.move_up(),
-        KeyCode::Down => app.input.move_down(),
+        // Up/Down navigate *visual* rows so wrapped input lines are reachable.
+        KeyCode::Up => app.input.move_up_folded(app.fold_width),
+        KeyCode::Down => app.input.move_down_folded(app.fold_width),
         KeyCode::Home => app.input.home(),
         KeyCode::End => app.input.end(),
         KeyCode::PageUp => {
@@ -543,6 +711,320 @@ fn open_next_diff(app: &mut App) {
         block_idx: diffs[pos],
         scroll: 0,
     });
+}
+
+// ---------------------------------------------------------------------------
+// Sessions: picker view, resume / new / delete, persistence at turn boundaries
+// ---------------------------------------------------------------------------
+
+fn open_sessions(app: &mut App) {
+    let list = app
+        .sessions_store
+        .as_ref()
+        .map(|s| s.list(&app.root.to_string_lossy()))
+        .unwrap_or_default();
+    app.view = View::Sessions(SessionState {
+        sel: 0,
+        list,
+        pending_delete: None,
+    });
+}
+
+fn sessions_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
+    let no_ctrl = !k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Esc => app.view = View::Main,
+        KeyCode::Up | KeyCode::Char('k') if no_ctrl => {
+            if let View::Sessions(st) = &mut app.view {
+                st.sel = st.sel.saturating_sub(1);
+                st.pending_delete = None;
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') if no_ctrl => {
+            if let View::Sessions(st) = &mut app.view {
+                st.sel = (st.sel + 1).min(st.list.len().saturating_sub(1));
+                st.pending_delete = None;
+            }
+        }
+        KeyCode::Enter => {
+            let info = match &app.view {
+                View::Sessions(st) => st.list.get(st.sel).cloned(),
+                _ => None,
+            };
+            if app.generating {
+                app.status_msg = Some((
+                    "wait for the current turn to finish".into(),
+                    MsgKind::Error,
+                ));
+            } else if let Some(info) = info {
+                resume_session(app, info);
+            }
+        }
+        KeyCode::Char('d') if no_ctrl => {
+            let View::Sessions(st) = &mut app.view else {
+                return Ok(Action::Continue);
+            };
+            match st.pending_delete {
+                Some(i) if i == st.sel && st.list.get(i).is_some() => {
+                    let id = st.list[i].meta.id.clone();
+                    match app.sessions_store.as_ref().map(|s| s.delete(&id)) {
+                        Some(Ok(())) => {
+                            st.list.remove(i);
+                            st.sel = st.sel.min(st.list.len().saturating_sub(1));
+                            st.pending_delete = None;
+                            app.status_msg =
+                                Some((format!("deleted session {id}"), MsgKind::Info));
+                        }
+                        // A failed delete (e.g. raced with another process) must not kill the TUI.
+                        Some(Err(e)) => {
+                            st.pending_delete = None;
+                            app.status_msg = Some((format!("{e:#}"), MsgKind::Error));
+                        }
+                        None => {} // no store — the list could not have come from one
+                    }
+                }
+                _ => {
+                    if let Some(info) = st.list.get(st.sel) {
+                        let is_active = app
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.meta.id == info.meta.id);
+                        if is_active {
+                            app.status_msg = Some((
+                                "cannot delete the active session".into(),
+                                MsgKind::Error,
+                            ));
+                        } else {
+                            st.pending_delete = Some(st.sel);
+                            app.status_msg = Some((
+                                format!("press d again to delete {}", info.meta.id),
+                                MsgKind::Info,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        KeyCode::Char('n') if no_ctrl => {
+            if app.generating {
+                app.status_msg = Some((
+                    "wait for the current turn to finish".into(),
+                    MsgKind::Error,
+                ));
+            } else {
+                start_new_session(app);
+            }
+        }
+        KeyCode::Char('r') if no_ctrl => {
+            // Refresh the list (a new session may have appeared elsewhere).
+            let sel = match &app.view {
+                View::Sessions(st) => st.sel,
+                _ => 0,
+            };
+            open_sessions(app);
+            if let View::Sessions(st) = &mut app.view {
+                st.sel = sel.min(st.list.len().saturating_sub(1));
+            }
+        }
+        _ => {}
+    }
+    Ok(Action::Continue)
+}
+
+/// Load `info`'s file, take its lock and swap it in as the current session.
+fn resume_session(app: &mut App, info: session::SessionInfo) {
+    let Some(store) = app.sessions_store.as_ref() else {
+        return;
+    };
+    let path = store.dir().join(format!("{}.jsonl", info.meta.id));
+    match session::Session::load(&path) {
+        Ok((meta, msgs)) => {
+            if meta.id == app.session.as_ref().map(|s| s.meta.id.clone()).unwrap_or_default() {
+                app.view = View::Main; // already the current session
+                return;
+            }
+            let s = session::Session::from_loaded(store.dir(), &path, meta, msgs.len());
+            if !s.try_lock() {
+                app.status_msg = Some((
+                    "session is open in another re instance".into(),
+                    MsgKind::Error,
+                ));
+                return;
+            }
+            if let Some(old) = app.session.take() {
+                old.release_lock();
+            }
+            app.transcript.clear();
+            app.block_heights.clear();
+            app.history = msgs.clone();
+            app.transcript.push(Block::Note(
+                NoteKind::Info,
+                format!("resumed session {} · {} messages", s.meta.id, msgs.len()),
+            ));
+            app.transcript.extend(replay_history(&msgs));
+            app.session = Some(s);
+            app.at_bottom = true;
+            app.scroll = 0;
+            app.status_msg = None;
+            app.view = View::Main;
+        }
+        Err(e) => {
+            app.status_msg = Some((format!("resume failed: {e:#}"), MsgKind::Error));
+        }
+    }
+}
+
+/// Drop the current conversation and start a fresh one (the file is created lazily on
+/// the first completed turn, so an abandoned "new session" leaves no empty files).
+fn start_new_session(app: &mut App) {
+    if let Some(old) = app.session.take() {
+        old.release_lock();
+    }
+    app.transcript.clear();
+    app.block_heights.clear();
+    app.history.clear();
+    app.at_bottom = true;
+    app.scroll = 0;
+    app.status_msg = None;
+    if let Some(id) = &app.active_model {
+        app.transcript.push(Block::Note(
+            NoteKind::Info,
+            format!("model: {id} ({} — `re probe` to check the server)", app.root.display()),
+        ));
+    }
+    app.transcript.push(Block::Note(NoteKind::Info, "new session".into()));
+    app.view = View::Main;
+}
+
+/// Mirror the current history into the session file at a turn boundary. The agent only
+/// returns protocol-consistent histories (failed/cancelled turns roll back), so the file
+/// always mirrors a state the server would accept — even after a mid-turn disconnection.
+fn persist_session(app: &mut App, history: &[Value]) {
+    if history.is_empty() {
+        return;
+    }
+    match app.session.as_mut() {
+        Some(s) => {
+            if let Err(e) = s.sync(history) {
+                tracing::warn!("session sync failed: {e:#}");
+                note_persist_error(app, &e);
+            }
+        }
+        None => {
+            let Some(store) = app.sessions_store.as_ref() else {
+                return; // persistence unavailable (no state dir) — not an error worth noting
+            };
+            match session::Session::create(
+                store.dir(),
+                &app.root.to_string_lossy(),
+                app.active_model.clone().unwrap_or_default(),
+            ) {
+                Ok(mut s) => {
+                    if let Err(e) = s.sync(history) {
+                        tracing::warn!("session sync failed: {e:#}");
+                        note_persist_error(app, &e);
+                    }
+                    app.session = Some(s);
+                }
+                Err(e) => {
+                    tracing::warn!("session create failed: {e:#}");
+                    note_persist_error(app, &anyhow::Error::new(e));
+                }
+            }
+        }
+    }
+}
+
+fn note_persist_error(app: &mut App, e: &anyhow::Error) {
+    if app.session_warned {
+        return; // one visible warning per run; the status line would be overwritten by turn stats
+    }
+    app.session_warned = true;
+    app.transcript.push(Block::Note(
+        NoteKind::Error,
+        format!("session save failed: {e:#}"),
+    ));
+}
+
+/// Rebuild transcript blocks from persisted history (used on resume). Display state is
+/// derived, never stored: tool status comes from the `error:` prefix convention that
+/// tools use for failed outcomes.
+fn replay_history(history: &[Value]) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    // Tool calls awaiting their result, in protocol order (block index, call id).
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    for m in history {
+        match m.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                if let Some(s) = m.get("content").and_then(Value::as_str) {
+                    out.push(Block::User(s.to_string()));
+                }
+            }
+            Some("assistant") => {
+                if let Some(r) = m.get("reasoning_content").and_then(Value::as_str) {
+                    if !r.is_empty() {
+                        out.push(Block::Thinking { text: r.to_string() });
+                    }
+                }
+                match m.get("content") {
+                    // null content = pure tool-call message; nothing to show for it.
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        out.push(Block::Assistant { text: s.clone() })
+                    }
+                    _ => {}
+                }
+                if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                    for c in calls {
+                        let name = c
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?");
+                        let args = c
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        out.push(Block::Tool {
+                            name: name.to_string(),
+                            args_preview: args.chars().take(140).collect(),
+                            summary: String::new(),
+                            status: ToolStatus::Running,
+                            diff: None,
+                            diff_stats: None,
+                        });
+                        pending.push((
+                            out.len() - 1,
+                            c.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        ));
+                    }
+                }
+            }
+            Some("tool") => {
+                let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                if let Some(pos) = pending.iter().position(|(_, pid)| pid == id) {
+                    let (bi, _) = pending.remove(pos);
+                    let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+                    if let Some(Block::Tool { status, summary, .. }) = out.get_mut(bi) {
+                        *status = if content.starts_with("error:") {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Success
+                        };
+                        *summary = crate::agent::first_line(content);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Defensive: a consistent history never leaves calls without results, but mark them
+    // interrupted rather than "running" forever if one does.
+    for (bi, _) in pending {
+        if let Some(Block::Tool { status, summary, .. }) = out.get_mut(bi) {
+            *status = ToolStatus::Failed;
+            *summary = "interrupted".into();
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +1190,8 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
             }
         }
         AgentEvent::Finished { usage, history } => {
+            // Turn boundary: mirror the (always protocol-consistent) history to disk.
+            persist_session(app, &history);
             app.history = history;
             // Final turn-average throughput so tok/s stays visible after the turn.
             let rate = app.turn_start.and_then(|t0| {
@@ -988,4 +1472,157 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
         _ => {}
     }
     Ok(Action::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ed(lines: Vec<String>, row: usize, col: usize) -> Editor {
+        Editor { lines, row, col }
+    }
+
+    #[test]
+    fn segs_counts_visual_rows() {
+        assert_eq!(segs(0, 50), 1); // empty line still occupies a row (caret home)
+        assert_eq!(segs(49, 50), 1);
+        assert_eq!(segs(50, 50), 1); // exact multiple: no extra row
+        assert_eq!(segs(51, 50), 2);
+        assert_eq!(segs(100, 50), 2);
+        assert_eq!(segs(101, 50), 3);
+    }
+
+    #[test]
+    fn caret_seg_handles_end_of_line() {
+        assert_eq!(caret_seg(0, 100, 50), 0);
+        assert_eq!(caret_seg(49, 100, 50), 0);
+        assert_eq!(caret_seg(50, 100, 50), 1);
+        assert_eq!(caret_seg(100, 100, 50), 1); // EOL sits in the last segment
+        assert_eq!(caret_seg(0, 0, 50), 0);
+    }
+
+    #[test]
+    fn visual_row_accumulates_across_lines() {
+        let e = ed(vec!["x".repeat(60), "y".repeat(30)], 1, 10);
+        // line 0 → 2 visual rows at w=50; caret on line 1 seg 0 → visual row 2.
+        assert_eq!(e.visual_row(50), 2);
+        assert_eq!(e.visual_row(0), 1); // no folding = logical row
+    }
+
+    #[test]
+    fn folded_up_down_round_trip_preserves_position() {
+        let mut e = ed(vec!["a".repeat(120)], 0, 5);
+        e.move_down_folded(50); // seg 1: same offset (5) → col 55
+        assert_eq!((e.row, e.col), (0, 55));
+        e.move_down_folded(50); // seg 2: col 105
+        assert_eq!(e.col, 105);
+        e.move_up_folded(50); // back to seg 1 → 55
+        assert_eq!(e.col, 55);
+        e.move_up_folded(50); // and home → 5
+        assert_eq!((e.row, e.col), (0, 5));
+    }
+
+    #[test]
+    fn folded_down_crosses_logical_lines() {
+        let mut e = ed(vec!["abc".into(), "defghij".into()], 0, 2);
+        e.move_down_folded(50);
+        assert_eq!((e.row, e.col), (1, 2)); // offset preserved on the next line
+        e.move_down_folded(50); // already at the last visual row: no-op
+        assert_eq!(e.row, 1);
+    }
+
+    #[test]
+    fn folded_moves_fall_back_to_plain_without_width() {
+        let mut e = ed(vec!["abc".into(), "def".into()], 1, 0);
+        e.move_up_folded(0);
+        assert_eq!(e.row, 0);
+        e.move_down_folded(0);
+        assert_eq!(e.row, 1);
+    }
+
+    fn tool_call_msg(id: &str, name: &str, args: &str) -> Value {
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            }]
+        })
+    }
+
+    #[test]
+    fn replay_user_and_assistant_text() {
+        let h = vec![
+            json!({ "role": "user", "content": "fix it" }),
+            json!({ "role": "assistant", "content": "done" }),
+        ];
+        let b = replay_history(&h);
+        assert_eq!(b.len(), 2);
+        assert!(matches!(&b[0], Block::User(t) if t == "fix it"));
+        assert!(matches!(&b[1], Block::Assistant { text } if text == "done"));
+    }
+
+    #[test]
+    fn replay_reasoning_becomes_thinking_block() {
+        let h = vec![json!({
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "hmm"
+        })];
+        let b = replay_history(&h);
+        assert!(matches!(&b[0], Block::Thinking { text } if text == "hmm"));
+        assert!(matches!(&b[1], Block::Assistant { .. }));
+    }
+
+    #[test]
+    fn replay_tool_round_trip_statuses() {
+        let h = vec![
+            json!({ "role": "user", "content": "go" }),
+            tool_call_msg("c1", "read", r#"{"path":"a.txt"}"#),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "line one\nline two" }),
+            tool_call_msg("c2", "bash", r#"{"command":"false"}"#),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "error: exit 1" }),
+        ];
+        let b = replay_history(&h);
+        // user + tool(read) + tool(bash): the null-content assistant messages show nothing.
+        assert_eq!(b.len(), 3);
+        match &b[1] {
+            Block::Tool { name, status, summary, .. } => {
+                assert_eq!(name, "read");
+                assert_eq!(*status, ToolStatus::Success);
+                assert_eq!(summary, "line one"); // first line only
+            }
+            other => panic!("expected tool block, got {other:?}"),
+        }
+        match &b[2] {
+            Block::Tool { name, status, summary, .. } => {
+                assert_eq!(name, "bash");
+                assert_eq!(*status, ToolStatus::Failed); // error: prefix convention
+                assert_eq!(summary, "error: exit 1");
+            }
+            other => panic!("expected tool block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_dangling_tool_call_is_marked_interrupted() {
+        let h = vec![tool_call_msg("c1", "read", r#"{"path":"a.txt"}"#)];
+        let b = replay_history(&h);
+        match &b[0] {
+            Block::Tool { status, summary, .. } => {
+                assert_eq!(*status, ToolStatus::Failed);
+                assert_eq!(summary, "interrupted");
+            }
+            other => panic!("expected tool block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_ignores_unknown_roles() {
+        let h = vec![json!({ "role": "system", "content": "x" })];
+        assert!(replay_history(&h).is_empty());
+    }
 }

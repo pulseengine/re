@@ -239,6 +239,8 @@ fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
     msg
 }
 
-fn first_line(s: &str) -> String {
+/// First line of a tool output, capped — used for transcript summaries and for
+/// rebuilding them from persisted history.
+pub(crate) fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(100).collect()
 }
