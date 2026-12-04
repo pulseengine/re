@@ -60,7 +60,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `tools/mod.rs` | registry + built-ins; output contracts (truncation caps, binary detection) |
 | `diff.rs` | `similar`-based unified diff (+context 3) and `+N −M` stats |
 | `mcp.rs` | stdio JSON-RPC 2.0 client: Content-Length framing, id-correlated requests, initialize handshake, `tools/list`, `tools/call`; dead-process detection |
-| `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, help), theme (dark/light) |
+| `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, help), line-based renderer for model output (the `OUTPUT_FORMAT` contract appended to every system prompt), theme (dark/light) |
 
 ## Config schema (`~/.config/re/config.toml`)
 

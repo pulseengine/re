@@ -227,8 +227,6 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         Line::from(status_spans(&left, &right, right_style, status_a.width)),
         status_a,
     );
-
-    app.frame_count += 1;
 }
 
 fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
@@ -314,11 +312,8 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
                 }
             }
         }
-        Block::Assistant { text } => {
-            for l in text.split('\n') {
-                out.push(Line::from(Span::styled(l.to_string(), theme.base())));
-            }
-        }
+        // Assistant output follows the OUTPUT_FORMAT contract; render it as styled lines.
+        Block::Assistant { text } => out.extend(super::format::render(text, theme)),
         Block::Tool {
             name,
             args_preview,

@@ -17,7 +17,7 @@ Available tools:
 - read: view one file with line numbers; supports start_line/end_line ranges
 - write: create or replace an entire file
 - edit: replace an exact existing text fragment in a file (old_string must match exactly)
-- bash: run a shell command in the workspace directory (/bin/sh -c); returns exit code, stdout and stderr
+- bash: run a shell command in the workspace directory (Unix /bin/sh, Windows powershell.exe); returns exit code, stdout and stderr
 MCP tools may also be available, named mcp__<server>__<tool>.
 
 Rules:
@@ -26,7 +26,17 @@ Rules:
 3. Keep changes minimal and consistent with surrounding code style.
 4. After changing files, say briefly what changed and why. No filler.
 5. If a tool call fails, read the error, adjust, retry once.
-6. Be concise: plain text answers, no markdown headers unless asked.";
+6. Be concise; structure answers with the output-format conventions below. No filler.";
+
+/// Appended to every system prompt (default or user-configured): the line-based output
+/// conventions the TUI renderer understands. Kept short and imperative so models follow it.
+pub const OUTPUT_FORMAT: &str = "\
+Output format — the terminal renders exactly these line-based conventions; follow them:
+- Use real newlines; never write literal \\n sequences in prose.
+- Bullets start with \"- \"; nested levels indent by 2 spaces. Numbered lists use \"1. \".
+- Headings are short lines prefixed with \"# \" or \"## \".
+- Verbatim content (code, commands, output) goes inside ``` fences; keep it exact inside.
+- Inline: **bold** and `code`. Do not use tables or other markdown syntax.";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

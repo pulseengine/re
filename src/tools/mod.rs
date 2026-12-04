@@ -156,8 +156,18 @@ impl Registry {
             .max(1)
             .min(BASH_MAX_TIMEOUT_SECS);
 
-        let child = match tokio::process::Command::new("/bin/sh")
-            .arg("-c")
+        // Unix: /bin/sh -c. Windows: powershell.exe (5.1 ships with the OS; pwsh is
+        // not assumed). -NoProfile keeps startup fast and profile side effects out.
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("powershell.exe");
+            c.arg("-NoProfile").arg("-Command");
+            c
+        } else {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.arg("-c");
+            c
+        };
+        let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
             .stdout(Stdio::piped())
@@ -356,7 +366,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".into(),
-            description: "Run a shell command in the workspace directory via /bin/sh -c and return its exit code, stdout and stderr. Use for builds, tests, git, and anything the file tools cannot do. Commands run with your permissions; prefer non-interactive ones.".into(),
+            description: "Run a shell command in the workspace directory (Unix: /bin/sh -c; Windows: powershell.exe) and return its exit code, stdout and stderr. Use for builds, tests, git, and anything the file tools cannot do. Commands run with your permissions; prefer non-interactive ones.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -498,11 +508,7 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     if end < n {
         out.push_str(&format!("… [showing lines {}-{} of {}]", start, end, n));
     }
-    Ok((cap_out(out), None))
-}
-
-fn cap_out(s: String) -> String {
-    crate::tools::cap(&s)
+    Ok((cap(&out), None))
 }
 
 fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {

@@ -1,5 +1,6 @@
 //! The interactive terminal UI: app state, startup, event loop and key handling.
 
+mod format;
 mod render;
 pub mod theme;
 
@@ -583,7 +584,13 @@ async fn send_turn(app: &mut App) {
             top_k: app.cfg.model.top_k,
             max_tokens: app.cfg.model.max_tokens,
         },
-        system_prompt: app.cfg.system.prompt.clone(),
+        // The renderer assumes the OUTPUT_FORMAT contract; append it to whatever prompt
+        // is configured (default or user-written) so display stays well-formed.
+        system_prompt: format!(
+            "{}\n\n{}",
+            app.cfg.system.prompt.trim_end(),
+            crate::config::OUTPUT_FORMAT,
+        ),
     };
 
     let tx_task = tx.clone(); // run_turn owns this; the outer tx sends Finished
@@ -690,13 +697,23 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         }
         AgentEvent::Finished { usage, history } => {
             app.history = history;
+            // Final turn-average throughput so tok/s stays visible after the turn.
+            let rate = app.turn_start.and_then(|t0| {
+                let secs = t0.elapsed().as_secs_f64();
+                (secs > 0.0 && app.tokens_this_turn > 0)
+                    .then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
+            });
             app.generating = false;
             app.turn_start = None;
+            let mut parts: Vec<String> = Vec::new();
             if let Some((prompt, completion)) = usage {
-                app.status_msg = Some((
-                    format!("tokens: {prompt} in / {completion} out"),
-                    MsgKind::Info,
-                ));
+                parts.push(format!("tokens: {prompt} in / {completion} out"));
+            }
+            if let Some(r) = rate {
+                parts.push(format!("{r} tok/s"));
+            }
+            if !parts.is_empty() {
+                app.status_msg = Some((parts.join(" · "), MsgKind::Info));
             }
         }
     }

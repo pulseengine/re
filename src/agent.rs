@@ -124,8 +124,12 @@ impl Agent {
             }
 
             if cancel.load(Ordering::Relaxed) {
-                // keep what we got so far; drop the in-flight assistant message if empty
-                self.abort(&mut history, start_len + 1);
+                // Keep any partial assistant text so it is sent on the next turn and the
+                // model can finish what it started; in-flight tool-call fragments are
+                // dropped (their JSON may be incomplete).
+                if !turn.content.is_empty() {
+                    history.push(json!({ "role": "assistant", "content": turn.content }));
+                }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                 return Ok((history, last_usage));
             }
@@ -183,7 +187,10 @@ impl Agent {
                 }
 
                 if cancel.load(Ordering::Relaxed) {
-                    self.abort(&mut history, start_len + 1);
+                    // Roll back to just after the user message: an assistant tool-call
+                    // message without all of its tool responses would be rejected on
+                    // the next request.
+                    self.abort(&mut history, start_len);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                     return Ok((history, last_usage));
                 }

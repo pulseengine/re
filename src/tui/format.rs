@@ -1,0 +1,338 @@
+//! Line-based rendering of model output for the transcript pane.
+//!
+//! The system prompt contract (`OUTPUT_FORMAT` in config.rs) asks the model to structure
+//! answers with a small line-oriented subset: real newlines, `- ` bullets, `1. ` numbered
+//! lists, `# ` headings, ``` fences for verbatim blocks, and `**bold**` / `` `code` `` inline.
+//! This module maps that subset onto styled ratatui lines. Anything outside the subset
+//! degrades to plain text rather than breaking — the model may ignore the contract, and a
+//! half-streamed line (unclosed fence or emphasis) re-renders correctly once it completes.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::theme::Theme;
+
+/// Render one assistant message into styled lines.
+pub fn render(md: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = vec![];
+    let mut in_code = false;
+    for raw in md.lines().map(|l| l.trim_end_matches('\r')) {
+        let t = raw.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_code = !in_code;
+            continue; // fence markers themselves are not displayed
+        }
+        if in_code {
+            out.push(Line::from(Span::styled(
+                format!("  {raw}"),
+                theme.muted_style(),
+            )));
+            continue;
+        }
+        // Horizontal rule: nothing to show.
+        let t2 = raw.trim();
+        if t2.len() >= 3 && t2.chars().all(|c| c == '-' || c == '*') {
+            continue;
+        }
+        out.push(line(raw, theme));
+    }
+    // Drop trailing blank lines (models often end with a newline).
+    while matches!(out.last(), Some(l) if l.spans.iter().all(|s| s.content.as_ref().is_empty())) {
+        out.pop();
+    }
+    out
+}
+
+/// One non-code line: optional quote prefixes, then heading / bullet / numbered / plain.
+fn line(raw: &str, theme: &Theme) -> Line<'static> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return Line::default();
+    }
+    let indent = &raw[..raw.len() - trimmed.len()];
+
+    // Blockquote prefixes: one or more leading '>' (each may be followed by a space).
+    let mut rest = trimmed;
+    let mut quotes = 0usize;
+    while let Some(r) = rest.strip_prefix('>') {
+        quotes += 1;
+        rest = r.trim_start();
+    }
+
+    let mut spans: Vec<Span<'static>> = vec![];
+    if !indent.is_empty() {
+        spans.push(Span::raw(indent.to_string()));
+    }
+    for _ in 0..quotes {
+        spans.push(Span::styled("> ".to_string(), theme.muted_style()));
+    }
+
+    // Heading: 1–6 '#' followed by a space.
+    if let Some(n) = heading_level(rest) {
+        let text = rest[n + 1..].trim_start();
+        let style = if n <= 2 {
+            theme.accent_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme.base().add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::styled(text.to_string(), style));
+        return Line::from(spans);
+    }
+
+    // Bullet: "- ", "* " or "+ ". The marker is replaced by a styled dot; the raw
+    // indent (2 spaces per nesting level) is kept as-is.
+    if let Some(r) = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+    {
+        spans.push(Span::styled("• ".to_string(), theme.muted_style()));
+        spans.extend(inline(r, theme));
+        return Line::from(spans);
+    }
+
+    // Numbered list: 1–2 digits, '.', space. The marker stays, dimmed.
+    if let Some(end) = numbered_prefix(rest) {
+        spans.push(Span::styled(rest[..end].to_string(), theme.muted_style()));
+        spans.extend(inline(&rest[end..], theme));
+        return Line::from(spans);
+    }
+
+    spans.extend(inline(rest, theme));
+    Line::from(spans)
+}
+
+/// Number of leading '#' (1–6) when followed by a space; None otherwise.
+fn heading_level(t: &str) -> Option<usize> {
+    let n = t.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&n) && t.as_bytes().get(n) == Some(&b' ') {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// End offset of a `N. ` list marker; None when the line is not numbered.
+fn numbered_prefix(t: &str) -> Option<usize> {
+    // Digits are single-byte, so the char count is a valid byte index.
+    let n = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=2).contains(&n) && t[n..].starts_with(". ") {
+        Some(n + 2)
+    } else {
+        None
+    }
+}
+
+/// Inline spans: `code` first (its content is verbatim), then **bold**, then *italic*.
+fn inline(s: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = vec![];
+    let mut rest = s;
+    loop {
+        match rest.find('`') {
+            Some(i) => {
+                if i > 0 {
+                    spans.extend(emphasis(&rest[..i], theme));
+                }
+                match rest[i + 1..].find('`') {
+                    Some(j) => {
+                        spans.push(Span::styled(
+                            rest[i + 1..i + 1 + j].to_string(),
+                            theme.base().fg(theme.info),
+                        ));
+                        rest = &rest[i + 2 + j..];
+                    }
+                    None => {
+                        // Unclosed (mid-stream): keep the backtick literal, no styling.
+                        spans.extend(emphasis(rest, theme));
+                        break;
+                    }
+                }
+            }
+            None => {
+                spans.extend(emphasis(rest, theme));
+                break;
+            }
+        }
+    }
+    spans.retain(|sp| !sp.content.as_ref().is_empty());
+    spans
+}
+
+/// **bold** pairs; non-bold segments go through italic handling.
+fn emphasis(s: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    for (i, seg) in s.split("**").enumerate() {
+        if i % 2 == 1 && !seg.is_empty() {
+            out.push(Span::styled(
+                seg.to_string(),
+                theme.base().add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            out.extend(italic(seg, theme));
+        }
+    }
+    out
+}
+
+/// *italic* pairs; _em_ only when not intra-word (snake_case stays plain).
+fn italic(s: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    for (i, seg) in s.split('*').enumerate() {
+        if i % 2 == 1 && !seg.is_empty() {
+            out.push(Span::styled(
+                seg.to_string(),
+                theme.base().add_modifier(Modifier::ITALIC),
+            ));
+        } else {
+            out.extend(underscore_italic(seg, theme));
+        }
+    }
+    out
+}
+
+fn underscore_italic(s: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    let chars: Vec<char> = s.chars().collect();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '_' && !is_word_char(chars.get(i - 1).copied()) {
+            // Find a closing '_' not followed by a word char, with content between.
+            if let Some(j) = (i + 2..chars.len())
+                .find(|&j| chars[j] == '_' && !is_word_char(chars.get(j + 1).copied()))
+            {
+                push(&mut out, &s[start..i], theme.base());
+                push(
+                    &mut out,
+                    &s[i + 1..j],
+                    theme.base().add_modifier(Modifier::ITALIC),
+                );
+                start = j + 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    push(&mut out, &s[start..], theme.base());
+    out
+}
+
+fn is_word_char(c: Option<char>) -> bool {
+    matches!(c, Some(c) if c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn push(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if !text.is_empty() {
+        out.push(Span::styled(text.to_string(), style));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dark() -> Theme {
+        Theme::by_name("dark")
+    }
+
+    fn text(l: &Line<'_>) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn plain_text_keeps_newlines() {
+        let lines = render("hello\nworld", &dark());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(text(&lines[0]), "hello");
+        assert_eq!(text(&lines[1]), "world");
+    }
+
+    #[test]
+    fn bullets_get_dots() {
+        let lines = render("- one\n- two", &dark());
+        assert!(text(&lines[0]).starts_with("• "));
+        assert!(text(&lines[1]).starts_with("• "));
+        assert_eq!(text(&lines[0]), "• one");
+    }
+
+    #[test]
+    fn nested_bullet_keeps_indent() {
+        let lines = render("- a\n  - b", &dark());
+        assert_eq!(text(&lines[1]), "  • b");
+    }
+
+    #[test]
+    fn numbered_list_keeps_marker() {
+        let lines = render("1. first\n2. second", &dark());
+        assert_eq!(text(&lines[0]), "1. first");
+        // marker span is dimmed, content separate
+        assert_eq!(lines[0].spans.len(), 2);
+    }
+
+    #[test]
+    fn heading_strips_hashes_and_bolds() {
+        let lines = render("## Title", &dark());
+        assert_eq!(text(&lines[0]), "Title");
+        assert!(lines[0].spans[0].style.has_modifier(Modifier::BOLD));
+    }
+
+    #[test]
+    fn fenced_code_is_verbatim_and_muted() {
+        let lines = render("```\ncode **x**\n```", &dark());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(text(&lines[0]), "  code **x**"); // no bold parsing inside
+    }
+
+    #[test]
+    fn literal_backslash_n_in_code_stays_two_chars() {
+        let lines = render("```\na\\nb\n```", &dark());
+        assert!(text(&lines[0]).contains(r"\n"));
+    }
+
+    #[test]
+    fn unclosed_fence_streams_as_code() {
+        let lines = render("```\nstill code", &dark());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(text(&lines[0]), "  still code");
+    }
+
+    #[test]
+    fn inline_bold_and_code() {
+        let lines = render("use **bold** and `ls -la` here", &dark());
+        let t = text(&lines[0]);
+        assert_eq!(t, "use bold and ls -la here");
+        let bold = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "bold")
+            .unwrap();
+        assert!(bold.style.has_modifier(Modifier::BOLD));
+    }
+
+    #[test]
+    fn blockquote_gets_prefix() {
+        let lines = render("> quoted", &dark());
+        assert_eq!(text(&lines[0]), "> quoted");
+    }
+
+    #[test]
+    fn snake_case_stays_plain() {
+        let lines = render("see foo_bar_baz here", &dark());
+        assert_eq!(lines[0].spans.len(), 1); // single plain span, no italic split
+        assert!(!lines[0].spans[0].style.has_modifier(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn horizontal_rule_is_skipped() {
+        let lines = render("a\n---\nb", &dark());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(text(&lines[1]), "b");
+    }
+
+    #[test]
+    fn trailing_blank_lines_are_trimmed() {
+        let lines = render("text\n\n", &dark());
+        assert_eq!(lines.len(), 1);
+    }
+}
