@@ -161,10 +161,32 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     }
 
     // ---- status bar ----------------------------------------------------------
+    // While a turn runs, the left side shows live activity: which tool is
+    // running on which file, or an echo of the prompt being executed.
     let left = if app.generating {
-        "esc cancel · ctrl+q quit"
+        match app.transcript.iter().rev().find_map(|b| match b {
+            Block::Tool {
+                name,
+                args_preview,
+                status: ToolStatus::Running,
+                ..
+            } => Some((name.as_str(), args_preview.as_str())),
+            _ => None,
+        }) {
+            Some((name, preview)) => format!("{} {} …", name, tool_file(preview)),
+            None => {
+                let prompt = app.transcript.iter().rev().find_map(|b| match b {
+                    Block::User(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                match prompt.and_then(|p| p.lines().find(|l| !l.trim().is_empty())) {
+                    Some(line) if !line.is_empty() => format!("→ {}", truncate_chars(line, 48)),
+                    _ => "thinking…".to_string(),
+                }
+            }
+        }
     } else {
-        "enter send · d diff · s settings · m models · ? help"
+        "enter send · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help".to_string()
     };
     let (right, right_style) = match &app.status_msg {
         Some((msg, kind)) => {
@@ -174,6 +196,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             };
             (msg.clone(), style)
         }
+        None if app.generating => ("esc cancel · ctrl+q quit".to_string(), theme.muted_style()),
         None => {
             let model = app.active_model.as_deref().unwrap_or("no model");
             (
@@ -183,7 +206,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         }
     };
     f.render_widget(
-        Line::from(status_spans(left, &right, right_style, status_a.width)),
+        Line::from(status_spans(&left, &right, right_style, status_a.width)),
         status_a,
     );
 
@@ -211,6 +234,34 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         spans.push(Span::styled(right, theme.base().fg(theme.warning)));
     }
     spans
+}
+
+/// Extracts the file path from a tool args preview (`{"path": "...", ...}`,
+/// possibly truncated mid-JSON). Falls back to the raw preview.
+fn tool_file(args_preview: &str) -> String {
+    const KEY: &str = "\"path\"";
+    if let Some(i) = args_preview.find(KEY) {
+        let rest = args_preview[i + KEY.len()..].trim_start();
+        if let Some(stripped) = rest
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix('"'))
+        {
+            if let Some(end) = stripped.find('"') {
+                return stripped[..end].to_string();
+            }
+        }
+    }
+    args_preview.chars().take(30).collect()
+}
+
+/// Truncates to `max` chars, appending an ellipsis when cut.
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out = s.chars().take(max).collect::<String>();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<Span<'static>> {
@@ -679,13 +730,16 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("enter", "send message"),
         ("ctrl+j", "newline in input"),
         ("esc", "cancel generation (while running)"),
-        ("d", "next file-edit diff (input must be empty)"),
+        ("ctrl+d", "open next file-edit diff"),
         (
-            "s",
+            "ctrl+s",
             "settings: server, sampling params, theme, system prompt",
         ),
-        ("m", "model picker — pin a model or switch to auto-detect"),
-        ("?", "this help"),
+        (
+            "ctrl+l",
+            "model picker — pin a model or switch to auto-detect",
+        ),
+        ("ctrl+h", "this help"),
         ("ctrl+q", "quit"),
         (
             "pgup / pgdn",
@@ -737,4 +791,43 @@ fn draw_help(f: &mut Frame, app: &App) {
         area.height.saturating_sub(2),
     );
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_file_extracts_path_from_json_preview() {
+        assert_eq!(
+            tool_file(r#"{"path": "hello.txt", "old_string": "foo"}"#),
+            "hello.txt"
+        );
+    }
+
+    #[test]
+    fn tool_file_handles_truncated_preview() {
+        // args_preview is cut at 140 chars mid-JSON; the path still comes first.
+        let preview = r##"{"path": "src/tui/render.rs", "old_string": "#[cfg(test)] mod tests {"##;
+        assert_eq!(tool_file(&preview[..60]), "src/tui/render.rs");
+    }
+
+    #[test]
+    fn tool_file_falls_back_to_raw_preview() {
+        let preview = r#"{"pattern": "foo", "path_glob": "**/*.rs"}"#;
+        assert_eq!(tool_file(preview), &preview[..30]);
+    }
+
+    #[test]
+    fn tool_file_falls_back_when_value_is_cut() {
+        // No closing quote: the partial value is not shown as if complete.
+        assert_eq!(tool_file(r#"{"path": "abc"#), r#"{"path": "abc"#);
+    }
+
+    #[test]
+    fn truncate_chars_keeps_short_strings_and_marks_cuts() {
+        assert_eq!(truncate_chars("short", 10), "short");
+        assert_eq!(truncate_chars("abcdef", 6), "abcdef");
+        assert_eq!(truncate_chars("abcdef", 3), "abc…");
+    }
 }

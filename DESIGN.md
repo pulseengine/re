@@ -125,7 +125,7 @@ models must cope, so caps are stated in tool descriptions.
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a
-full-screen color viewer (`d`).
+full-screen color viewer (`ctrl+d`).
 
 ## MCP client
 
@@ -141,10 +141,10 @@ sidebar) but calls fail fast with `mcp server <name> is down`.
 
 ```mermaid
 stateDiagram-v2
-  Main --> Settings : s
-  Main --> DiffViewer : d (cycles diffs)
-  Main --> Models : m
-  Main --> Help : ?
+  Main --> Settings : ctrl+s
+  Main --> DiffViewer : ctrl+d (cycles diffs)
+  Main --> Models : ctrl+l
+  Main --> Help : ctrl+h
   Main --> Generating : Enter (non-empty input)
   Generating --> Main : Finished / Esc cancel
   Settings --> PromptEditor : Enter on prompt field

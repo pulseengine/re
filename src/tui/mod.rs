@@ -49,10 +49,6 @@ impl Editor {
         self.lines.join("\n")
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.lines.iter().all(|l| l.is_empty())
-    }
-
     fn line_len(&self, r: usize) -> usize {
         self.lines.get(r).map_or(0, |l| l.chars().count())
     }
@@ -429,6 +425,19 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     if ctrl && matches!(k.code, KeyCode::Char('q')) {
         return Ok(Action::Quit);
     }
+
+    // View switching on Ctrl combos so plain typing is never intercepted —
+    // a message may start with any letter. (Ctrl+M is unavailable: every
+    // terminal sends it as \r, which crossterm reports as Enter.)
+    if ctrl {
+        match k.code {
+            KeyCode::Char('s') => open_settings(app),
+            KeyCode::Char('l') => app.view = View::Models(ModelState::default()),
+            KeyCode::Char('d') => open_next_diff(app),
+            KeyCode::Char('h') => app.view = View::Help,
+            _ => {}
+        }
+    }
     if k.code == KeyCode::Esc {
         if app.generating {
             app.cancel.store(true, Ordering::Relaxed);
@@ -476,23 +485,7 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     }
 
     if let Some(c) = is_printable(&k) {
-        // Single-letter shortcuts only while the input is empty, so normal
-        // typing is never hijacked mid-message.
-        if app.input.is_empty() && !app.generating {
-            match c {
-                'd' => open_next_diff(app),
-                's' => open_settings(app),
-                'm' => {
-                    app.view = View::Models(ModelState::default());
-                }
-                '?' => {
-                    app.view = View::Help;
-                }
-                _ => app.input.insert_char(c),
-            }
-        } else {
-            app.input.insert_char(c);
-        }
+        app.input.insert_char(c);
     }
     Ok(Action::Continue)
 }

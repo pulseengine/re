@@ -33,13 +33,19 @@ turn, so loading a different model in LM Studio is picked up live.
 | `enter` | send message |
 | `ctrl+j` | newline in the input (multi-line messages) |
 | `esc` | cancel generation while it is running |
-| `d` | open the next file-edit diff (only while the input is empty) |
-| `s` | settings: server, sampling params, theme, system prompt |
-| `m` | model picker — pin a model or switch back to auto-detect |
-| `?` | in-app help |
+| `ctrl+d` | open the next file-edit diff (cycles through them) |
+| `ctrl+s` | settings: server, sampling params, theme, system prompt |
+| `ctrl+l` | model picker — pin a model or switch back to auto-detect |
+| `ctrl+h` | in-app help |
 | `pgup` / `pgdn` | scroll the transcript (auto-repins at the bottom) |
 | arrows · `home` · `end` · `backspace` · `delete` | edit the input |
 | `ctrl+q` | quit |
+
+View switching is on Ctrl combos only, so plain typing is never intercepted —
+a message may start with any letter. (`ctrl+m` can't be used: every terminal
+sends it as `\r`, which reads as Enter.) While a turn runs, the status line
+shows live activity: `→ your prompt` while the model thinks and
+`edit <file> …` (or the running tool's name) while a tool executes.
 
 **Settings view:** `↑`/`↓` move between fields, `←`/`→` on the theme row toggles
 dark/light, `enter` on the prompt row opens the full system-prompt editor,
@@ -62,7 +68,7 @@ you launched `re` from):
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
-the transcript with a `+N −M` summary; press `d` to open the full diff viewer.
+the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
 
 ## MCP servers
 
@@ -100,7 +106,7 @@ top_p = 0.95
 max_tokens = 4096
 
 [system]
-prompt = """You are re, a terminal coding agent ..."""   # editable in-app via s → prompt row
+prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row
 
 [agent]
 max_steps = 8                    # max tool round-trips per turn (1–50)
