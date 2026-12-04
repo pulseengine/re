@@ -8,9 +8,17 @@ change as a diff — all in one terminal, no browser.
 Built in Rust on [ratatui](https://github.com/ratatui/ratatui). Single binary,
 no runtime dependencies beyond libc.
 
-## Build
+## Install
 
 ```sh
+cargo install --git https://github.com/vkanta/re
+```
+
+Requires Rust 1.85+ (the crate uses edition 2024). The `re` binary lands in
+`~/.cargo/bin`. To build from source instead:
+
+```sh
+git clone https://github.com/vkanta/re && cd re
 cargo build --release   # → target/release/re
 ```
 
