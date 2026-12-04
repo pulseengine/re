@@ -110,6 +110,8 @@ pub struct EventSource {
     body: Body,
     buf: String,
     pending: VecDeque<ChunkEvent>,
+    /// Set once `[DONE]` or EOF is seen; `None` is only returned after `pending` drains.
+    done: bool,
 }
 
 impl EventSource {
@@ -120,6 +122,9 @@ impl EventSource {
             if let Some(ev) = self.pending.pop_front() {
                 return Ok(Some(ev));
             }
+            if self.done {
+                return Ok(None); // [DONE]/EOF and every parsed event has been delivered
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Ok(None); // body dropped → request aborted server-side
             }
@@ -127,7 +132,11 @@ impl EventSource {
                 r = self.body.next() => match r {
                     Some(Ok(b)) => b,
                     Some(Err(e)) => return Err(anyhow!("stream error: {e}")),
-                    None => return Ok(None), // body finished (server may omit [DONE])
+                    None => {
+                        // body finished (server may omit [DONE]) — drain pending first
+                        self.done = true;
+                        continue;
+                    }
                 },
                 _ = tokio::time::sleep(CANCEL_POLL) => {
                     if cancel.load(Ordering::Relaxed) {
@@ -148,7 +157,9 @@ impl EventSource {
             while let Some(nl) = self.buf.find('\n') {
                 let line: String = self.buf.drain(..=nl).collect();
                 if sse_line_is_done(line.trim_end_matches(['\r', '\n'])) {
-                    return Ok(None); // [DONE] — discard any buffered remainder
+                    // [DONE] — stop parsing this buffer; pending events still drain first
+                    self.done = true;
+                    break;
                 }
                 match sse_data_payload(line.trim_end_matches(['\r', '\n']))? {
                     Some(data) => self.pending.extend(parse_chunk(&data)?),
@@ -234,6 +245,7 @@ impl LlmClient {
             body: resp.bytes_stream().boxed(),
             buf: String::new(),
             pending: VecDeque::new(),
+            done: false,
         })
     }
 }
@@ -404,5 +416,38 @@ mod tests {
     #[test]
     fn bad_json_is_error() {
         assert!(parse_chunk("not json").is_err());
+    }
+
+    /// Regression: when a single TCP read delivers content + finish + `[DONE]` together,
+    /// the already-parsed events must still be delivered before `None`.
+    #[tokio::test]
+    async fn done_marker_does_not_discard_buffered_events() {
+        let payload = concat!(
+            "data: ",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: ",
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let body =
+            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(payload))])
+                .boxed();
+        let mut src = EventSource {
+            body,
+            buf: String::new(),
+            pending: VecDeque::new(),
+            done: false,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+
+        assert!(matches!(
+            src.next_event(&cancel).await.unwrap().unwrap(),
+            ChunkEvent::Token(t) if t == "hi"
+        ));
+        assert!(matches!(
+            src.next_event(&cancel).await.unwrap().unwrap(),
+            ChunkEvent::Done { .. }
+        ));
+        assert!(src.next_event(&cancel).await.unwrap().is_none());
     }
 }
