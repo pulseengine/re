@@ -19,9 +19,12 @@ const OUTPUT_CAP_CHARS: usize = 30_000; // hard cap on any tool output
 const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 const BASH_MAX_TIMEOUT_SECS: u64 = 300;
 const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global OUTPUT_CAP_CHARS
-const WEB_SEARCH_DEFAULT_RESULTS: usize = 8;
-const WEB_SEARCH_MAX_RESULTS_CAP: usize = 20;
-const WEB_SEARCH_TIMEOUT_SECS: u64 = 15;
+const WEB_FETCH_DEFAULT_RESULTS: usize = 8;
+const WEB_FETCH_MAX_RESULTS_CAP: usize = 20;
+const WEB_FETCH_TIMEOUT_SECS: u64 = 30;
+/// A browser-like UA; bare client UAs get challenged more often. Sent verbatim by curl,
+/// which keeps the request byte-identical to what a real browser sends.
+const WEB_FETCH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const WEB_SNIPPET_CAP_CHARS: usize = 300; // per-result snippet cap, before the global OUTPUT_CAP_CHARS
 
 pub struct ToolSpec {
@@ -121,7 +124,7 @@ impl Registry {
             "write" => self.sync(move || do_write(&root, &args)).await,
             "edit" => self.sync(move || do_edit(&root, &args)).await,
             "bash" => self.run_bash(&args).await,
-            "web_search" => self.run_web_search(&args).await,
+            "web_fetch" => self.run_web_fetch(&args).await,
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
         }
     }
@@ -218,11 +221,13 @@ impl Registry {
         }
     }
 
-    /// Web search over keyless HTML endpoints. Async-native like bash; a fixed timeout keeps
-    /// the agent loop responsive when the network is slow or blocked. Provider chain: Bing
-    /// first (works from most networks, incl. datacenter), DuckDuckGo as fallback — both are
-    /// best-effort and can be rate-limited per IP.
-    async fn run_web_search(&self, args: &Value) -> ToolOutcome {
+    /// Web search over keyless HTML endpoints via curl. Async-native like bash; a fixed
+    /// timeout keeps the agent loop responsive when the network is slow or blocked. Provider
+    /// chain: Bing first (works from most networks, incl. datacenter), DuckDuckGo as fallback —
+    /// both are best-effort and can be rate-limited per IP. curl is used because its TLS/HTTP2
+    /// fingerprint matches real browsers more closely than an embedded client; SERP providers
+    /// challenge non-browser fingerprints (some answer 202 with a JS page instead of results).
+    async fn run_web_fetch(&self, args: &Value) -> ToolOutcome {
         let query = match arg_str(args, "query") {
             Ok(q) => q.to_string(),
             Err(e) => return ToolOutcome::err(format!("{e:#}")),
@@ -233,92 +238,102 @@ impl Registry {
         let max_results = (args
             .get("max_results")
             .and_then(Value::as_u64)
-            .unwrap_or(WEB_SEARCH_DEFAULT_RESULTS as u64) as usize)
-            .clamp(1, WEB_SEARCH_MAX_RESULTS_CAP);
+            .unwrap_or(WEB_FETCH_DEFAULT_RESULTS as u64) as usize)
+            .clamp(1, WEB_FETCH_MAX_RESULTS_CAP);
 
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => return ToolOutcome::err(format!("http client: {e}")),
-        };
-
-        let count = max_results.to_string();
-        // (name, base url, query params) per provider, tried in order
-        type Provider<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
-        let providers: [Provider; 2] = [
-            (
-                "bing",
-                "https://www.bing.com/search",
-                &[("q", query.as_str()), ("count", count.as_str())],
-            ),
+        // (name, url with query already percent-encoded) per provider, tried in order.
+        let q = percent_encode(query.as_bytes());
+        let providers: [(&str, String); 2] = [
+            ("bing", format!("https://www.bing.com/search?q={q}")),
             (
                 "duckduckgo",
-                "https://html.duckduckgo.com/html/",
-                &[("q", query.as_str())],
+                format!("https://html.duckduckgo.com/html/?q={q}"),
             ),
         ];
 
         let mut blocked: Vec<String> = Vec::new();
-        for (name, base, params) in providers {
-            let resp = match client
-                .get(base)
-                // a browser-like UA; bare client UAs get challenged more often
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-                )
-                .query(params)
-                .send()
-                .await
-            {
-                Ok(r) => r,
+        for (name, url) in providers {
+            match self.curl_get(&url).await {
                 Err(e) => {
                     blocked.push(format!("{name}: {e}"));
                     continue;
                 }
-            };
-            if !resp.status().is_success() {
-                let status = resp.status();
-                blocked.push(format!("{name}: HTTP {status}"));
-                continue;
-            }
-            let html = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    blocked.push(format!("{name}: {e}"));
-                    continue;
+                Ok(body) => {
+                    // known bot-challenge markers → treat as blocked, not "no results"
+                    let challenged = body.contains("challenge-form") || body.contains("anomaly.js");
+                    let results = if name == "bing" {
+                        parse_bing_results(&body)
+                    } else {
+                        parse_ddg_results(&body)
+                    };
+                    if !results.is_empty() {
+                        return self.format_web_results(&query, &results, max_results);
+                    }
+                    if challenged {
+                        blocked.push(format!("{name}: bot challenge"));
+                        continue;
+                    }
+                    // clean 200 with zero results — a genuine "no results" from this provider
+                    return ToolOutcome {
+                        ok: true,
+                        output: format!("no results for `{query}`"),
+                        diff: None,
+                        summary: "web_fetch: no results".into(),
+                    };
                 }
-            };
-
-            // known bot-challenge markers → treat as blocked, not "no results"
-            let challenged = html.contains("challenge-form") || html.contains("anomaly.js");
-            let results = if name == "bing" {
-                parse_bing_results(&html)
-            } else {
-                parse_ddg_results(&html)
-            };
-            if !results.is_empty() {
-                return self.format_web_results(&query, &results, max_results);
             }
-            if challenged {
-                blocked.push(format!("{name}: bot challenge"));
-                continue;
-            }
-            // clean 200 with zero results — a genuine "no results" from this provider
-            return ToolOutcome {
-                ok: true,
-                output: format!("no results for `{query}`"),
-                diff: None,
-                summary: "web_search: no results".into(),
-            };
         }
 
         ToolOutcome::err(format!(
             "web search unavailable ({}) — retry later",
             blocked.join("; ")
         ))
+    }
+
+    /// GET a URL with curl and return the body. `-w` appends the status code as the last line;
+    /// non-2xx or missing status → error (the caller treats it as a blocked provider). `--max-time`
+    /// bounds the whole transfer, so a slow drip cannot stall the agent loop.
+    async fn curl_get(&self, url: &str) -> Result<String> {
+        let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
+        let fut = tokio::process::Command::new("curl")
+            .args([
+                "-sSL", // follow redirects (DDG 302s to html.duckduckgo.com)
+                "--max-time",
+                &max_time,
+                "-A",
+                WEB_FETCH_UA,
+                "-w",
+                "\n%{http_code}",
+                url,
+            ])
+            .kill_on_drop(true)
+            .output(); // future; spawn errors (curl missing) surface on await as io::Error
+        let out = tokio::time::timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS), fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("curl timed out after {max_time}s"))?
+            .context("failed to run curl (is it installed?)")?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!(
+                "curl exit {}: {}",
+                out.status.code().unwrap_or(-1),
+                collapse_ws(stderr.trim())
+            ));
+        }
+        let body = String::from_utf8_lossy(&out.stdout).into_owned();
+        // the status line is the last "\n<code>" appended by -w; split it off
+        let (body, code) = match body.rfind('\n') {
+            Some(i) if body[i + 1..].chars().all(|c| c.is_ascii_digit()) => {
+                (&body[..i], &body[i + 1..])
+            }
+            _ => return Err(anyhow!("curl: no status code in response")),
+        };
+        let n: u32 = code.parse().unwrap_or(0); // garbage status (empty -w output) → treat as failure
+        if !(200..=299).contains(&n) {
+            return Err(anyhow!("HTTP {code}"));
+        }
+        Ok(body.to_string())
     }
 
     /// Numbered title/url/snippet lines for the model, capped per snippet and globally.
@@ -342,7 +357,7 @@ impl Registry {
             output: cap(&out),
             diff: None,
             summary: format!(
-                "web_search: {} result{} for `{}`",
+                "web_fetch: {} result{} for `{}`",
                 shown,
                 if shown == 1 { "" } else { "s" },
                 first_line_capped(query, 40)
@@ -515,13 +530,13 @@ fn builtin_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "web_search".into(),
-            description: "Search the web (Bing/DuckDuckGo, no API key) and return top results as numbered title/url/snippet lines. Use for current events, library docs, or anything not in the workspace. Snippets only — use bash curl to fetch a full page when needed.".into(),
+            name: "web_fetch".into(),
+            description: "Search the web (Bing/DuckDuckGo via curl, no API key) and return top results as numbered title/url/snippet lines. Use for current events, library docs, or anything not in the workspace. Snippets only — use bash curl to fetch a full page when needed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query."},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_SEARCH_MAX_RESULTS_CAP}
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_FETCH_MAX_RESULTS_CAP}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -755,7 +770,23 @@ fn rel(root: &Path, p: &Path) -> String {
         .unwrap_or_else(|_| p.display().to_string())
 }
 
-// ---- web_search parsing (Bing + DuckDuckGo HTML) ------------------------------
+/// Percent-encode a query string for use in a URL (`application/x-www-form-urlencoded` rules:
+/// unreserved chars pass through, everything else becomes `%XX`). Written by hand to avoid a
+/// dependency — the SERP URLs are built as plain strings so curl receives them verbatim.
+fn percent_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---- web_fetch parsing (Bing + DuckDuckGo HTML) ------------------------------
 
 #[derive(Debug)]
 struct WebResult {
@@ -1332,20 +1363,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_refused_when_not_allowed() {
+    async fn web_fetch_refused_when_not_allowed() {
         let dir = tmpdir("ws");
         let reg = Registry::new(dir.path.clone(), &["read".into()]);
-        let o = reg.run("web_search", &json!({"query":"rust"})).await;
+        let o = reg.run("web_fetch", &json!({"query":"rust"})).await;
         assert!(!o.ok && o.output.contains("not enabled"), "{}", o.output);
     }
 
     #[tokio::test]
+    async fn web_fetch_empty_query_rejected() {
+        let dir = tmpdir("wse");
+        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
+        let o = reg.run("web_fetch", &json!({"query":"  "})).await;
+        assert!(!o.ok && o.output.contains("empty"), "{}", o.output);
+    }
+
+    #[test]
+    fn percent_encode_matches_curl_data_rules() {
+        assert_eq!(percent_encode(b"rust lang"), "rust%20lang");
+        assert_eq!(percent_encode(b"a+b&c=d"), "a%2Bb%26c%3Dd");
+        assert_eq!(percent_encode(b"~ok-_.x"), "~ok-_.x"); // unreserved pass through
+    }
+
+    #[tokio::test]
+    async fn curl_get_reports_http_error_status() {
+        let dir = tmpdir("wsc");
+        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
+        // 404 from httpbin's canonical error endpoint; must surface as an HTTP error, not a body
+        let e = reg.curl_get("https://httpbingo.org/status/404").await.unwrap_err();
+        assert!(e.to_string().contains("HTTP 404"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn curl_get_unreachable_host_errors() {
+        let dir = tmpdir("wsu");
+        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
+        let e = reg.curl_get("http://127.0.0.1:9/").await.unwrap_err(); // port 9 (discard), refused
+        assert!(e.to_string().contains("curl exit"), "{e:#}");
+    }
+
+    #[tokio::test]
     #[ignore = "live network — run with `cargo test -- --ignored`"]
-    async fn web_search_live_returns_results() {
+    async fn web_fetch_live_returns_results() {
         let dir = tmpdir("wsl");
-        let reg = Registry::new(dir.path.clone(), &["web_search".into()]);
+        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
         let o = reg
-            .run("web_search", &json!({"query":"rust programming language"}))
+            .run("web_fetch", &json!({"query":"rust programming language"}))
             .await;
         assert!(o.ok, "{}", o.output);
         assert!(o.output.contains("http"), "{}", o.output);

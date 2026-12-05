@@ -14,7 +14,7 @@ MCP tools defined in TOML config.
 - Auto-detect the *active* model: `GET /api/v1/models` → first LLM with
   `loaded_instances`; fallback to `GET /v1/models` first entry.
 - Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped),
-  `web_search` (keyless web search: Bing → DuckDuckGo fallback chain).
+  `web_fetch` (keyless web search: Bing → DuckDuckGo fallback chain).
   Every file mutation renders a unified diff (inline summary + full-screen viewer).
 - MCP servers declared in config (stdio JSON-RPC) become model-callable tools.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
@@ -35,7 +35,7 @@ flowchart LR
   subgraph Agent task [same runtime, spawned]
     AG[Agent loop: stream → tools → repeat] --> OA[OpenAI streaming client]
     AG --> REG[Tool registry]
-    REG --> BUILTIN[built-ins search/read/write/edit/bash/web_search]
+    REG --> BUILTIN[built-ins search/read/write/edit/bash/web_fetch]
     REG --> MCP[MCP clients ×N]
   end
   OA -- SSE chunks --> SM
@@ -82,7 +82,7 @@ max_tokens = 4096
 prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash", "web_search"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
 
 [[mcp]]            # repeatable; stdio servers only in v1
 name = "myserver"
@@ -105,7 +105,7 @@ settings view edits a copy; `Ctrl+S` persists and the agent picks it up on the n
 
 `agent.allow_tools` is an explicit allow-list that fully replaces the built-in defaults, so
 a config written before a new tool shipped does not pick it up automatically (e.g.
-`web_search`). Fix: add the name to the list, or delete the key to restore all defaults.
+`web_fetch`). Fix: add the name to the list, or delete the key to restore all defaults.
 
 ## OpenAI protocol notes
 
@@ -133,7 +133,7 @@ models must cope, so caps are stated in tool descriptions.
 | `write` | `path`, `content` | creates parents; **diff against previous content when the file existed** |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
-| `web_search` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints, no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; fixed 15 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
+| `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints, no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; fixed 15 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a

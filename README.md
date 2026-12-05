@@ -98,12 +98,12 @@ you launched `re` from):
 | `write` | create or replace an entire file |
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 | `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
-| `web_search` | keyless web search (Bing with DuckDuckGo fallback); numbered title/url/snippet results, no API key needed |
+| `web_fetch` | keyless web search (Bing with DuckDuckGo fallback); numbered title/url/snippet results, no API key needed |
 
 Commands run with your permissions in the launch directory — the same trust model as any
 coding agent. Every built-in is toggled via `[agent].allow_tools` (remove `"bash"` to
 disable shell access). Note that this list *replaces* the defaults: a config written
-before a tool shipped does not pick it up automatically, so if `web_search` (or anything
+before a tool shipped does not pick it up automatically, so if `web_fetch` (or anything
 else) is missing from your sidebar, add its name to the list — or delete the key entirely
 to fall back to all defaults.
 
@@ -149,7 +149,7 @@ max_tokens = 4096
 prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash", "web_search"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
 
 # [[mcp]]                        # see MCP section above
 
@@ -172,7 +172,7 @@ sidebar = true     # models + tools sidebar in the main view
   `[model].name`.
 - **A built-in tool is missing from the sidebar** — tools are opt-in via
   `agent.allow_tools`, and existing configs do not gain new tools on upgrade. Add the
-  name (e.g. `"web_search"`) to `[agent].allow_tools` in config.toml, or remove the key
+  name (e.g. `"web_fetch"`) to `[agent].allow_tools` in config.toml, or remove the key
   to restore the full default set.
 - **Config errors at startup** (unknown key, bad value) are printed to stderr;
   fix the TOML and relaunch. `re init` never overwrites an existing file.
