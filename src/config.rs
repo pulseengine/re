@@ -112,6 +112,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub top_k: Option<i64>,
     pub max_tokens: u32,
+    /// Thinking level for Qwen4-style models (`none|minimal|low|medium|high|xhigh`, sent as
+    /// the top-level `reasoning_effort`). Omit = don't send the field (server default);
+    /// ctrl+t in the TUI overrides it at runtime without rewriting this file.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for ModelConfig {
@@ -122,6 +127,7 @@ impl Default for ModelConfig {
             top_p: 0.95,
             top_k: Some(20),
             max_tokens: 4096,
+            reasoning_effort: None,
         }
     }
 }

@@ -29,6 +29,90 @@ pub struct SamplingParams {
     pub max_tokens: u32,
 }
 
+/// Thinking-level control for Qwen4-style models, sent as the top-level `reasoning_effort`
+/// field (verified against llmster: an invalid value returns a structured 400 listing the
+/// supported set — `none`, `minimal`, `low`, `medium`, `high`, `xhigh`; `chat_template_kwargs`
+/// variants are silently ignored by this server). `None` = don't send the field (server default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    /// Most thorough thinking; slowest responses.
+    XHigh,
+    /// Deep thinking for complex tasks.
+    High,
+    /// Common tasks — a good quality/speed balance.
+    Medium,
+    /// Fast responses with light thinking.
+    Low,
+    /// Barely any thinking.
+    Minimal,
+    /// Thinking disabled entirely (no `reasoning_content` in the stream).
+    None_,
+}
+
+impl ReasoningEffort {
+    /// Test anchor: the cycle-coverage test walks `ALL` to prove no level is unreachable.
+    #[cfg(test)]
+    pub const ALL: [ReasoningEffort; 6] = [
+        ReasoningEffort::XHigh,
+        ReasoningEffort::High,
+        ReasoningEffort::Medium,
+        ReasoningEffort::Low,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::None_,
+    ];
+
+    /// Wire value sent as top-level `reasoning_effort`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::XHigh => "xhigh",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Minimal => "minimal",
+            Self::None_ => "none",
+        }
+    }
+
+    /// Parse a config/UI value case-insensitively; `off`-style spellings map to the disabled
+    /// level. Covers exactly the server-supported set plus friendly aliases.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "xhigh" | "x-high" => Some(Self::XHigh),
+            "high" => Some(Self::High),
+            "medium" | "med" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            "minimal" | "min" => Some(Self::Minimal),
+            "none" | "off" | "disable" | "disabled" => Some(Self::None_),
+            _ => None,
+        }
+    }
+
+    /// Short label for the sidebar / status display.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::XHigh => "xhigh",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Minimal => "minimal",
+            Self::None_ => "off",
+        }
+    }
+
+    /// Next level for the ctrl+t cycle (wraps around). Order: off → minimal → low → medium
+    /// → high → xhigh → off.
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::None_ => Self::Minimal,
+            Self::Minimal => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::XHigh,
+            Self::XHigh => Self::None_,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ChunkEvent {
     Token(String),
@@ -209,6 +293,7 @@ impl LlmClient {
         messages: &[Value],
         tools: &[Value],
         params: &SamplingParams,
+        effort: Option<ReasoningEffort>,
     ) -> Result<EventSource> {
         let mut body = serde_json::json!({
             "model": model,
@@ -220,6 +305,11 @@ impl LlmClient {
         });
         if let Some(k) = params.top_k {
             body["top_k"] = serde_json::json!(k);
+        }
+        // Qwen4 thinking control: top-level field, validated server-side (llmster 400s on an
+        // unknown value listing the supported set). chat_template_kwargs variants are ignored.
+        if let Some(e) = effort {
+            body["reasoning_effort"] = serde_json::json!(e.as_str());
         }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
@@ -366,6 +456,7 @@ fn snippet(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn feed(json_lines: &[&str]) -> AssistantTurn {
         let mut turn = AssistantTurn::default();
@@ -446,6 +537,61 @@ mod tests {
         assert!(parse_chunk("not json").is_err());
     }
 
+    #[test]
+    fn reasoning_effort_parse_and_wire_values() {
+        for (input, expected) in [
+            ("xhigh", ReasoningEffort::XHigh),
+            ("HIGH", ReasoningEffort::High),
+            (" low ", ReasoningEffort::Low),
+            ("minimal", ReasoningEffort::Minimal),
+            ("none", ReasoningEffort::None_),
+            ("off", ReasoningEffort::None_),
+            ("disabled", ReasoningEffort::None_),
+        ] {
+            assert_eq!(ReasoningEffort::parse(input), Some(expected), "{input}");
+        }
+        // wire values must match what llmster accepts (verified: invalid → structured 400)
+        for lvl in ReasoningEffort::ALL {
+            assert!(
+                ["none", "minimal", "low", "medium", "high", "xhigh"].contains(&lvl.as_str()),
+                "{} not a server-supported value",
+                lvl.as_str()
+            );
+        }
+        assert_eq!(ReasoningEffort::None_.short(), "off"); // display label, not wire value
+    }
+
+    #[test]
+    fn reasoning_effort_cycles_cover_all_levels() {
+        // ctrl+t uses ReasoningEffort::next_cycle: off → minimal → low → medium → high → xhigh → off
+        let mut cur = Some(ReasoningEffort::None_);
+        let mut seen = vec![ReasoningEffort::Minimal];
+        for _ in 0..6 {
+            let next = match cur {
+                None => ReasoningEffort::Minimal, // mirrors cycle_reasoning_effort's None arm
+                Some(e) => e.next_cycle(),
+            };
+            seen.push(next);
+            cur = Some(next);
+        }
+        assert_eq!(cur, Some(ReasoningEffort::None_)); // full cycle returns to off
+        for lvl in ReasoningEffort::ALL {
+            assert!(seen.contains(&lvl), "missing level {}", lvl.as_str());
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_parse_covers_server_set_and_aliases() {
+        // the exact set llmster reports in its 400 error, plus friendly aliases
+        for s in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+            assert!(ReasoningEffort::parse(s).is_some(), "{s} must parse");
+        }
+        for s in ["off", "disabled", "min", "med", "X-HIGH", " High "] {
+            assert!(ReasoningEffort::parse(s).is_some(), "{s:?} alias must parse");
+        }
+        assert!(ReasoningEffort::parse("ultra").is_none());
+    }
+
     /// Regression: when a single TCP read delivers content + finish + `[DONE]` together,
     /// the already-parsed events must still be delivered before `None`.
     #[tokio::test]
@@ -477,5 +623,53 @@ mod tests {
             ChunkEvent::Done { .. }
         ));
         assert!(src.next_event(&cancel).await.unwrap().is_none());
+    }
+
+    /// Live regression for "thinking never shows up": drives the real client against llmster
+    /// and asserts `reasoning_effort: "none"` suppresses reasoning chunks while `"high"`
+    /// produces them. Run with a server up:
+    /// `RE_LLMSTER_URL=http://host:port cargo test -- --ignored live_reasoning`
+    #[tokio::test]
+    #[ignore = "live llmster server — needs RE_LLMSTER_URL or the default host"]
+    async fn live_reasoning_effort_controls_thinking() {
+        let base = std::env::var("RE_LLMSTER_URL")
+            .unwrap_or_else(|_| "http://192.168.2.227:1234".into());
+        let client = LlmClient::new(&base, "");
+
+        async fn drain(client: &LlmClient, effort: Option<ReasoningEffort>) -> (usize, usize) {
+            let params = SamplingParams {
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: Some(20),
+                max_tokens: 300,
+            };
+            let mut src = client
+                .chat_stream(
+                    "qwen4",
+                    &[json!({"role":"user","content":"What is 17*23? Answer with the number."})],
+                    &[],
+                    &params,
+                    effort,
+                )
+                .await
+                .expect("chat_stream");
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let (mut reasoning, mut content) = (0usize, 0usize);
+            while let Some(ev) = src.next_event(&cancel).await.unwrap() {
+                match ev {
+                    ChunkEvent::Reasoning(t) => reasoning += t.len(),
+                    ChunkEvent::Token(t) => content += t.len(),
+                    _ => {}
+                }
+            }
+            (reasoning, content)
+        }
+
+        let (r_off, c_off) = drain(&client, Some(ReasoningEffort::None_)).await;
+        assert_eq!(r_off, 0, "effort=none must not stream reasoning");
+        assert!(c_off > 0, "effort=none still must answer");
+
+        let (r_on, _) = drain(&client, Some(ReasoningEffort::High)).await;
+        assert!(r_on > 0, "effort=high must stream reasoning");
     }
 }

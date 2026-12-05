@@ -19,7 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
 use crate::config::{self, Config};
 use crate::llmster::{ModelInfo, ServerClient};
-use crate::openai::{LlmClient, SamplingParams};
+use crate::openai::{LlmClient, ReasoningEffort, SamplingParams};
 use crate::session;
 use crate::tools::Registry;
 
@@ -340,6 +340,9 @@ pub struct App {
     pub models: Vec<ModelInfo>,
     /// Resolved model id for the current server (None = unresolved / auto failed).
     pub active_model: Option<String>,
+    /// Thinking level applied to requests (ctrl+t cycles it); shown next to the model in
+    /// the sidebar. `None` = field not sent, server default applies.
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub mcp_status: Vec<(String, bool)>,
     /// Session store; None when no state dir exists (persistence disabled).
     pub sessions_store: Option<session::Store>,
@@ -456,11 +459,29 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         Some((s, m)) => (Some(s), Some(m)),
         None => (None, None),
     };
+    // Thinking level from config (None = field not sent, server default applies). An invalid
+    // value degrades to unset with a status warning rather than failing startup.
+    let (reasoning_effort, effort_warn) = match cfg.model.reasoning_effort.as_deref() {
+        None => (None, None),
+        Some(s) => match ReasoningEffort::parse(s) {
+            Some(e) => (Some(e), None),
+            None => (
+                None,
+                Some((
+                    format!(
+                        "invalid model.reasoning_effort `{s}` — expected none|minimal|low|medium|high|xhigh; using server default"
+                    ),
+                    MsgKind::Error,
+                )),
+            ),
+        },
+    };
     let mut app = App {
         cfg_path: cfg_path.clone(),
         root,
         models,
         active_model,
+        reasoning_effort,
         mcp_status,
         sessions_store,
         session: resumed_session,
@@ -486,6 +507,9 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         cfg,
     };
 
+    if let Some(warn) = effort_warn {
+        app.status_msg = Some(warn);
+    }
     if let Some(id) = &app.active_model {
         app.transcript.push(Block::Note(
             NoteKind::Info,
@@ -622,6 +646,7 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             KeyCode::Char('o') => open_sessions(app),
             KeyCode::Char('d') => open_next_diff(app),
             KeyCode::Char('h') => app.view = View::Help,
+            KeyCode::Char('t') => cycle_reasoning_effort(app),
             _ => {}
         }
     }
@@ -695,6 +720,20 @@ fn open_settings(app: &mut App) {
         ],
     };
     app.view = View::Settings(st);
+}
+
+/// Cycle the thinking level: off → minimal → low → medium → high → xhigh → off. Applies from
+/// the next turn; the sidebar shows the current value next to the model name.
+fn cycle_reasoning_effort(app: &mut App) {
+    let next = match app.reasoning_effort {
+        None => ReasoningEffort::Minimal, // field not sent yet → enter the cycle at minimal
+        Some(e) => e.next_cycle(),
+    };
+    app.reasoning_effort = Some(next);
+    app.status_msg = Some((
+        format!("thinking: {}", next.short()),
+        MsgKind::Info,
+    ));
 }
 
 fn open_next_diff(app: &mut App) {
@@ -1039,14 +1078,20 @@ async fn send_turn(app: &mut App) {
 
     // Resolve the model for this request (settings may have changed the server).
     let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
-    let model_id = match server.resolve_model(&app.cfg.model.name).await {
-        Ok((id, _)) => id,
+    let (model_id, resolved_info) = match server.resolve_model(&app.cfg.model.name).await {
+        Ok(pair) => pair,
         Err(e) => {
             app.status_msg = Some((format!("model resolve failed: {e:#}"), MsgKind::Error));
             return;
         }
     };
     app.active_model = Some(model_id.clone());
+    // Keep the sidebar in sync with what resolve picked (pinned model, refresh, etc.).
+    if let Some(info) = resolved_info {
+        if !app.models.iter().any(|m| m.id == info.id) {
+            app.models.push(info);
+        }
+    }
 
     app.transcript.push(Block::User(text.clone()));
     app.input = Editor::default();
@@ -1070,6 +1115,7 @@ async fn send_turn(app: &mut App) {
             top_k: app.cfg.model.top_k,
             max_tokens: app.cfg.model.max_tokens,
         },
+        reasoning_effort: app.reasoning_effort,
         // The renderer assumes the OUTPUT_FORMAT contract; append it to whatever prompt
         // is configured (default or user-written) so display stays well-formed.
         system_prompt: format!(

@@ -213,7 +213,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        "enter send · ctrl+o sessions · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help"
+        "enter send · ctrl+t thinking · ctrl+o sessions · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help"
             .to_string()
     };
     let (right, right_style) = match &app.status_msg {
@@ -461,9 +461,18 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         } else {
             theme.muted_style()
         };
+        // thinking level rides next to the active model: "⚡ qwen4 (high)"
+        let effort = if active {
+            app.reasoning_effort
+                .map(|e| format!(" ({})", e.short()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         out.push(Line::from(vec![
             Span::styled(format!("  {mark} "), style),
             Span::styled(m.id.clone(), style),
+            Span::styled(effort, theme.muted_style()),
         ]));
     }
     out.push(Line::default());
@@ -869,11 +878,15 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 15] = [
+    let rows: [(&str, &str); 16] = [
         ("enter", "send message"),
         ("ctrl+j", "newline in input"),
         ("esc", "cancel generation (while running)"),
         ("ctrl+d", "open next file-edit diff"),
+        (
+            "ctrl+t",
+            "cycle thinking level: off → low → high → xhigh (Qwen4-style)",
+        ),
         (
             "ctrl+s",
             "settings: server, sampling params, theme, system prompt",

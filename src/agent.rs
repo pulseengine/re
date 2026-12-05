@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::openai::{AssistantTurn, ChunkEvent, LlmClient, SamplingParams};
+use crate::openai::{AssistantTurn, ChunkEvent, LlmClient, ReasoningEffort, SamplingParams};
 use crate::tools::Registry;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +45,8 @@ pub struct TurnConfig {
     pub model: String,
     pub params: SamplingParams,
     pub system_prompt: String,
+    /// Thinking level for Qwen4-style models; `None` = don't send the field.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 pub struct Agent {
@@ -88,7 +90,13 @@ impl Agent {
 
             let mut src = match self
                 .llm
-                .chat_stream(&cfg.model, &request_messages, &tools_spec, &cfg.params)
+                .chat_stream(
+                    &cfg.model,
+                    &request_messages,
+                    &tools_spec,
+                    &cfg.params,
+                    cfg.reasoning_effort,
+                )
                 .await
             {
                 Ok(src) => src,

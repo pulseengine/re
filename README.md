@@ -64,6 +64,7 @@ visual row so the caret stays reachable on wrapped lines.
 | `ctrl+j` | newline in the input (multi-line messages) |
 | `esc` | cancel generation while it is running |
 | `ctrl+d` | open the next file-edit diff (cycles through them) |
+| `ctrl+t` | cycle thinking level: off → minimal → low → medium → high → xhigh (Qwen4-style models; shown next to the model in the sidebar) |
 | `ctrl+s` | settings: server, sampling params, theme, system prompt |
 | `ctrl+l` | model picker — pin a model or switch back to auto-detect |
 | `ctrl+o` | sessions: resume another, start new (`n`), delete (`d`, twice) |
@@ -144,6 +145,9 @@ temperature = 0.7
 top_p = 0.95
 # top_k = 20       # omit the key to stop sending it (settings UI: "off")
 max_tokens = 4096
+# reasoning_effort = "high"   # thinking level for Qwen4-style models:
+#                             # none|minimal|low|medium|high|xhigh. Omit = server default;
+#                             # ctrl+t overrides at runtime without rewriting this file
 
 [system]
 prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row

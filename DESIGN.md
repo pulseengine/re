@@ -77,6 +77,8 @@ temperature = 0.2
 top_p = 0.95
 top_k = 20         # passed through in the request body; servers ignore unknown fields
 max_tokens = 4096
+# reasoning_effort = "high"   # Qwen4-style thinking level: none|minimal|low|medium|high|xhigh;
+                              # omit = don't send (server default); ctrl+t overrides at runtime
 
 [system]
 prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
@@ -111,7 +113,9 @@ a config written before a new tool shipped does not pick it up automatically (e.
 
 - Request: standard `chat/completions`, `stream: true`. Body always carries `temperature`,
   `top_p`, `max_tokens`; `top_k` is an extra field llmster accepts (LM Studio sampling
-  params) and other servers ignore.
+  params) and other servers ignore. Thinking level rides as top-level `reasoning_effort`
+  (Qwen4-style; llmster validates it server-side — unknown values get a structured 400
+  listing the supported set, while `chat_template_kwargs` variants are silently ignored).
 - SSE: buffer by `\n`, dispatch on `data:` payloads, terminate on `[DONE]`. A chunk may
   carry both `delta.content` and `delta.tool_calls[]`; tool calls arrive **incrementally**
   (`index` identifies the call; `id`/`name` in the first fragment, `function.arguments` as
@@ -200,7 +204,9 @@ the caret stays reachable) · status line with key hints. Right sidebar (toggle 
 counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
 
 Keys: `Enter` send · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
-`s` settings · `m` models (Enter pins model, `a` back to auto) · `o` sessions picker ·
+`s` settings · `m` models (Enter pins model, `a` back to auto) · `t` thinking level cycle
+(off → minimal → low → medium → high → xhigh; shown next to the active model in the
+sidebar, sent as top-level `reasoning_effort`) · `o` sessions picker ·
 `?` help · `Ctrl+Q` quit.
 
 ## Error handling
