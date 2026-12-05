@@ -14,10 +14,11 @@ MCP tools defined in TOML config.
 - Auto-detect the *active* model: `GET /api/v1/models` → first LLM with
   `loaded_instances`; fallback to `GET /v1/models` first entry.
 - Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped),
-  `web_fetch` (keyless web search: Bing → DuckDuckGo fallback chain).
+  `web_fetch` (keyless web search via curl: Bing → DuckDuckGo fallback chain).
   Every file mutation renders a unified diff (inline summary + full-screen viewer).
 - MCP servers declared in config (stdio JSON-RPC) become model-callable tools.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
+  thinking level for Qwen4-style models (`reasoning_effort`, cycled at runtime with `ctrl+t`),
   server URL/token all live in one TOML file **and** are editable from the TUI at runtime.
 
 **Non-goals (v1)**: HTTP/SSE MCP transport, image/vision input, remote editors, model
@@ -137,7 +138,7 @@ models must cope, so caps are stated in tool descriptions.
 | `write` | `path`, `content` | creates parents; **diff against previous content when the file existed** |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
-| `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints, no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; fixed 15 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
+| `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints fetched via **curl** (its browser-like TLS fingerprint passes bot checks that embedded clients fail), no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; 30 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a
@@ -225,13 +226,18 @@ sidebar, sent as top-level `reasoning_effort`) · `o` sessions picker ·
 
 Unit: SSE parser (split/multi-line/`[DONE]`, tool-call delta merge incl. split ids), edit
 uniqueness semantics, diff stats, config round-trip + defaults for omitted keys
-(unknown fields are rejected via `deny_unknown_fields`), MCP frame codec
+(unknown fields are rejected via `deny_unknown_fields`; includes a `reasoning_effort`
+parse/round-trip regression), MCP frame codec
 (encode/decode/split frames), web SERP parsers (Bing redirect
-base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership), session
+base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership), thinking-level
+enum (wire values match the server-supported set; ctrl+t cycle covers every level), session
 store (append vs. rewrite sync, torn-line tolerance, per-cwd listing order, lock
 reclamation of dead pids, id uniqueness) and transcript replay from persisted history
 (tool status/summary derivation, dangling-call marking). Input folding is unit-tested at
 the editor level (`segs`/`caret_seg`/`visual_row`, offset-preserving up/down round trips).
+Ignored live tests (run with `cargo test -- --ignored`) drive the real network: web SERP
+fetch through curl and — against a running llmster — that `reasoning_effort: "none"` streams
+no reasoning chunks while `"high"` does.
 E2E: a local mock llmster (SSE chat completions with one scripted tool call) driven through
 the real TUI in a PTY — verify streaming render, tool execution, diff display, settings save.
 Session behavior is smoke-tested the same way (pyte screen assertions): auto-resume replay,

@@ -99,7 +99,7 @@ you launched `re` from):
 | `write` | create or replace an entire file |
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 | `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
-| `web_fetch` | keyless web search (Bing with DuckDuckGo fallback); numbered title/url/snippet results, no API key needed |
+| `web_fetch` | keyless web search (Bing with DuckDuckGo fallback, fetched via curl); numbered title/url/snippet results, no API key needed |
 
 Commands run with your permissions in the launch directory — the same trust model as any
 coding agent. Every built-in is toggled via `[agent].allow_tools` (remove `"bash"` to
