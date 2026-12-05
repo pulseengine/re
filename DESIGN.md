@@ -35,7 +35,7 @@ flowchart LR
   subgraph Agent task [same runtime, spawned]
     AG[Agent loop: stream → tools → repeat] --> OA[OpenAI streaming client]
     AG --> REG[Tool registry]
-    REG --> BUILTIN[built-ins search/read/write/edit/bash]
+    REG --> BUILTIN[built-ins search/read/write/edit/bash/web_search]
     REG --> MCP[MCP clients ×N]
   end
   OA -- SSE chunks --> SM
@@ -53,7 +53,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 
 | file | responsibility |
 |---|---|
-| `main.rs` | clap CLI: `re` (chat, default; `--new` skips auto-resume), `re probe`, `re init`, `re config path`, `re sessions [--rm <id>]`; tracing → `$XDG_STATE_HOME/re/re.log` |
+| `main.rs` | clap CLI: `re` (chat, default; `--new` skips auto-resume), `re probe`, `re init`, `re config-path`, `re sessions [--rm <id>]`; tracing → `$XDG_STATE_HOME/re/re.log` |
 | `config.rs` | TOML schema, defaults, load/save (atomic tmp+rename), path precedence `--config > $RE_CONFIG > ~/.config/re/config.toml` |
 | `llmster.rs` | model discovery + active-model detection; server health probe |
 | `openai.rs` | `/v1/chat/completions` streaming client: SSE line parser, tool-call delta accumulation by index |
@@ -102,6 +102,10 @@ sidebar = true
 Save is a full serde round-trip (we own every field) followed by atomic replace. The TUI's
 settings view edits a copy; `Ctrl+S` persists and the agent picks it up on the next request
 — no restart needed.
+
+`agent.allow_tools` is an explicit allow-list that fully replaces the built-in defaults, so
+a config written before a new tool shipped does not pick it up automatically (e.g.
+`web_search`). Fix: add the name to the list, or delete the key to restore all defaults.
 
 ## OpenAI protocol notes
 

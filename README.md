@@ -101,7 +101,11 @@ you launched `re` from):
 | `web_search` | keyless web search (Bing with DuckDuckGo fallback); numbered title/url/snippet results, no API key needed |
 
 Commands run with your permissions in the launch directory — the same trust model as any
-coding agent. Disable it by removing `"bash"` from `agent.allow_tools`.
+coding agent. Every built-in is toggled via `[agent].allow_tools` (remove `"bash"` to
+disable shell access). Note that this list *replaces* the defaults: a config written
+before a tool shipped does not pick it up automatically, so if `web_search` (or anything
+else) is missing from your sidebar, add its name to the list — or delete the key entirely
+to fall back to all defaults.
 
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
@@ -166,6 +170,10 @@ sidebar = true     # models + tools sidebar in the main view
   then set `[server].url` explicitly if it isn't on the default address.
 - **`no models available`** — load a model in LM Studio, or pin one with
   `[model].name`.
+- **A built-in tool is missing from the sidebar** — tools are opt-in via
+  `agent.allow_tools`, and existing configs do not gain new tools on upgrade. Add the
+  name (e.g. `"web_search"`) to `[agent].allow_tools` in config.toml, or remove the key
+  to restore the full default set.
 - **Config errors at startup** (unknown key, bad value) are printed to stderr;
   fix the TOML and relaunch. `re init` never overwrites an existing file.
 - **Logs:** `~/.local/state/re/re.log` (rotates once at 2 MB). Raise verbosity
