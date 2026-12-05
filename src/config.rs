@@ -329,4 +329,27 @@ url = "http://a:1"
             r.err()
         );
     }
+
+    #[test]
+    fn model_reasoning_effort_parses_and_roundtrips() {
+        // Regression: a config carrying `reasoning_effort` must parse (it was reported as an
+        // unknown-field error), survive a save round-trip, and default to None when omitted.
+        let c: Config = toml::from_str(
+            r#"
+[model]
+name = "qwen4"
+reasoning_effort = "high"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.model.reasoning_effort.as_deref(), Some("high"));
+
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.model.reasoning_effort.as_deref(), Some("high"));
+
+        // omitted key → None (field not sent, server default applies)
+        let c2: Config = toml::from_str("[model]\nname = \"qwen4\"\n").unwrap();
+        assert_eq!(c2.model.reasoning_effort, None);
+    }
 }
