@@ -84,7 +84,8 @@ name = ""          # empty = auto-detect active model each start
 temperature = 0.2
 top_p = 0.95
 top_k = 20         # passed through in the request body; servers ignore unknown fields
-max_tokens = 4096
+# max_tokens = 4096   # omitted (default) = auto: not sent per-request; the meter/compaction
+#                     # budget comes from the server-reported window of the selected model
 # reasoning_effort = "high"   # Qwen4-style thinking level: none|minimal|low|medium|high|xhigh;
                               # omit = don't send (server default); ctrl+t overrides at runtime
 
@@ -106,7 +107,8 @@ auto_resume = true   # resume the most recent session for this cwd on start
 
 [context]
 auto_compact = true  # summarize older history at a turn boundary when estimated
-                     # context reaches threshold × model.max_tokens
+                     # context reaches threshold × budget (server-reported window, or
+                     # [model].max_tokens when explicitly set)
 threshold = 0.75     # trigger fraction; drawn as the │ marker on the ctx meter
 
 [ui]
@@ -124,8 +126,9 @@ a config written before a new tool shipped does not pick it up automatically (e.
 
 ## OpenAI protocol notes
 
-- Request: standard `chat/completions`, `stream: true`. Body always carries `temperature`,
-  `top_p`, `max_tokens`; `top_k` is an extra field llmster accepts (LM Studio sampling
+- Request: standard `chat/completions`, `stream: true`. Body always carries `temperature`
+  and `top_p`; `max_tokens` only when `[model].max_tokens` is set (unset = server default);
+  `top_k` is an extra field llmster accepts (LM Studio sampling
   params) and other servers ignore. Thinking level rides as top-level `reasoning_effort`
   (Qwen4-style; llmster validates it server-side — unknown values get a structured 400
   listing the supported set, while `chat_template_kwargs` variants are silently ignored).

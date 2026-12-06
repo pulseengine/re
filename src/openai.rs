@@ -26,7 +26,9 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// `None` = do not send the field at all.
     pub top_k: Option<i64>,
-    pub max_tokens: u32,
+    /// Per-response cap; `None` (the default from config) leaves the field out so the server
+    /// applies its own limit.
+    pub max_tokens: Option<u32>,
 }
 
 /// Thinking-level control for Qwen4-style models, sent as the top-level `reasoning_effort`
@@ -402,8 +404,11 @@ impl LlmClient {
             "stream_options": { "include_usage": true },
             "temperature": params.temperature,
             "top_p": params.top_p,
-            "max_tokens": params.max_tokens,
         });
+        if let Some(mt) = params.max_tokens {
+            // Omitted entirely when unset: the server's own default applies.
+            body["max_tokens"] = serde_json::json!(mt);
+        }
         let (base, path, token, minimal) = self.route_for(model);
 
         if let Some(k) = params.top_k {
@@ -833,7 +838,7 @@ mod tests {
                 temperature: 0.6,
                 top_p: 0.95,
                 top_k: Some(20),
-                max_tokens: 300,
+                max_tokens: Some(300),
             };
             let mut src = client
                 .chat_stream(

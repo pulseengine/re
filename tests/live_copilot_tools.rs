@@ -22,7 +22,7 @@ async fn tool_round_trip_against_copilot() {
     let agent = Agent::new(llm, Arc::new(Registry::new(root, &[])));
     let cfg = TurnConfig {
         model: model.clone(),
-        params: SamplingParams { temperature: 0.2, top_p: 0.95, top_k: None, max_tokens: 2048 },
+        params: SamplingParams { temperature: 0.2, top_p: 0.95, top_k: None, max_tokens: Some(2048) },
         system_prompt: "You are a coding agent. Use tools when asked.".into(),
         reasoning_effort: None,
     };

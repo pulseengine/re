@@ -158,7 +158,7 @@ async fn copilot_full_round_trip_offline() {
         temperature: 0.2,
         top_p: 0.95,
         top_k: Some(20), // must be stripped in copilot mode
-        max_tokens: 1024,
+        max_tokens: Some(1024),
     };
     let mut src = llm
         .chat_stream(

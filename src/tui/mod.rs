@@ -1297,7 +1297,10 @@ fn open_settings(app: &mut App) {
                 Some(k) => k.to_string(),
                 None => "off".into(),
             },
-            app.cfg.model.max_tokens.to_string(),
+            match app.cfg.model.max_tokens {
+                Some(v) => v.to_string(),
+                None => "auto".into(),
+            },
             app.cfg.ui.theme.clone(),
         ],
     };
@@ -2435,12 +2438,35 @@ pub(crate) fn gh_context_window(models: &[ModelInfo], active_id: Option<&str>) -
     m.context_length.filter(|c| *c > 0)
 }
 
-/// Context budget in tokens: the selected Copilot model's own window when known, else
-/// `model.max_tokens` from the config — the deployment's declared working window (see README;
-/// the compaction threshold is a fraction of this).
+/// The selected *local* model's server-reported window — LM Studio/llmster expose the loaded
+/// instance's `context_length` via `/api/v1/models` — when known.
+pub(crate) fn local_context_window(
+    models: &[ModelInfo],
+    active_id: Option<&str>,
+) -> Option<u64> {
+    let m = models
+        .iter()
+        .find(|m| !m.via_copilot && Some(m.id.as_str()) == active_id)?;
+    m.context_length.filter(|c| *c > 0)
+}
+
+/// Context budget in tokens: an explicit `[model].max_tokens` wins (the user overrode
+/// auto-discovery); else the selected model's server-reported window — Copilot capabilities or
+/// LM Studio's loaded-instance `context_length`. Unknown → 0: the meter shows raw tokens and
+/// auto-compaction stays off rather than guessing. The compaction threshold is a fraction of
+/// this (see README).
 pub(crate) fn context_budget(app: &App) -> u64 {
-    gh_context_window(&app.models, app.active_model.as_deref())
-        .unwrap_or(app.cfg.model.max_tokens as u64)
+    budget_from(app.cfg.model.max_tokens, &app.models, app.active_model.as_deref())
+}
+
+/// Pure precedence rules behind [`context_budget`] (unit-tested without an App).
+fn budget_from(cfg_max_tokens: Option<u32>, models: &[ModelInfo], active_id: Option<&str>) -> u64 {
+    if let Some(v) = cfg_max_tokens {
+        return v as u64;
+    }
+    gh_context_window(models, active_id)
+        .or_else(|| local_context_window(models, active_id))
+        .unwrap_or(0)
 }
 
 /// Threshold in tokens for auto-compaction (0 when disabled or no budget).
@@ -2634,9 +2660,14 @@ fn save_settings(app: &mut App) {
             Err(_) => return fail("model.top_k", "number or `off`".into()),
         },
     };
-    let max_tokens: u32 = match e[5].parse() {
-        Ok(v) => v,
-        Err(_) => return fail("model.max_tokens", "not a number".into()),
+    // Empty / `auto` leaves the field out of requests and lets re use the window the server
+    // reports for the selected model (see `context_budget`).
+    let max_tokens: Option<u32> = match e[5].trim().to_lowercase().as_str() {
+        "" | "auto" | "off" => None,
+        s => match s.parse() {
+            Ok(v) => Some(v),
+            Err(_) => return fail("model.max_tokens", "number or `auto`".into()),
+        },
     };
     let theme = e[6].trim().to_lowercase();
     if theme != "dark" && theme != "light" {
@@ -2865,6 +2896,24 @@ mod tests {
         assert_eq!(gh_context_window(&models, None), None);
         // Copilot model without a reported window → None (no guessing).
         assert_eq!(gh_context_window(&models, Some("claude-sonnet-4.5")), None);
+    }
+
+    #[test]
+    fn context_budget_prefers_config_then_server_reported_windows() {
+        let models = vec![
+            mi("qwen4", false, Some(262_144)), // LM Studio loaded instance reports its window
+            mi("gpt-4o", true, Some(128_000)),
+            mi("no-caps-local", false, None),
+        ];
+        // Auto (no [model].max_tokens): the selected model's reported window drives it —
+        // local models too, not just Copilot.
+        assert_eq!(budget_from(None, &models, Some("qwen4")), 262_144);
+        assert_eq!(budget_from(None, &models, Some("gpt-4o")), 128_000);
+        // Unknown window → 0: meter shows raw tokens, auto-compaction stays off.
+        assert_eq!(budget_from(None, &models, Some("no-caps-local")), 0);
+        assert_eq!(budget_from(None, &models, None), 0);
+        // An explicit config value overrides auto-discovery entirely.
+        assert_eq!(budget_from(Some(4096), &models, Some("qwen4")), 4096);
     }
 
     #[test]

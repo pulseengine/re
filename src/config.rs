@@ -124,14 +124,15 @@ pub struct LspServerCmd {
 }
 
 /// Automatic context compaction: when the estimated session token count reaches
-/// `threshold × model.max_tokens`, the older conversation is summarized by the model and
-/// replaced with a compact summary plus the recent tail.
+/// `threshold × context budget`, the older conversation is summarized by the model and
+/// replaced with a compact summary plus the recent tail. The budget is the server-reported
+/// window of the selected model, or `[model].max_tokens` when explicitly set.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {
     /// Run compaction automatically at turn boundaries (false = only show the meter).
     pub auto_compact: bool,
-    /// Fraction (0..1] of `model.max_tokens` that triggers compaction. Default 0.75.
+    /// Fraction (0..1] of the context budget that triggers compaction. Default 0.75.
     pub threshold: f32,
 }
 
@@ -190,7 +191,13 @@ pub struct ModelConfig {
     /// only applies when the whole `[model]` table is absent from a fresh config.
     #[serde(default)]
     pub top_k: Option<i64>,
-    pub max_tokens: u32,
+    /// Per-response token cap sent as `max_tokens`. Omit (the default) to leave the field
+    /// out of requests entirely — the server applies its own limit, and re's context meter /
+    /// auto-compaction budget come from the window the server reports for the selected model
+    /// (LM Studio's loaded-instance `context_length`, Copilot `/models` capabilities). Set a
+    /// number to override both: the value is sent with every request and used as the budget.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
     /// Thinking level for Qwen4-style models (`none|minimal|low|medium|high|xhigh`, sent as
     /// the top-level `reasoning_effort`). Omit = don't send the field (server default);
     /// ctrl+t in the TUI overrides it at runtime without rewriting this file.
@@ -205,7 +212,7 @@ impl Default for ModelConfig {
             temperature: 0.2,
             top_p: 0.95,
             top_k: Some(20),
-            max_tokens: 4096,
+            max_tokens: None, // auto: server-reported window, no per-response cap sent
             reasoning_effort: None,
         }
     }
@@ -411,7 +418,7 @@ url = "http://a:1"
         )
         .unwrap();
         assert_eq!(c.server.url, "http://a:1");
-        assert_eq!(c.model.max_tokens, 4096);
+        assert_eq!(c.model.max_tokens, None, "omitted max_tokens = auto-discover");
         assert!(!c.agent.allow_tools.is_empty());
         assert_eq!(c.ui.theme, "dark");
     }

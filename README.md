@@ -276,7 +276,9 @@ name = ""          # empty = auto-detect the loaded model from the server
 temperature = 0.7
 top_p = 0.95
 # top_k = 20       # omit the key to stop sending it (settings UI: "off")
-max_tokens = 4096
+# max_tokens = 4096   # omitted (default) = auto: no per-response cap is sent and re uses
+#                     # the context window the server reports for the selected model; set a
+#                     # number to override both (settings UI shows it as "auto" when unset)
 # reasoning_effort = "high"   # thinking level for Qwen4-style models:
 #                             # none|minimal|low|medium|high|xhigh. Omit = server default;
 #                             # ctrl+t overrides at runtime without rewriting this file
@@ -295,7 +297,8 @@ auto_resume = true   # resume this directory's most recent session on start
 
 [context]
 auto_compact = true  # summarize older history automatically when the estimated
-                     # context reaches threshold × model.max_tokens at a turn boundary
+                     # context reaches threshold × budget at a turn boundary
+                     # (budget = server-reported window, or [model].max_tokens if set)
 threshold = 0.75     # fraction (0..1] that triggers compaction; shown as the │
                      # marker on the ctx meter in the sidebar's CONTEXT section
 
@@ -322,11 +325,17 @@ sidebar = true     # models + tools sidebar in the main view
 
 The sidebar's CONTEXT section shows a context meter — `░░░░░░░│░░░░` with exact token
 counts (`8.2k / 131k tok · auto@75%`) — where the fill is the estimated session token
-usage against `model.max_tokens`, the `│` marks the compaction threshold, and the color
+usage against the **context budget**, the `│` marks the compaction threshold, and the color
 warms from accent → warning as the threshold approaches (error past 100%). During a turn
 the meter moves live with the streamed tokens.
 
-When usage reaches `threshold × model.max_tokens` at the end of a turn — or immediately
+The budget is discovered automatically: LM Studio/llmster report the loaded instance's
+`context_length` via `/api/v1/models`, and Copilot models report their window through the
+`/models` capabilities (the sidebar marks those with `[gh]`). An explicit `model.max_tokens`
+overrides discovery. When no window is known, the meter shows raw token counts and
+auto-compaction stays off rather than guessing.
+
+When usage reaches `threshold × budget` at the end of a turn — or immediately
 on startup/resume if a restored session already sits over the threshold — `re`
 automatically asks the model to summarize the older conversation and keeps a compact
 summary plus the recent messages (never splitting a tool call from its result). The
@@ -334,15 +343,10 @@ compacted history is what gets persisted; a failed compaction leaves the convers
 untouched and retries at the next turn boundary. Set `auto_compact = false` to keep
 only the meter.
 
-Note: `model.max_tokens` also caps the model's per-response length, so treat it as your
-declared working window for both purposes — raise it (e.g. `16384`) if compaction fires
-before a response can finish.
-
-Exception: when a GitHub Copilot model is selected, its own context window (reported by
-the `/models` capabilities) replaces `model.max_tokens` as the meter/compaction budget —
-GHE windows are typically much larger than a local deployment's declared one, so compaction
-keys off the real limit instead of the llmster-tuned config. The sidebar marks this with
-`[gh]` next to the token counts. Models that don't report a window fall back to the config.
+Note: when you *do* set `model.max_tokens`, it is also sent as the per-response cap on
+every request — so treat it as your declared working window for both purposes; raise it
+(e.g. `16384`) if a response gets cut short. Left unset (the default), no cap is sent and
+the server's own limit applies.
 
 ## Troubleshooting
 
