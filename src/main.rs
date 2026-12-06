@@ -207,45 +207,101 @@ async fn probe_copilot(cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
+/// One device-flow login attempt against `domain` (None = github.com): authenticate,
+/// verify the endpoint serves models, persist credentials. Shared by the CLI flag and
+/// the interactive menu so both paths behave identically.
+async fn run_device_login(path: &std::path::Path, domain: Option<String>) -> Result<()> {
+    if let Some(d) = domain.as_deref() {
+        println!("logging in against GitHub Enterprise: {d}");
+    }
+    // Login bases follow the configured/derived hosts (tests inject local ones).
+    let login_base = match domain.as_deref() {
+        None => "https://github.com".to_string(),
+        Some(d) => format!("https://{d}"),
+    };
+    let github_api = copilot::github_api_base(domain.as_deref());
+    let auth = copilot::login(domain.as_deref(), &login_base, &github_api).await?;
+
+    // Verify the endpoint actually serves models before persisting.
+    let api_base = auth
+        .api_endpoint
+        .clone()
+        .unwrap_or_else(|| copilot::copilot_base_url(auth.enterprise_domain.as_deref()));
+    match copilot::list_models(&api_base, &auth.token).await {
+        Ok(models) => {
+            println!("\nendpoint {api_base} — {} models:", models.len());
+            for m in &models {
+                let ctx = m
+                    .context_length
+                    .map(|c| format!("  ctx={c}"))
+                    .unwrap_or_default();
+                println!("  {}{}", m.display_name, ctx);
+            }
+        }
+        Err(e) => eprintln!("warning: endpoint reachable but model listing failed: {e:#}"),
+    }
+
+    copilot::save_auth(path, &auth)?;
+    println!("\nsaved credentials to {}", path.display());
+    Ok(())
+}
+
+/// Character-based menu for `re auth login` without `--host`:
+///   1) github.com device registration (default)
+///   2) GitHub Enterprise — ask for the tenant URL, e.g. https://aptv.ghe.com
+///
+/// Returns the chosen domain (None = public github.com). Std-only I/O so it works
+/// over SSH and in CI-less environments; non-tty stdin falls back to option 1.
+fn login_menu() -> Result<Option<String>> {
+    use std::io::{BufRead, Write};
+
+    println!("re auth — choose where to register this device:");
+    println!("  1) github.com            (default)");
+    println!("  2) GitHub Enterprise     (provide a tenant URL, e.g. https://aptv.ghe.com)");
+    print!("choice [1/2]: ");
+    std::io::stdout().flush()?;
+
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    if stdin.lock().read_line(&mut line)? == 0 {
+        // Non-interactive stdin (piped/closed): keep the historical default.
+        println!("(no input — assuming github.com)");
+        return Ok(None);
+    }
+    match line.trim() {
+        "" | "1" => Ok(None),
+        "2" => loop {
+            print!("GHE URL (e.g. https://aptv.ghe.com): ");
+            std::io::stdout().flush()?;
+            let mut url = String::new();
+            if stdin.lock().read_line(&mut url)? == 0 {
+                println!("(no input — assuming github.com)");
+                return Ok(None);
+            }
+            match copilot::normalize_domain(&url) {
+                Some(d) => return Ok(Some(d)),
+                None => println!("  could not parse a host from {url:?} — try again"),
+            }
+        },
+        other => {
+            println!("unknown choice {other:?} — assuming github.com");
+            Ok(None)
+        }
+    }
+}
+
 /// `re auth login|status|logout` — GitHub Copilot credential management.
 async fn auth_cli(cmd: AuthCmd) -> Result<()> {
     let path = copilot::auth_path().context("cannot determine the state directory")?;
     match cmd {
         AuthCmd::Login { host } => {
-            let domain = host.as_deref().and_then(copilot::normalize_domain);
-            if let Some(d) = domain.as_deref() {
-                println!("logging in against GitHub Enterprise: {d}");
-            }
-            // Login bases follow the configured/derived hosts (tests inject local ones).
-            let login_base = match domain.as_deref() {
-                None => "https://github.com".to_string(),
-                Some(d) => format!("https://{d}"),
+            // No --host: show a small character-based menu (github.com vs GHE tenant).
+            // With --host the target is explicit and no prompt is needed.
+            let domain = match host.as_deref() {
+                Some(h) => copilot::normalize_domain(h),
+                None => login_menu()?,
             };
-            let github_api = copilot::github_api_base(domain.as_deref());
-            let auth = copilot::login(domain.as_deref(), &login_base, &github_api).await?;
-
-            // Verify the endpoint actually serves models before persisting.
-            let api_base = auth
-                .api_endpoint
-                .clone()
-                .unwrap_or_else(|| copilot::copilot_base_url(auth.enterprise_domain.as_deref()));
-            match copilot::list_models(&api_base, &auth.token).await {
-                Ok(models) => {
-                    println!("\nendpoint {api_base} — {} models:", models.len());
-                    for m in &models {
-                        let ctx = m
-                            .context_length
-                            .map(|c| format!("  ctx={c}"))
-                            .unwrap_or_default();
-                        println!("  {}{}", m.display_name, ctx);
-                    }
-                }
-                Err(e) => eprintln!("warning: endpoint reachable but model listing failed: {e:#}"),
-            }
-
-            copilot::save_auth(&path, &auth)?;
-            println!("\nsaved credentials to {}", path.display());
-            Ok(())
+            run_device_login(&path, domain).await
         }
         AuthCmd::Status => match copilot::load_auth(&path)? {
             None => {

@@ -162,11 +162,25 @@ model list) follows that host. Models are detected automatically from the Copilo
 endpoint; no manual model ids needed.
 
 ```sh
-re auth login                  # github.com — opens the device-flow page, prints a code
-re auth login --host ghe.corp.io   # GitHub Enterprise instance
+re auth login                  # interactive menu: 1) github.com  2) GHE tenant URL
+re auth login --host ghe.corp.io   # skip the menu — straight to that instance
 re auth status                 # show host, endpoint and token prefix
 re auth logout                 # delete stored credentials
 ```
+
+`re auth login` without `--host` shows a small character-based menu:
+
+```
+re auth — choose where to register this device:
+  1) github.com            (default)
+  2) GitHub Enterprise     (provide a tenant URL, e.g. https://aptv.ghe.com)
+choice [1/2]:
+```
+
+Option 1 registers the device against github.com; option 2 asks for your tenant URL
+(any form — `aptv.ghe.com`, `https://aptv.ghe.com`, or with a path) and runs the same
+device-flow registration through that tenant. Both then print a verification URL + code,
+poll until you authorize, verify the endpoint serves models, and save credentials.
 
 How it works:
 
