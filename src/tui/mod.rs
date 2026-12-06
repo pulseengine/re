@@ -3,6 +3,7 @@
 mod format;
 mod render;
 pub mod theme;
+mod wrap;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,12 +28,8 @@ use crate::tools::Registry;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Input lines are soft-wrapped (display only — the sent text is untouched) at this
-/// many characters, or at the terminal width when it is narrower.
-pub(crate) const INPUT_FOLD_COLS: usize = 100;
-
 // ---------------------------------------------------------------------------
-// Multi-line text editor (logical lines + row/col caret, no wrapping)
+// Multi-line text editor (logical lines + row/col caret; wrapping lives in `wrap`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -160,90 +157,62 @@ impl Editor {
         self.col = self.line_len(self.row);
     }
 
-    /// Visual row of the caret when lines are folded at `w` chars (0 = no folding).
+    /// Index of the caret's visual row when lines are word-wrapped at `w` cells
+    /// (0 = width unknown → plain logical row).
     pub fn visual_row(&self, w: usize) -> usize {
         if w == 0 {
             return self.row;
         }
         let mut v = 0usize;
         for (i, l) in self.lines.iter().enumerate() {
+            let rows = wrap::wrap_rows(l, w);
             if i == self.row {
-                return v + caret_seg(self.col, l.chars().count(), w);
+                return v + wrap::row_of(&rows, self.col);
             }
-            v += segs(l.chars().count(), w);
+            v += rows.len();
         }
         v
     }
 
-    /// Up/Down across *visual* rows when folding at `w` (0 = plain logical-line moves).
-    /// The offset within the current segment is preserved, so up/down round-trips are
-    /// stable.
+    /// Up across *visual* rows when wrapping at `w` (0 = plain logical-line move). The caret
+    /// keeps its display column, so up/down round-trips are stable and wide glyphs line up.
     pub fn move_up_folded(&mut self, w: usize) {
         if w == 0 {
             self.move_up();
-            return;
+        } else {
+            self.move_visual(w, false);
         }
-        let cur = self.visual_row(w);
-        if cur == 0 {
-            return;
-        }
-        let len = self.lines[self.row].chars().count();
-        let off = self.col - caret_seg(self.col, len, w) * w;
-        self.goto_visual(cur - 1, w, off);
     }
 
     pub fn move_down_folded(&mut self, w: usize) {
         if w == 0 {
             self.move_down();
-            return;
+        } else {
+            self.move_visual(w, true);
         }
-        let total: usize = self.lines.iter().map(|l| segs(l.chars().count(), w)).sum();
-        let cur = self.visual_row(w);
-        if cur + 1 >= total {
-            return;
-        }
-        let len = self.lines[self.row].chars().count();
-        let off = self.col - caret_seg(self.col, len, w) * w;
-        self.goto_visual(cur + 1, w, off);
     }
 
-    /// Move the caret to visual row `target` (folding at `w`) at offset `off` from the
-    /// segment start, clamped to the target segment.
-    fn goto_visual(&mut self, target: usize, w: usize, off: usize) {
-        let mut v = 0usize;
-        for (i, l) in self.lines.iter().enumerate() {
-            let s = segs(l.chars().count(), w);
-            if target < v + s {
-                let k = target - v; // local visual row within this logical line
-                let len = l.chars().count();
-                let lo = k * w;
-                let hi = ((k + 1) * w).min(len);
-                self.row = i;
-                self.col = (lo + off).min(hi);
+    fn move_visual(&mut self, w: usize, down: bool) {
+        let layout = wrap::layout(&self.lines, w);
+        let cur = self.visual_row(w);
+        let target = if down {
+            if cur + 1 >= layout.len() {
                 return;
             }
-            v += s;
-        }
-    }
-}
-
-/// Visual rows a logical line of `len` chars occupies when folded at `w`.
-pub(crate) fn segs(len: usize, w: usize) -> usize {
-    if len == 0 {
-        1
-    } else {
-        (len + w - 1) / w.max(1)
-    }
-}
-
-/// Which folded segment (0-based) the caret at `col` belongs to in a line of `len`.
-fn caret_seg(col: usize, len: usize, w: usize) -> usize {
-    if col == 0 || len == 0 {
-        0
-    } else if col >= len {
-        (len - 1) / w.max(1) // caret at end of line sits in the last segment
-    } else {
-        col / w.max(1)
+            cur + 1
+        } else {
+            if cur == 0 {
+                return;
+            }
+            cur - 1
+        };
+        let here: Vec<char> = self.lines[self.row].chars().collect();
+        let x = wrap::cells_between(&here, layout[cur].1.start, self.col);
+        let (li, row) = layout[target];
+        let is_last = layout.get(target + 1).is_none_or(|(next, _)| *next != li);
+        let there: Vec<char> = self.lines[li].chars().collect();
+        self.row = li;
+        self.col = wrap::col_at_cell(&there, row, is_last, x);
     }
 }
 
@@ -372,7 +341,7 @@ pub struct App {
     /// Wrapped line count per block at `measure_width` (0 = stale).
     pub block_heights: Vec<usize>,
     pub measure_width: u16,
-    /// Input fold width used by the last render (drives Up/Down visual-row moves); 0 = unknown.
+    /// Input wrap width (cells) used by the last render — drives Up/Down visual-row moves; 0 = unknown.
     pub fold_width: usize,
     pub history: Vec<Value>,
     pub input: Editor,
@@ -2043,56 +2012,62 @@ mod tests {
     }
 
     #[test]
-    fn segs_counts_visual_rows() {
-        assert_eq!(segs(0, 50), 1); // empty line still occupies a row (caret home)
-        assert_eq!(segs(49, 50), 1);
-        assert_eq!(segs(50, 50), 1); // exact multiple: no extra row
-        assert_eq!(segs(51, 50), 2);
-        assert_eq!(segs(100, 50), 2);
-        assert_eq!(segs(101, 50), 3);
+    fn visual_row_accumulates_across_wrapped_lines() {
+        // "aaaa bbbb cccc" at w=6 → "aaaa ", "bbbb ", "cccc": 3 rows; caret on line 1 → row 3.
+        let e = ed(vec!["aaaa bbbb cccc".into(), "yy".into()], 1, 1);
+        assert_eq!(e.visual_row(6), 3);
+        assert_eq!(e.visual_row(0), 1); // width unknown = logical row
+        // caret on a word that wrapped to the second row
+        let e = ed(vec!["aaaa bbbb cccc".into()], 0, 7);
+        assert_eq!(e.visual_row(6), 1);
+        // caret at the very end sits on the last row (not a phantom extra one)
+        let e = ed(vec!["aaaa bbbb cccc".into()], 0, 14);
+        assert_eq!(e.visual_row(6), 2);
     }
 
     #[test]
-    fn caret_seg_handles_end_of_line() {
-        assert_eq!(caret_seg(0, 100, 50), 0);
-        assert_eq!(caret_seg(49, 100, 50), 0);
-        assert_eq!(caret_seg(50, 100, 50), 1);
-        assert_eq!(caret_seg(100, 100, 50), 1); // EOL sits in the last segment
-        assert_eq!(caret_seg(0, 0, 50), 0);
+    fn wrapped_up_down_round_trip_preserves_display_column() {
+        // rows at w=6: "aaaa " | "bbbb " | "cccc"; start on the 'b' at offset 2 of row 1.
+        let mut e = ed(vec!["aaaa bbbb cccc".into()], 0, 7);
+        e.move_down_folded(6);
+        assert_eq!(e.col, 12, "same display column on the next row");
+        e.move_up_folded(6);
+        assert_eq!(e.col, 7);
+        e.move_up_folded(6);
+        assert_eq!(e.col, 2);
+        e.move_up_folded(6); // already on the first visual row: no-op
+        assert_eq!((e.row, e.col), (0, 2));
     }
 
     #[test]
-    fn visual_row_accumulates_across_lines() {
-        let e = ed(vec!["x".repeat(60), "y".repeat(30)], 1, 10);
-        // line 0 → 2 visual rows at w=50; caret on line 1 seg 0 → visual row 2.
-        assert_eq!(e.visual_row(50), 2);
-        assert_eq!(e.visual_row(0), 1); // no folding = logical row
+    fn wrapped_down_never_lands_on_the_next_rows_first_cell() {
+        // far-right column on a non-final row must stay on that row's last char
+        let mut e = ed(vec!["aaaa bbbb cccc".into(), "zzzzzzzzzz".into()], 0, 0);
+        e.col = 4; // the hanging space of row 0
+        e.move_down_folded(6);
+        assert_eq!((e.row, e.col), (0, 9), "row 1's last char (its hanging space), not row 2's start");
+        assert_eq!(e.visual_row(6), 1);
     }
 
     #[test]
-    fn folded_up_down_round_trip_preserves_position() {
-        let mut e = ed(vec!["a".repeat(120)], 0, 5);
-        e.move_down_folded(50); // seg 1: same offset (5) → col 55
-        assert_eq!((e.row, e.col), (0, 55));
-        e.move_down_folded(50); // seg 2: col 105
-        assert_eq!(e.col, 105);
-        e.move_up_folded(50); // back to seg 1 → 55
-        assert_eq!(e.col, 55);
-        e.move_up_folded(50); // and home → 5
-        assert_eq!((e.row, e.col), (0, 5));
-    }
-
-    #[test]
-    fn folded_down_crosses_logical_lines() {
-        let mut e = ed(vec!["abc".into(), "defghij".into()], 0, 2);
+    fn wrapped_down_crosses_logical_lines_and_clamps_to_short_rows() {
+        let mut e = ed(vec!["abcdef".into(), "xy".into()], 0, 5);
         e.move_down_folded(50);
-        assert_eq!((e.row, e.col), (1, 2)); // offset preserved on the next line
-        e.move_down_folded(50); // already at the last visual row: no-op
-        assert_eq!(e.row, 1);
+        assert_eq!((e.row, e.col), (1, 2)); // clamped to the shorter line's end
+        e.move_down_folded(50); // last visual row: no-op
+        assert_eq!((e.row, e.col), (1, 2));
     }
 
     #[test]
-    fn folded_moves_fall_back_to_plain_without_width() {
+    fn wrapped_moves_align_wide_glyphs_by_cells() {
+        // row 0 = "日本" (4 cells), row 1 = "語a"; caret after 日 (x = 2) → down lands after 語.
+        let mut e = ed(vec!["日本語a".into()], 0, 1);
+        e.move_down_folded(5);
+        assert_eq!((e.row, e.col), (0, 3));
+    }
+
+    #[test]
+    fn wrapped_moves_fall_back_to_plain_without_width() {
         let mut e = ed(vec!["abc".into(), "def".into()], 1, 0);
         e.move_up_folded(0);
         assert_eq!(e.row, 0);
@@ -2187,6 +2162,7 @@ mod tests {
         assert_eq!(url_host(""), None);
     }
 
+    #[test]
     fn replay_ignores_unknown_roles() {
         let h = vec![json!({ "role": "system", "content": "x" })];
         assert!(replay_history(&h).is_empty());

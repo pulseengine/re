@@ -224,9 +224,9 @@ stateDiagram-v2
 ```
 
 Layout: title bar · transcript (scrollable, word-wrapped; tool blocks show status + diff
-summary) · input box (multiline: `Ctrl+J` newline, `Enter` send; long lines soft-wrap at
-100 columns — or the terminal width when narrower — and Up/Down navigate *visual* rows so
-the caret stays reachable) · status line with key hints. Right sidebar (toggle with
+summary) · input box (multiline: `Ctrl+J` newline, `Enter` send; text word-wraps to the full
+terminal width — long words hard-break, wide glyphs count their cells — and Up/Down navigate
+*visual* rows keeping their display column; the box grows to a third of the screen) · status line with key hints. Right sidebar (toggle with
 `ui.sidebar`) lists models (⚡ = loaded/active) and tools (built-in + per-MCP-server
 counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
 
@@ -259,13 +259,15 @@ base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership)
 enum (wire values match the server-supported set; ctrl+t cycle covers every level), session
 store (append vs. rewrite sync, torn-line tolerance, per-cwd listing order, lock
 reclamation of dead pids, id uniqueness) and transcript replay from persisted history
-(tool status/summary derivation, dangling-call marking). Input folding is unit-tested at
-the editor level (`segs`/`caret_seg`/`visual_row`, offset-preserving up/down round trips).
+(tool status/summary derivation, dangling-call marking). Input wrapping is a pure module
+(`tui/wrap.rs`: row breaking, caret row, cell math) unit-tested directly, plus editor-level
+visual-row navigation and `TestBackend` render tests (word boundaries, caret in the spare
+column, wide glyphs, height caps).
 Ignored live tests (run with `cargo test -- --ignored`) drive the real network: web SERP
 fetch through curl and — against a running llmster — that `reasoning_effort: "none"` streams
 no reasoning chunks while `"high"` does.
 E2E: a local mock llmster (SSE chat completions with one scripted tool call) driven through
 the real TUI in a PTY — verify streaming render, tool execution, diff display, settings save.
 Session behavior is smoke-tested the same way (pyte screen assertions): auto-resume replay,
-`ctrl+o` picker rows/footer, `--new` suppression, 100-column input folding, and that a
+`ctrl+o` picker rows/footer, `--new` suppression, input wrapping, and that a
 second instance skips a locked session until the first exits cleanly.

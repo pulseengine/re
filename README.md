@@ -52,9 +52,9 @@ the short id of the session being written to. A second `re` in the same director
 starts fresh rather than double-writing an open session; crashed instances are
 detected via pid locks and reclaimed automatically.
 
-Long input lines wrap at 100 columns (or your terminal width when narrower) so
-messages stay readable — the text you send is never modified, and `↑`/`↓` move by
-visual row so the caret stays reachable on wrapped lines.
+The input box uses the full terminal width and word-wraps (long words hard-break), growing
+up to a third of the screen — the text you send is never modified, and `↑`/`↓` move by
+visual row, keeping their column, so the caret stays reachable on wrapped lines.
 
 ## Keymap
 
@@ -62,7 +62,7 @@ visual row so the caret stays reachable on wrapped lines.
 | --- | --- |
 | `enter` | send message |
 | `/clear` | clear the screen (the conversation stays in context, like Linux's `clear`) |
-| `ctrl+j` | newline in the input (multi-line messages) |
+| `ctrl+j` | insert a newline (long lines already wrap by themselves; use this for separate paragraphs / lists) |
 | `esc` | cancel generation while it is running |
 | `ctrl+d` | open the next file-edit diff (cycles through them) |
 | `ctrl+t` | cycle thinking level: off → minimal → low → medium → high → xhigh (Qwen4-style models; shown next to the model in the sidebar) |

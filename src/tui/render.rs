@@ -15,8 +15,9 @@ use crate::agent::NoteKind;
 use super::theme::Theme;
 use super::{
     App, Block, DiffState, ModelState, PromptEditState, SessionState, SETTINGS_FIELDS, SPINNER,
-    SettingsState, ToolStatus, View, INPUT_FOLD_COLS, caret_seg, segs,
+    SettingsState, ToolStatus, View,
 };
+use super::wrap;
 
 pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     term.draw(|f| match &app.view {
@@ -67,22 +68,8 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     }
     let area = f.area();
 
-    // Input lines are soft-wrapped at min(INPUT_FOLD_COLS, terminal width) so long
-    // messages stay readable; the sent text is never modified. The renderer records
-    // the fold width for Up/Down visual-row navigation (like `measure_width`).
-    let fold_w = ((area.width.saturating_sub(2)) as usize).min(INPUT_FOLD_COLS);
-    app.fold_width = if area.width >= 4 { fold_w.max(1) } else { 0 };
-    let total_visual: usize = app
-        .input
-        .lines
-        .iter()
-        .map(|l| segs(l.chars().count(), fold_w.max(1)))
-        .sum();
-    let n_input_lines = if area.width >= 4 {
-        total_visual.clamp(1, 5) as u16
-    } else {
-        1
-    };
+    let (wrap_w, n_input_lines) = input_metrics(&app.input.lines, area.width, area.height);
+    app.fold_width = wrap_w;
     let [title_a, body_a, input_a, status_a] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -158,34 +145,12 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             .borders(Borders::ALL)
             .border_style(theme.border_style())
             .title(Span::styled(
-                " message · ctrl+j newline ",
+                " message ",
                 theme.muted_style(),
             )),
         input_a,
     );
-    if inner.width > 0 && inner.height > 0 {
-        let h = inner.height as usize;
-        let w = (inner.width as usize).clamp(1, INPUT_FOLD_COLS);
-        // A window of `h` visual rows around the caret's visual row.
-        let start = app.input.visual_row(w).saturating_sub(h - 1);
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        let mut v = 0usize;
-        for (r, l) in app.input.lines.iter().enumerate() {
-            let len = l.chars().count();
-            let s = segs(len, w);
-            for k in 0..s {
-                if lines.len() < h && v >= start {
-                    let is_caret_seg = r == app.input.row && caret_seg(app.input.col, len, w) == k;
-                    lines.push(input_segment_line(l, k * w, w, is_caret_seg, app.input.col, &theme));
-                }
-                v += 1;
-            }
-        }
-        while lines.len() < h {
-            lines.push(Line::default());
-        }
-        f.render_widget(Paragraph::new(lines), inner);
-    }
+    draw_input_text(f, inner, &app.input, &theme);
 
     // ---- status bar ----------------------------------------------------------
     // While a turn runs, the left side shows live activity: which tool is
@@ -486,39 +451,63 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-/// One visual row of the input: a `fold_w`-char segment of logical line `line`. The caret
-/// (at absolute column `caret_col`) is highlighted when it falls in this segment.
-fn input_segment_line(
+/// Wrap width (cells; 0 = screen too narrow) and visible row count for the input box on a
+/// `screen_w` x `screen_h` terminal. The text is word-wrapped (display only — the sent text is
+/// never modified) to the box width minus one spare cell, which always exists for the caret at
+/// the end of a full row and for a hanging space. The box grows with the content up to a third
+/// of the screen (at least 5, at most 12 rows).
+fn input_metrics(lines: &[String], screen_w: u16, screen_h: u16) -> (usize, u16) {
+    if screen_w < 4 {
+        return (0, 1);
+    }
+    let wrap_w = (screen_w.saturating_sub(3)) as usize;
+    let rows = wrap::layout(lines, wrap_w.max(1)).len();
+    let max_rows = (screen_h as usize / 3).clamp(5, 12);
+    (wrap_w.max(1), rows.clamp(1, max_rows) as u16)
+}
+
+/// Draw the wrapped input text (with caret) into `inner`, scrolled to keep the caret row visible.
+fn draw_input_text(f: &mut Frame, inner: Rect, input: &super::Editor, theme: &Theme) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let h = inner.height as usize;
+    let w = (inner.width as usize).saturating_sub(1).max(1);
+    let layout = wrap::layout(&input.lines, w);
+    let caret_v = input.visual_row(w);
+    let start = caret_v.saturating_sub(h - 1);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+    for (v, (li, row)) in layout.iter().enumerate().skip(start).take(h) {
+        let caret_col = (v == caret_v).then_some(input.col);
+        lines.push(input_row_line(&input.lines[*li], *row, caret_col, theme));
+    }
+    while lines.len() < h {
+        lines.push(Line::default());
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One visual row of the input: the chars of `row` within logical `line`. `caret_col` is the
+/// caret's char column when the caret is on this row; it is drawn reversed (a reversed space
+/// when it sits past the last char).
+fn input_row_line(
     line: &str,
-    seg_start: usize,
-    fold_w: usize,
-    is_caret_seg: bool,
-    caret_col: usize,
+    row: wrap::Row,
+    caret_col: Option<usize>,
     theme: &Theme,
 ) -> Line<'static> {
-    let chars: Vec<char> = line.chars().collect();
-    let len = chars.len();
-    let w = fold_w.max(1);
-    let lo = seg_start.min(len);
-    let hi = (seg_start + w).min(len);
-    let mut spans = vec![];
-    for (i, ch) in chars.iter().enumerate().skip(lo).take(hi - lo) {
-        let at_caret = is_caret_seg && i == caret_col;
-        spans.push(Span::styled(
-            ch.to_string(),
-            theme.base().patch(if at_caret {
-                Modifier::REVERSED
-            } else {
-                Modifier::empty()
-            }),
-        ));
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, ch) in line.chars().enumerate().skip(row.start).take(row.end - row.start) {
+        let at_caret = caret_col == Some(i);
+        let style = if at_caret {
+            theme.base().add_modifier(Modifier::REVERSED)
+        } else {
+            theme.base()
+        };
+        spans.push(Span::styled(ch.to_string(), style));
     }
-    // Caret at the end of this segment: a reversed space.
-    if is_caret_seg && caret_col >= hi {
-        spans.push(Span::styled(
-            " ",
-            theme.base().add_modifier(Modifier::REVERSED),
-        ));
+    if caret_col.is_some_and(|c| c >= row.end) {
+        spans.push(Span::styled(" ", theme.base().add_modifier(Modifier::REVERSED)));
     }
     Line::from(spans)
 }
@@ -1109,7 +1098,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     let rows: [(&str, &str); 19] = [
         ("enter", "send message"),
         ("/clear", "clear the screen (conversation stays in context)"),
-        ("ctrl+j", "newline in input"),
+        ("ctrl+j", "newline in input (long lines wrap by themselves)"),
         ("esc", "cancel generation (while running)"),
         ("ctrl+d", "open next file-edit diff"),
         (
@@ -1187,6 +1176,80 @@ fn draw_help(f: &mut Frame, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_input(lines: &[&str], row: usize, col: usize, w: u16, h: u16) -> (ratatui::buffer::Buffer, u16) {
+        use ratatui::{backend::TestBackend, Terminal};
+        let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        let (_, n) = input_metrics(&lines, w, 30);
+        let editor = super::super::Editor { lines, row, col };
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            // same geometry as draw_main: the box is `w` wide, its inner area `w - 2`
+            let inner = Rect::new(0, 0, w - 2, n);
+            draw_input_text(f, inner, &editor, &Theme::by_name("dark"));
+        })
+        .unwrap();
+        (term.backend().buffer().clone(), n)
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
+        (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn input_uses_the_full_width_not_a_100_column_cap() {
+        let (w, n) = input_metrics(&["x".repeat(150)], 200, 40);
+        assert_eq!(w, 197); // 200 - 3: borders + the spare caret cell
+        assert_eq!(n, 1, "150 chars fit one row on a 200-column terminal");
+        let (w, n) = input_metrics(&["x".repeat(150)], 60, 40);
+        assert_eq!((w, n), (57, 3));
+    }
+
+    #[test]
+    fn input_height_grows_then_caps_by_screen_height() {
+        let long = "word ".repeat(200);
+        assert_eq!(input_metrics(std::slice::from_ref(&long), 40, 30).1, 10); // 30/3
+        assert_eq!(input_metrics(std::slice::from_ref(&long), 40, 9).1, 5); // floor of 5
+        assert_eq!(input_metrics(&[long], 40, 90).1, 12); // ceiling of 12
+        assert_eq!(input_metrics(&["a".into(), "b".into()], 40, 30).1, 2);
+        assert_eq!(input_metrics(&[String::new()], 3, 30), (0, 1)); // too narrow
+    }
+
+    #[test]
+    fn rendered_input_wraps_at_word_boundaries() {
+        // 14-column box → 12 inner → wrap width 11
+        let (buf, n) = render_input(&["hello wonderful world"], 0, 21, 14, 6);
+        assert_eq!(n, 3);
+        assert_eq!(row_text(&buf, 0, 12), "hello");
+        assert_eq!(row_text(&buf, 1, 12), "wonderful");
+        assert_eq!(row_text(&buf, 2, 12), "world");
+    }
+
+    #[test]
+    fn caret_at_end_of_a_full_row_is_visible() {
+        // exactly fills the 11-cell wrap width; the caret needs the spare 12th cell.
+        let (buf, _) = render_input(&["abcdefghijk"], 0, 11, 14, 3);
+        assert_eq!(row_text(&buf, 0, 12), "abcdefghijk");
+        assert!(buf[(11, 0)].modifier.contains(Modifier::REVERSED), "caret cell drawn in the spare column");
+    }
+
+    #[test]
+    fn caret_is_highlighted_on_its_char_and_scrolls_into_view() {
+        let (buf, _) = render_input(&["hello wonderful world"], 0, 6, 14, 6);
+        assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED), "caret on the 'w' that starts row 1");
+        // five-row cap: a 40-line input shows the caret's neighbourhood, not the top
+        let many: Vec<&str> = std::iter::repeat_n("line", 40).collect();
+        let (buf, n) = render_input(&many, 39, 4, 14, 12);
+        assert_eq!(n, 10); // 30/3
+        assert!(buf[(4, n - 1)].modifier.contains(Modifier::REVERSED), "caret on the last visible row");
+    }
+
+    #[test]
+    fn wide_glyph_rows_stay_inside_the_box() {
+        let (buf, n) = render_input(&["日本語日本語日本語"], 0, 0, 14, 6);
+        assert_eq!(n, 2, "9 glyphs × 2 cells = 18 cells over an 11-cell width");
+        assert_eq!(row_text(&buf, 0, 12).chars().filter(|c| !c.is_whitespace()).count(), 5);
+    }
 
     #[test]
     fn tool_file_extracts_path_from_json_preview() {
