@@ -521,10 +521,12 @@ fn parse_chunk(data: &str) -> Result<Vec<ChunkEvent>> {
                 }
             }
             // Reasoning models stream the chain of thought separately. DeepSeek
-            // uses `reasoning_content`; some OpenAI-compatible servers use `thinking`.
+            // uses `reasoning_content`; some OpenAI-compatible servers use `thinking`;
+            // Copilot's kimi-k3 uses `reasoning_text`.
             let reasoning = delta
                 .get("reasoning_content")
                 .or_else(|| delta.get("thinking"))
+                .or_else(|| delta.get("reasoning_text"))
                 .and_then(Value::as_str)
                 .filter(|t| !t.is_empty());
             if let Some(t) = reasoning {

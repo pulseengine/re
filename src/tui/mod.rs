@@ -533,12 +533,15 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
             Err(_) => Some(cfg.model.name.clone()), // Copilot-pinned or unknown id: trust it
         };
     } else if active_model.is_none() {
-        // Auto-detect: loaded local instance > any local model > first Copilot model.
+        // Auto-detect: loaded local instance > any usable local model > first USABLE Copilot
+        // model. Models without /chat/completions support are never auto-picked — they'd 400.
+        let usable = |m: &ModelInfo| !m.via_copilot || m.chat_completions;
         active_model = models
             .iter()
+            .filter(|m| usable(m))
             .find(|m| m.loaded && !m.via_copilot)
-            .or_else(|| models.iter().find(|m| !m.via_copilot))
-            .or_else(|| models.first())
+            .or_else(|| models.iter().filter(|m| usable(m)).find(|m| !m.via_copilot))
+            .or_else(|| models.iter().find(|m| usable(m)))
             .map(|m| m.id.clone());
     }
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
@@ -1306,6 +1309,22 @@ async fn send_turn(app: &mut App) {
             return;
         }
     };
+    // Fail fast on a pinned Copilot model that can't serve /chat/completions (the API would
+    // 400 mid-turn with "not accessible via the /chat/completions endpoint").
+    if let Some(m) = app.models.iter().find(|m| m.id == model_id) {
+        if m.via_copilot && !m.chat_completions {
+            app.generating = false;
+            app.transcript.pop(); // remove the user message we just pushed
+            app.status_msg = Some((
+                format!(
+                    "{} does not support /chat/completions yet — press ctrl+l and pick another model",
+                    m.id
+                ),
+                MsgKind::Error,
+            ));
+            return;
+        }
+    }
     app.active_model = Some(model_id.clone());
     // Keep the sidebar in sync with what resolve picked (pinned model, refresh, etc.).
     if let Some(info) = resolved_info {
@@ -1889,15 +1908,27 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
                 _ => 0,
             };
             if let Some(m) = app.models.get(sel) {
-                app.cfg.model.name = m.id.clone();
-                match Config::save(&app.cfg_path, &app.cfg) {
-                    Ok(()) => {
-                        // [gh] tag confirms a Copilot pin at a glance (also in title bar).
-                        let tag = if m.via_copilot { " [gh]" } else { "" };
-                        app.status_msg = Some((format!("pinned model {}{tag}", m.id), MsgKind::Info))
-                    }
-                    Err(e) => {
-                        app.status_msg = Some((format!("save failed: {e:#}"), MsgKind::Error))
+                // Refuse to pin a Copilot model that doesn't serve /chat/completions —
+                // every turn would 400 ("not accessible via the /chat/completions endpoint").
+                if m.via_copilot && !m.chat_completions {
+                    app.status_msg = Some((
+                        format!(
+                            "{} does not support /chat/completions yet — pick another model",
+                            m.id
+                        ),
+                        MsgKind::Error,
+                    ));
+                } else {
+                    app.cfg.model.name = m.id.clone();
+                    match Config::save(&app.cfg_path, &app.cfg) {
+                        Ok(()) => {
+                            // [gh] tag confirms a Copilot pin at a glance (also in title bar).
+                            let tag = if m.via_copilot { " [gh]" } else { "" };
+                            app.status_msg = Some((format!("pinned model {}{tag}", m.id), MsgKind::Info))
+                        }
+                        Err(e) => {
+                            app.status_msg = Some((format!("save failed: {e:#}"), MsgKind::Error))
+                        }
                     }
                 }
             }
@@ -1968,6 +1999,7 @@ mod tests {
             loaded: true,
             context_length: ctx,
             via_copilot,
+            chat_completions: true,
         }
     }
 

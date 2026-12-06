@@ -595,6 +595,14 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 ),
                 Span::styled(effort, theme.muted_style()),
             ]));
+            // A pinned model that can't serve /chat/completions would 400 on every turn —
+            // say so right in the sidebar instead of failing silently.
+            if !m.chat_completions {
+                out.push(Line::from(Span::styled(
+                    "    ⚠ no /chat/completions support",
+                    theme.base().fg(theme.warning),
+                )));
+            }
         }
     }
     out.push(Line::default());
@@ -934,9 +942,14 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
     for (i, m) in app.models.iter().enumerate() {
         let sel = st.sel == i;
         let active = app.active_model.as_deref() == Some(m.id.as_str());
+        // Copilot models that don't serve /chat/completions (re's only wire today) are
+        // listed but visibly dimmed with the reason — pinning one would 400 on first use.
+        let unusable = m.via_copilot && !m.chat_completions;
         let mark = if m.loaded { "⚡" } else { "·" };
         let style = if active {
             theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else if unusable {
+            theme.muted_style()
         } else if m.loaded {
             theme.base()
         } else {
@@ -957,6 +970,10 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
             Span::styled(
                 if m.via_copilot { " [gh]" } else { "" },
                 theme.muted_style(),
+            ),
+            Span::styled(
+                if unusable { "  (no /chat/completions — not usable yet)" } else { "" },
+                theme.base().fg(theme.warning),
             ),
             Span::styled(format!(" {}{ctx}", m.display_name), theme.muted_style()),
         ]));
@@ -1257,6 +1274,7 @@ mod tests {
             loaded,
             context_length: None,
             via_copilot,
+            chat_completions: true,
         }
     }
 

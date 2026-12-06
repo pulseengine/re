@@ -18,6 +18,10 @@ pub struct ModelInfo {
     /// True when this model comes from GitHub Copilot rather than the local server; drives
     /// per-model routing in [`crate::openai::LlmClient`] and a tag in the picker.
     pub via_copilot: bool,
+    /// False for Copilot models that don't serve /chat/completions (re's only wire today):
+    /// listed but dimmed with a reason so users don't pin them blind. Local models are
+    /// always true.
+    pub chat_completions: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +139,7 @@ impl ServerClient {
                             .first()
                             .and_then(|i| i.config.context_length),
                         via_copilot: false,
+                        chat_completions: true,
                     })
                     .collect())
             }
@@ -151,6 +156,7 @@ impl ServerClient {
                         loaded: false,
                         context_length: None,
                         via_copilot: false,
+                        chat_completions: true,
                     })
                     .collect())
             }
@@ -229,6 +235,7 @@ mod tests {
                     .first()
                     .and_then(|i| i.config.context_length),
                 via_copilot: false,
+                        chat_completions: true,
             })
             .collect();
         assert_eq!(mapped.len(), 2);

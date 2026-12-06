@@ -182,6 +182,18 @@ pub fn parse_models(json: &Value) -> Vec<ModelInfo> {
                         .pointer("/capabilities/limits/max_context_window_tokens")
                         .or_else(|| m.pointer("/capabilities/limits/max_input_tokens"))
                         .and_then(Value::as_u64);
+                    // re speaks /chat/completions today. Models that don't list it
+                    // (e.g. gpt-5.6-luna → /responses only) are still listed — the API
+                    // may add support later — but flagged so the UI can dim them.
+                    let endpoints = m
+                        .get("supported_endpoints")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .any(|e| e == "/chat/completions")
+                        })
+                        .unwrap_or(false);
                     Some(ModelInfo {
                         id: id.to_string(),
                         display_name,
@@ -190,6 +202,7 @@ pub fn parse_models(json: &Value) -> Vec<ModelInfo> {
                         loaded: true,
                         context_length,
                         via_copilot: true,
+                        chat_completions: endpoints,
                     })
                 })
                 .collect()
@@ -617,7 +630,23 @@ mod tests {
         assert_eq!(models[1].context_length, Some(200_000));     // max_input_tokens fallback
         assert_eq!(models[2].context_length, None);
         assert!(models.iter().all(|m| m.loaded));
+        // No supported_endpoints in the fixture → flagged unusable (conservative default).
+        assert!(models.iter().all(|m| !m.chat_completions));
         assert!(parse_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn models_flag_chat_completions_support() {
+        // re speaks /chat/completions only; the picker/sidebar dim models that don't serve it.
+        let j = json!({"data": [
+            {"id": "claude-sonnet-5", "supported_endpoints": ["/v1/messages", "/chat/completions"]},
+            {"id": "gpt-5.6-luna",    "supported_endpoints": ["/responses", "ws:/responses"]},
+            {"id": "kimi-k3",         "supported_endpoints": ["/chat/completions"]}
+        ]});
+        let models = parse_models(&j);
+        assert!(models[0].chat_completions, "claude: has /chat/completions");
+        assert!(!models[1].chat_completions, "gpt-5.6-luna: /responses only");
+        assert!(models[2].chat_completions);
     }
 
     #[test]
