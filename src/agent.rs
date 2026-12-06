@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -51,9 +52,14 @@ pub enum AgentEvent {
     },
     Note(NoteKind, String),
     /// Turn complete. Carries the updated conversation history (owned by the UI).
+    /// `timing` is `(generated_tokens, decode_secs)` measured client-side around the
+    /// model streams only — prefill/think/tool time excluded — so tok/s reflects real
+    /// generation speed. Token count prefers the server-reported usage; falls back to
+    /// counting streamed deltas (content + reasoning).
     Finished {
         usage: Option<(u64, u64)>,
         history: Vec<Value>,
+        timing: Option<(u64, f64)>,
     },
     /// Auto-compaction finished. On success `history` is the compacted conversation; on
     /// failure it is empty and `error` explains why (the UI keeps its current history).
@@ -93,16 +99,20 @@ impl Agent {
         cfg: &TurnConfig,
         tx: UnboundedSender<AgentEvent>,
         cancel: Arc<AtomicBool>,
-    ) -> Result<(Vec<Value>, Option<(u64, u64)>)> {
+    ) -> Result<(Vec<Value>, Option<(u64, u64)>, Option<(u64, f64)>)> {
         let start_len = history.len();
         history.push(json!({ "role": "user", "content": user_input }));
 
         let mut last_usage: Option<(u64, u64)> = None;
+        // Decode-throughput accounting for the whole turn (all model calls summed):
+        // tokens generated and seconds actually spent streaming them.
+        let mut gen_tokens: u64 = 0;
+        let mut decode_ns: u128 = 0;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
                 self.abort(&mut history, start_len);
-                return Ok((history, last_usage));
+                return Ok((history, last_usage, None));
             }
 
             // ---- stream one assistant turn -----------------------------------
@@ -126,19 +136,32 @@ impl Agent {
                 Err(e) => {
                     self.abort(&mut history, start_len);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Error, format!("{e:#}")));
-                    return Ok((history, last_usage));
+                    return Ok((history, last_usage, None));
                 }
             };
 
             let mut turn = AssistantTurn::default();
+            // Decode timing for this model call: first chunk → last chunk. Excludes the
+            // request round-trip/prefill before the first token and everything after the
+            // stream ends, so the rate is generation speed, not wall-clock-per-turn.
+            let mut first_chunk: Option<Instant> = None;
+            let mut last_chunk: Option<Instant> = None;
+            let mut delta_count: u64 = 0;
             let stream_err: Option<String> = loop {
                 match src.next_event(&cancel).await {
                     Ok(Some(ev)) => {
+                        let now = Instant::now();
+                        if first_chunk.is_none() {
+                            first_chunk = Some(now);
+                        }
+                        last_chunk = Some(now);
                         match &ev {
                             ChunkEvent::Token(t) => {
+                                delta_count += 1;
                                 let _ = tx.send(AgentEvent::Token(t.clone()));
                             }
                             ChunkEvent::Reasoning(t) => {
+                                delta_count += 1;
                                 let _ = tx.send(AgentEvent::Reasoning(t.clone()));
                             }
                             _ => {}
@@ -150,6 +173,13 @@ impl Agent {
                 }
             };
 
+            if let (Some(t0), Some(t1)) = (first_chunk, last_chunk) {
+                decode_ns += t1.saturating_duration_since(t0).as_nanos();
+                // Server usage is exact; delta counting is the fallback (and includes
+                // reasoning tokens, which are generated work too).
+                gen_tokens += turn.usage.map_or(delta_count, |(_, c)| c);
+            }
+
             match stream_err {
                 Some(err) => {
                     self.abort(&mut history, start_len);
@@ -157,7 +187,7 @@ impl Agent {
                         NoteKind::Error,
                         format!("stream failed: {err}"),
                     ));
-                    return Ok((history, last_usage));
+                    return Ok((history, last_usage, None));
                 }
                 None => {}
             }
@@ -170,7 +200,7 @@ impl Agent {
                     history.push(assistant_msg(&turn, false));
                 }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
-                return Ok((history, last_usage));
+                return Ok((history, last_usage, None));
             }
 
             last_usage = turn.usage.or(last_usage);
@@ -224,14 +254,16 @@ impl Agent {
                     // the next request.
                     self.abort(&mut history, start_len);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
-                    return Ok((history, last_usage));
+                    return Ok((history, last_usage, None));
                 }
                 continue; // next step: model sees the tool results
             }
 
             // ---- final text ----------------------------------------------------
             history.push(assistant_msg(&turn, false));
-            return Ok((history, last_usage));
+            let timing = (decode_ns > 0 && gen_tokens > 0)
+                .then(|| (gen_tokens, decode_ns as f64 / 1e9));
+            return Ok((history, last_usage, timing));
         }
     }
 

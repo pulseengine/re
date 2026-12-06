@@ -226,9 +226,22 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         }
         None if app.generating => {
             let mut r = "esc cancel · ctrl+q quit".to_string();
-            // Turn-average throughput; hidden until at least one token has streamed.
+            // Live decode throughput; hidden until at least one token has streamed.
+            // Uses first-token timing (decode-only) when available, falling back to
+            // wall-clock-per-turn for the first second before any tokens arrive.
             if app.tokens_this_turn > 0 {
-                if let Some(t0) = app.turn_start {
+                if let Some(t_first) = app.first_token_at {
+                    let secs = t_first.elapsed().as_secs_f64();
+                    if secs >= 0.5 {
+                        r.insert_str(
+                            0,
+                            &format!(
+                                "{} tok/s · ",
+                                (app.tokens_this_turn as f64 / secs).round() as u64
+                            ),
+                        );
+                    }
+                } else if let Some(t0) = app.turn_start {
                     let secs = t0.elapsed().as_secs_f64();
                     if secs >= 1.0 {
                         r.insert_str(

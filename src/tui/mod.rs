@@ -372,6 +372,8 @@ pub struct App {
     pub frame_count: usize,
     /// When the current turn started; None when idle (drives tokens/sec).
     pub turn_start: Option<Instant>,
+    /// When the first token of the current generation arrived; used for decode-only tok/s.
+    pub first_token_at: Option<Instant>,
     /// Content tokens streamed so far in the current turn.
     pub tokens_this_turn: u64,
     /// Estimated context occupancy of the conversation (tokens): server-reported usage at
@@ -509,6 +511,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         at_bottom: true,
         frame_count: 0,
         turn_start: None,
+        first_token_at: None,
         tokens_this_turn: 0,
         // A resumed conversation starts with an estimated occupancy until the server
         // reports real usage at the next turn boundary.
@@ -1121,6 +1124,7 @@ async fn send_turn(app: &mut App) {
     app.at_bottom = true;
     app.status_msg = None;
     app.turn_start = Some(Instant::now());
+    app.first_token_at = None;
     app.tokens_this_turn = 0;
 
     let history = std::mem::take(&mut app.history);
@@ -1152,10 +1156,11 @@ async fn send_turn(app: &mut App) {
             .run_turn(history, &text, &cfg_snapshot, tx_task, cancel2)
             .await
         {
-            Ok((hist, usage)) => {
+            Ok((hist, usage, timing)) => {
                 let _ = tx.send(AgentEvent::Finished {
                     usage,
                     history: hist,
+                    timing,
                 });
             }
             Err(e) => {
@@ -1163,6 +1168,7 @@ async fn send_turn(app: &mut App) {
                 let _ = tx.send(AgentEvent::Finished {
                     usage: None,
                     history: fallback_history,
+                    timing: None,
                 });
             }
         }
@@ -1195,6 +1201,9 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         AgentEvent::Token(t) => {
             // Each SSE delta is one streamed token (llmster streams per-token).
             app.tokens_this_turn += 1;
+            if app.first_token_at.is_none() {
+                app.first_token_at = Some(Instant::now());
+            }
             if let Some(Block::Assistant { text }) = app.transcript.last_mut() {
                 text.push_str(&t);
             } else {
@@ -1256,16 +1265,23 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 app.status_msg = Some((msg, MsgKind::Error));
             }
         }
-        AgentEvent::Finished { usage, history } => {
+        AgentEvent::Finished { usage, history, timing } => {
             // Turn boundary: mirror the (always protocol-consistent) history to disk.
             persist_session(app, &history);
             app.history = history;
-            // Final turn-average throughput so tok/s stays visible after the turn.
-            let rate = app.turn_start.and_then(|t0| {
+            // Final throughput so tok/s stays visible after the turn. Preferred source is
+            // the agent's decode-only measurement (server usage tokens / streaming time —
+            // prefill and tool execution excluded). The old wall-clock-per-turn figure
+            // badly underreported generation speed (thinking + tools in the denominator)
+            // and remains only as a fallback when no timing came back.
+            let rate = timing.and_then(|(tokens, secs)| {
+                (secs > 0.0 && tokens > 0).then(|| (tokens as f64 / secs).round() as u64)
+            });
+            let rate = rate.or_else(|| app.turn_start.and_then(|t0| {
                 let secs = t0.elapsed().as_secs_f64();
                 (secs > 0.0 && app.tokens_this_turn > 0)
                     .then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
-            });
+            }));
             app.generating = false;
             app.turn_start = None;
             let mut parts: Vec<String> = Vec::new();

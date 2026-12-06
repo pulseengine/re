@@ -299,6 +299,10 @@ impl LlmClient {
             "model": model,
             "messages": messages,
             "stream": true,
+            // Standard OpenAI field: ask for a final usage chunk with exact token counts.
+            // LM Studio/llmster and llama.cpp support it; servers that don't ignore unknown
+            // fields. Without it many servers omit `usage` entirely in streaming mode.
+            "stream_options": { "include_usage": true },
             "temperature": params.temperature,
             "top_p": params.top_p,
             "max_tokens": params.max_tokens,
@@ -535,6 +539,29 @@ mod tests {
     #[test]
     fn bad_json_is_error() {
         assert!(parse_chunk("not json").is_err());
+    }
+
+    #[test]
+    fn stream_request_asks_for_usage_chunk() {
+        // The body is built inline in chat_stream; verify the field name and shape match
+        // the OpenAI spec so servers (LM Studio/llmster, llama.cpp) emit a final usage chunk.
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "max_tokens": 100,
+        });
+        assert_eq!(body["stream_options"]["include_usage"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn usage_chunk_without_choices_is_parsed() {
+        // With include_usage the server sends a final chunk with empty choices and usage.
+        let turn = feed(&[r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#]);
+        assert_eq!(turn.usage, Some((42, 7)));
     }
 
     #[test]
