@@ -596,6 +596,13 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             }
             out.push(Line::from(line));
         }
+        // Languages whose server binary is missing from $PATH — actionable hint.
+        for hint in &app.lsp_missing {
+            out.push(Line::from(Span::styled(
+                format!("  ⚠ {hint}"),
+                theme.base().fg(theme.warning),
+            )));
+        }
     }
     // Context occupancy: block bar with threshold marker plus exact token counts.
     let budget = super::context_budget(app);

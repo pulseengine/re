@@ -136,8 +136,11 @@ args = []
 ```
 
 Servers only start when a matching file actually changes — an unrelated workspace never
-pays the startup cost. v1 is diagnostics-only (no hover/definition yet); LSP failures are
-logged and never affect tool calls.
+pays the startup cost. Candidates are tried in order: for `.py` that means `pyright-langserver`
+first, then `pylsp` — having only one of them installed is enough. When **no** candidate binary
+is on `$PATH`, nothing starts silently: the sidebar shows an actionable hint instead
+(`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. v1 is
+diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
 ![LSP section in the sidebar](assets/lsp-sidebar.png)
 

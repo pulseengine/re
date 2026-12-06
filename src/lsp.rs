@@ -63,35 +63,46 @@ const BUILTINS: &[LangServer] = &[
     },
 ];
 
-fn builtin_for_ext(ext: &str) -> Option<&'static LangServer> {
-    BUILTINS.iter().find(|s| s.extensions.contains(&ext))
-}
-
-/// Resolve the language server for a file path, preferring config overrides over built-ins.
-fn resolve_server(path: &Path, cfg: &LspConfig) -> Option<LangSpec> {
-    let ext = path.extension()?.to_str()?;
-
-    // 1. Config override by extension (exact match).
+/// All server candidates for a path, best first: the config override (if any), then every
+/// built-in matching the extension. `.py` has two (pyright, pylsp) so a machine with only
+/// one of them still gets diagnostics — the old single-match table silently did nothing
+/// when pyright was absent.
+fn candidates_for(path: &Path, cfg: &LspConfig) -> Vec<LangSpec> {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     if let Some(cmd) = cfg.commands.get(ext) {
-        return Some(LangSpec {
+        out.push(LangSpec {
             name: format!("{ext}-lsp"),
             command: cmd.command.clone(),
             args: cmd.args.clone(),
         });
     }
-
-    // 2. Built-in table.
-    if let Some(b) = builtin_for_ext(ext) {
-        return Some(LangSpec {
+    for b in BUILTINS.iter().filter(|s| s.extensions.contains(&ext)) {
+        out.push(LangSpec {
             name: b.name.to_string(),
             command: b.command.to_string(),
             args: b.args.iter().map(|s| s.to_string()).collect(),
         });
     }
-
-    None
+    out
 }
 
+/// Resolve the language server for a file path, preferring config overrides over built-ins.
+fn resolve_server(path: &Path, cfg: &LspConfig) -> Option<LangSpec> {
+    candidates_for(path, cfg).into_iter().next()
+}
+
+/// True when `cmd` resolves to a file on `$PATH` (same rule the LSP integration tests use).
+pub fn binary_on_path(cmd: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
+}
+
+#[derive(Clone)]
 struct LangSpec {
     name: String,
     command: String,
@@ -220,6 +231,9 @@ pub struct LspManager {
     root: PathBuf,
     /// One client per language-server name (lazily started).
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
+    /// Extensions whose candidates are all missing from `$PATH` → sidebar hint
+    /// ("py: install pyright-langserver/pylsp"). Logged once per extension.
+    missing: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl LspManager {
@@ -228,7 +242,16 @@ impl LspManager {
             cfg,
             root,
             clients: Mutex::new(HashMap::new()),
+            missing: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Sidebar hints for languages that have a built-in server but no binary on `$PATH`.
+    pub fn missing_hints(&self) -> Vec<String> {
+        self.missing
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Snapshot for the sidebar: (name, alive, diag_count). Sorted by name.
@@ -243,12 +266,18 @@ impl LspManager {
     }
 
     /// Notify the appropriate server that `path` changed on disk. Lazily starts the server
-    /// if needed. No-op when LSP is disabled or no server matches the extension.
+    /// if needed. No-op when LSP is disabled or no server matches the extension; when every
+    /// candidate binary is missing from `$PATH`, records a sidebar hint instead (once).
     pub async fn file_changed(&self, path: &Path) {
         if !self.cfg.enabled {
             return;
         }
-        let Some(spec) = resolve_server(path, &self.cfg) else {
+        let candidates = candidates_for(path, &self.cfg);
+        // First candidate whose binary exists wins (`.py`: pyright, else pylsp).
+        let Some(spec) = candidates.iter().find(|s| binary_on_path(&s.command)).cloned() else {
+            if !candidates.is_empty() {
+                self.record_missing(path, &candidates);
+            }
             return;
         };
 
@@ -275,6 +304,21 @@ impl LspManager {
         if let Err(e) = client.sync_file(path).await {
             tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
         }
+    }
+
+    /// Record (once per extension) that no candidate server binary exists, for the sidebar.
+    fn record_missing(&self, path: &Path, candidates: &[LangSpec]) {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return;
+        };
+        let mut map = self.missing.lock().unwrap_or_else(|p| p.into_inner());
+        if map.contains_key(ext) {
+            return; // already hinted + logged
+        }
+        let cmds: Vec<&str> = candidates.iter().map(|s| s.command.as_str()).collect();
+        let hint = format!("{}: install {}", ext, cmds.join("/"));
+        tracing::info!(ext = %ext, "no language server on PATH — {hint}");
+        map.insert(ext.to_string(), hint);
     }
 }
 
@@ -461,6 +505,49 @@ mod tests {
         assert!(resolve_server(Path::new("b.py"), &cfg).is_some());
         assert!(resolve_server(Path::new("c.ts"), &cfg).is_some());
         assert!(resolve_server(Path::new("d.txt"), &cfg).is_none());
+    }
+
+    #[test]
+    fn python_has_two_candidates_pyright_then_pylsp() {
+        // Regression: `.py` used to resolve to pyright only — a machine with just pylsp
+        // (or neither) silently got no diagnostics. Both must be offered, best first.
+        let cfg = LspConfig::default();
+        let cands = candidates_for(Path::new("x.py"), &cfg);
+        let cmds: Vec<&str> = cands.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(cmds, vec!["pyright-langserver", "pylsp"]);
+        // Other extensions keep a single candidate.
+        assert_eq!(candidates_for(Path::new("x.rs"), &cfg).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_binary_records_sidebar_hint() {
+        // A config override pointing at a definitely-absent binary must not start
+        // anything, but must surface an actionable hint instead of failing silently.
+        let mut cfg = LspConfig::default();
+        cfg.commands.insert(
+            "zz".into(),
+            crate::config::LspServerCmd {
+                command: "definitely-not-a-real-language-server-xyz".into(),
+                args: vec![],
+            },
+        );
+        let mgr = LspManager::new(cfg, PathBuf::from("/tmp"));
+        let dir = std::env::temp_dir().join("re-lsp-missing-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("sample.zz");
+        std::fs::write(&f, "x").unwrap();
+
+        mgr.file_changed(&f).await;
+        assert!(mgr.status().await.is_empty(), "nothing may start");
+        let hints = mgr.missing_hints();
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("zz"), "{:?}", hints[0]);
+        assert!(hints[0].contains("definitely-not-a-real-language-server-xyz"));
+
+        // Idempotent: repeated edits do not duplicate the hint.
+        mgr.file_changed(&f).await;
+        assert_eq!(mgr.missing_hints().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

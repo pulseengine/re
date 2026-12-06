@@ -39,6 +39,10 @@ pub enum NoteKind {
 pub enum AgentEvent {
     /// A content token from the current assistant message (for live streaming).
     Token(String),
+    /// Estimated prompt size right before a model call. Emitted once per request inside
+    /// the agentic loop, so the context meter tracks tool rounds mid-turn instead of only
+    /// jumping at the turn boundary.
+    ContextEstimate(u64),
     /// A reasoning/thinking token — rendered de-emphasized, kept out of `content`.
     Reasoning(String),
     ToolStart {
@@ -120,6 +124,11 @@ impl Agent {
                 vec![json!({ "role": "system", "content": cfg.system_prompt })];
             request_messages.extend_from_slice(&history);
             let tools_spec = self.tools.openai_specs();
+
+            // Live context metering: every model call (including tool rounds inside one
+            // user turn) refreshes the UI's prompt-size estimate. Without this the bar
+            // only counted streamed deltas and badly under-reported agentic turns.
+            let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(&request_messages)));
 
             let mut src = match self
                 .llm

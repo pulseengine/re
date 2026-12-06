@@ -351,6 +351,9 @@ pub struct App {
     pub mcp_status: Vec<(String, bool)>,
     /// LSP servers currently running (name, alive, diagnostic count), refreshed periodically.
     pub lsp_status: Vec<(String, bool, usize)>,
+    /// Sidebar hints for languages whose server binary is not on `$PATH`
+    /// (e.g. "py: install pyright-langserver/pylsp").
+    pub lsp_missing: Vec<String>,
     /// Session store; None when no state dir exists (persistence disabled).
     pub sessions_store: Option<session::Store>,
     /// The session being written to; created lazily on the first completed turn.
@@ -547,6 +550,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         reasoning_effort,
         mcp_status,
         lsp_status: Vec::new(),
+        lsp_missing: Vec::new(),
         sessions_store,
         session: resumed_session,
         session_warned: false,
@@ -701,6 +705,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             } => {
                 if let Some(mgr) = &app.lsp {
                     app.lsp_status = mgr.status().await;
+                    app.lsp_missing = mgr.missing_hints();
                 }
             }
         }
@@ -1313,6 +1318,12 @@ fn diff_counts(diff_text: &str) -> (usize, usize) {
 
 fn apply_agent_event(app: &mut App, ev: AgentEvent) {
     match ev {
+        AgentEvent::ContextEstimate(est) => {
+            // A new model call started inside this turn (tool round): the bar snaps to
+            // the real prompt size; streamed-token counting restarts from zero.
+            app.context_tokens = est;
+            app.tokens_this_turn = 0;
+        }
         AgentEvent::Token(t) => {
             // Each SSE delta is one streamed token (llmster streams per-token).
             app.tokens_this_turn += 1;
