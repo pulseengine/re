@@ -237,6 +237,7 @@ impl Agent {
                             output: format!("error: tool arguments are not valid JSON ({e})"),
                             diff: None,
                             summary: String::new(),
+                            lsp_before: None,
                         },
                     };
 

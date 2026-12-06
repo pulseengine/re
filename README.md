@@ -135,8 +135,11 @@ command = "rust-analyzer"
 args = []
 ```
 
-Servers only start when a matching file actually changes — an unrelated workspace never
-pays the startup cost. Candidates are tried in order: for `.py` that means `pyright-langserver`
+Servers only start when a matching file actually changes — including edits made through the
+`bash` tool (`sed`, `tee`, code generators…): after every bash command re scans source files
+for mtime/size changes and syncs whichever ones moved, so language servers never fall behind
+just because an edit didn't go through `write`/`edit`. An unrelated workspace never pays the
+startup cost. Candidates are tried in order: for `.py` that means `pyright-langserver`
 first, then `pylsp` — having only one of them installed is enough. When **no** candidate binary
 is on `$PATH`, nothing starts silently: the sidebar shows an actionable hint instead
 (`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. Diagnostics are

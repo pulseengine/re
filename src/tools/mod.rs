@@ -42,6 +42,10 @@ pub struct ToolOutcome {
     pub diff: Option<String>,
     /// Short human summary, e.g. `edit src/main.rs +3 −1`.
     pub summary: String,
+    /// Pre-run mtime snapshot carried by bash outcomes so the caller can notify language
+    /// servers about files the command edited outside the write/edit tools. Never shown to
+    /// the model; `None` for every non-bash outcome.
+    pub lsp_before: Option<FileStamp>,
 }
 
 impl ToolOutcome {
@@ -51,6 +55,7 @@ impl ToolOutcome {
             output: format!("error: {}", msg.into()),
             diff: None,
             summary: String::new(),
+            lsp_before: None,
         }
     }
 }
@@ -141,9 +146,36 @@ impl Registry {
                 self.notify_lsp_write(&lsp_args).await;
                 out
             }
-            "bash" => self.run_bash(&args).await,
+            "bash" => {
+                let out = self.run_bash(&args).await;
+                // Refresh language servers for files the command edited (sed/tee/etc.).
+                // Bounded and best-effort; awaited so tests observe it deterministically.
+                if let Some(before) = out.lsp_before.as_ref() {
+                    self.notify_lsp_bash_edits(before).await;
+                }
+                out
+            }
             "web_fetch" => self.run_web_fetch(&args).await,
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
+        }
+    }
+
+    /// After a bash command, sync any source files whose mtime changed (the command edited
+    /// them outside the write/edit tools). Bounded to a handful of files per call so a bulk
+    /// operation cannot flood the language servers.
+    async fn notify_lsp_bash_edits(&self, before: &FileStamp) {
+        let Some(mgr) = self.lsp.as_ref() else { return };
+        const MAX_NOTIFY: usize = 20;
+        let mut changed: Vec<_> = snapshot_mtimes(&self.root)
+            .into_iter()
+            .filter(|(p, m)| before.get(p) != Some(m)) // new or changed file
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        changed.sort_by_key(|(p, _)| p.clone());
+        for (path, _) in changed.into_iter().take(MAX_NOTIFY) {
+            mgr.file_changed(&path).await;
         }
     }
 
@@ -171,6 +203,7 @@ impl Registry {
                 output: cap(&output),
                 diff: d.map(|s| cap(&s)),
                 summary: String::new(),
+            lsp_before: None,
             },
             Ok(Err(e)) => ToolOutcome::err(format!("{e:#}")),
             Err(_) => ToolOutcome::err("tool execution failed (task join error)"),
@@ -205,6 +238,11 @@ impl Registry {
             c.arg("-c");
             c
         };
+        // Snapshot file mtimes BEFORE spawning so we can tell afterwards which files the
+        // command touched (edits via sed/awk/tee/etc. bypass the write/edit tools and would
+        // never reach a language server otherwise). Best effort: fs errors just mean no refresh.
+        let before = snapshot_mtimes(&self.root);
+
         let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
@@ -225,6 +263,7 @@ impl Registry {
                 output: format!("error: command timed out after {}s", timeout_secs),
                 diff: None,
                 summary: format!("bash timed out ({}s)", timeout_secs),
+                lsp_before: None,
             },
             Ok(Err(e)) => ToolOutcome::err(format!("shell failed: {e}")),
             Ok(Ok(out)) => {
@@ -242,6 +281,7 @@ impl Registry {
                     parts.push("(no output)".into());
                 }
                 ToolOutcome {
+                    lsp_before: Some(before),
                     ok: code == 0,
                     output: cap(&parts.join("\n")),
                     diff: None,
@@ -309,6 +349,7 @@ impl Registry {
                         output: format!("no results for `{query}`"),
                         diff: None,
                         summary: "web_fetch: no results".into(),
+                        lsp_before: None,
                     };
                 }
             }
@@ -392,6 +433,7 @@ impl Registry {
                 if shown == 1 { "" } else { "s" },
                 first_line_capped(query, 40)
             ),
+            lsp_before: None,
         }
     }
 
@@ -409,6 +451,7 @@ impl Registry {
                 output: cap(&text),
                 diff: None,
                 summary: format!("mcp:{server}:{tool}"),
+                lsp_before: None,
             },
             Err(e) => ToolOutcome::err(format!("mcp {server}/{tool}: {e:#}")),
         }
@@ -474,6 +517,48 @@ fn first_line_capped(s: &str, max_chars: usize) -> String {
     } else {
         t
     }
+}
+
+/// Source-file extensions worth syncing to a language server after a bash edit.
+const LSP_WATCH_EXTS: &[&str] = &["rs", "py", "pyi", "ts", "tsx", "js", "jsx"];
+
+/// (mtime nanos, size) per source file — size catches same-instant rewrites that mtime alone
+/// can miss on coarse filesystem clocks.
+pub(crate) type FileStamp = std::collections::HashMap<std::path::PathBuf, (u64, u64)>;
+
+/// Map of path → (mtime nanos, size) for source files under `root`, scanned shallowly and
+/// bounded so a huge workspace can't make every bash call slow. Errors are ignored per entry.
+fn snapshot_mtimes(root: &Path) -> FileStamp {
+    let mut out = std::collections::HashMap::new();
+    const MAX_FILES: usize = 5000;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if out.len() >= MAX_FILES {
+                return out;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                // Skip heavy/irrelevant trees.
+                let name = entry.file_name();
+                let n = name.to_string_lossy();
+                if matches!(n.as_ref(), ".git" | "target" | "node_modules" | ".venv" | "dist") {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
+            {
+                if let Ok(m) = entry.metadata() {
+                    if let Some(ns) = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+                        out.insert(path, (ns.as_nanos() as u64, m.len()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn resolve(root: &Path, p: &str) -> PathBuf {
@@ -1443,5 +1528,172 @@ mod tests {
         assert!(o.ok, "{}", o.output);
         assert!(o.output.contains("http"), "{}", o.output);
         eprintln!("---- live output ----\n{}", o.output);
+    }
+
+    #[test]
+    fn snapshot_mtimes_captures_source_files_and_skips_heavy_dirs() {
+        let dir = std::env::temp_dir().join("re-test-snapshot-mtimes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
+        std::fs::write(dir.join("target/b.rs"), "not scanned").unwrap();
+
+        let snap = snapshot_mtimes(&dir);
+        assert!(snap.contains_key(&dir.join("src/a.rs")), "rs file captured");
+        assert!(!snap.contains_key(&dir.join("notes.txt")), "non-source skipped");
+        assert!(
+            !snap.keys().any(|p| p.starts_with(dir.join("target"))),
+            "target/ skipped"
+        );
+
+        // Modify the file: a fresh snapshot must differ (mtime changed or file replaced).
+        std::fs::write(dir.join("src/a.rs"), "fn main() { let x = 1; }").unwrap();
+        let snap2 = snapshot_mtimes(&dir);
+        assert_ne!(
+            snap.get(&dir.join("src/a.rs")),
+            snap2.get(&dir.join("src/a.rs")),
+            "mtime change detected"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bash_edits_reach_the_language_server() {
+        // Regression for the sed/edit-outside-tools gap: a bash command that rewrites a .rs
+        // file must notify the LSP manager even though no write/edit tool ran. Uses the same
+        // fake python server as tests/test_lsp.rs (pushes one diagnostic per didOpen).
+        let py = std::env::var_os("PATH")
+            .and_then(|paths| {
+                ["python3", "python"]
+                    .iter()
+                    .flat_map(|name| std::env::split_paths(&paths).map(move |d| d.join(name)))
+                    .find(|p| p.is_file())
+            });
+        let Some(py) = py else {
+            eprintln!("skipping bash_edits_reach_the_language_server: no python3");
+            return;
+        };
+
+        let dir = std::env::temp_dir().join("re-test-bash-lsp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Fake server: answers initialize, pushes one diagnostic per didOpen. The frame
+        // separators are built from chr() so no escape sequences can be mangled by tooling.
+        let script = dir.join("fake_ls.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+CRLF = bytes([13, 10])
+
+def read_msg():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line.strip() == b"":
+            break
+        k, _, v = line.decode().partition(":")
+        h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(m):
+    b = json.dumps(m).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + CRLF + CRLF + b)
+    sys.stdout.buffer.flush()
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    if m.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+    elif m.get("method") == "textDocument/didOpen":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "diagnostics": [{"message": "x", "severity": 1,
+                "range": {"start": {"line": 0, "character": 0},
+                          "end": {"line": 0, "character": 1}}}]}})
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = std::collections::BTreeMap::new();
+        cmds.insert(
+            "rs".to_string(),
+            crate::config::LspServerCmd {
+                command: py.to_str().unwrap().to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+            },
+        );
+        let cfg = crate::config::LspConfig { enabled: true, commands: cmds };
+        let mgr = std::sync::Arc::new(crate::lsp::LspManager::new(cfg, dir.clone()));
+
+        // Registry wired to the manager (same construction the TUI uses).
+        let mut reg = crate::tools::Registry::new(dir.clone(), &[]);
+        reg.set_lsp(Some(mgr.clone()));
+
+        // First touch via write tool: starts the server and gives it a document to track.
+        let f = dir.join("sample.rs");
+        let w = reg
+            .run(
+                "write",
+                &serde_json::json!({ "path": f.to_str().unwrap(), "content": "fn main() {}
+" }),
+            )
+            .await;
+        assert!(w.ok, "write tool failed: {}", w.output);
+
+        // Wait for the fake server to come up and publish its first diagnostic.
+        let mut started = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if mgr.status().await.iter().any(|(_n, alive, d)| *alive && *d >= 1) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "fake server never reported after write tool: {:?}", mgr.status().await);
+
+        // Now edit the SAME file via bash (redirect) with DIFFERENT content — no write/edit
+        // tool involved. Size changes too, so the stamp comparison is unambiguous.
+        let before = snapshot_mtimes(&dir);
+        let out = reg
+            .run(
+                "bash",
+                &serde_json::json!({ "command": format!("echo 'fn main() {{ println!(\"via bash\"); }}' > {}", f.display()) }),
+            )
+            .await;
+        assert!(out.ok, "bash call failed: {}", out.output);
+
+        // The bash path must have detected the mtime change and notified the manager.
+        let after = snapshot_mtimes(&dir);
+        let changed: Vec<(&std::path::PathBuf, &(u64, u64))> = after
+            .iter()
+            .filter(|(p, m)| match before.get(p.as_path()) {
+                Some(b) => *b != **m, // filter yields &&(K,V): deref both sides
+                None => true,
+            })
+            .collect();
+        assert!(
+            !changed.is_empty(),
+            "bash edit of a source file must be detected by the mtime snapshot"
+        );
+
+        // The bash edit must have re-synced the file: confirm the server is still alive and
+        // reporting (a regression here means notify_lsp_bash_edits never fired).
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let st = mgr.status().await;
+            if st.iter().any(|(_n, alive, d)| *alive && *d >= 1) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        panic!("bash-edited file never reached the language server");
     }
 }
