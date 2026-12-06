@@ -5,6 +5,8 @@ A fast, lightweight character-based TUI IDE for local LLMs served by
 Chat with the model, let it edit your files through built-in tools, review every
 change as a diff — all in one terminal, no browser.
 
+Licensed under [Apache-2.0](LICENSE) · © 2026 Vasileios Kantartzis — see [License & authorship](#license--authorship).
+
 Built in Rust on [ratatui](https://github.com/ratatui/ratatui). Single binary,
 no runtime dependencies beyond libc.
 
@@ -354,6 +356,22 @@ keys off the real limit instead of the llmster-tuned config. The sidebar marks t
   fix the TOML and relaunch. `re init` never overwrites an existing file.
 - **Logs:** `~/.local/state/re/re.log` (rotates once at 2 MB). Raise verbosity
   with `RE_LOG=debug re`.
+
+## License & authorship
+
+Copyright © 2026 **Vasileios Kantartzis** ([vkanta@yahoo.com](mailto:vkanta@yahoo.com)).
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+This is Vasileios Kantartzis's work. It was developed with AI assistance, including the
+Qwen4 model, under his direction.
+
+If you copy, fork, modify or redistribute this project, the license requires you to:
+
+- keep the [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) files, and the copyright notice, with the code;
+- state prominently in every file you change that you changed it;
+- keep the attribution in `NOTICE` in any distribution of a derivative work (Apache-2.0, section 4(d)).
+
+The license text in this repository is authoritative; the list above is a summary.
 
 ## Roadmap
 
