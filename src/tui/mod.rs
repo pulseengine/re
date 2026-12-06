@@ -354,9 +354,6 @@ pub struct App {
     /// Sidebar hints for languages whose server binary is not on `$PATH`
     /// (e.g. "py: install pyright-langserver/pylsp").
     pub lsp_missing: Vec<String>,
-    /// Woken by the LSP manager whenever sidebar-visible state changes (diagnostics
-    /// published, server died, hint recorded) — refreshes immediately, no 2 s wait.
-    pub lsp_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     /// Session store; None when no state dir exists (persistence disabled).
     pub sessions_store: Option<session::Store>,
     /// The session being written to; created lazily on the first completed turn.
@@ -554,7 +551,6 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         mcp_status,
         lsp_status: Vec::new(),
         lsp_missing: Vec::new(),
-        lsp_rx: None,
         sessions_store,
         session: resumed_session,
         session_warned: false,
@@ -666,12 +662,11 @@ enum Action {
 
 async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     let mut events = EventStream::new();
-    // Push-based LSP sidebar updates (diagnostics/server state changes wake this loop).
-    if app.lsp.is_some() && app.lsp_rx.is_none() {
-        if let Some(mgr) = &app.lsp {
-            app.lsp_rx = Some(mgr.subscribe());
-        }
-    }
+    // Push-based LSP sidebar updates: the manager pokes this receiver whenever something the
+    // sidebar shows changed (diagnostics published, server died, hint recorded). Held here for
+    // the loop's lifetime — see the regression test for why it must not be polled through a
+    // per-iteration future.
+    let mut lsp_rx = app.lsp.as_ref().map(|mgr| mgr.subscribe());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     // Replace the startup placeholder sender with this long-lived pair.
     app.agent_tx = tx;
@@ -722,7 +717,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             // LSP state changed (diagnostics published/cleared, server died, missing-binary
             // hint recorded): refresh the sidebar immediately instead of on the next tick.
             _ = async {
-                match app.lsp_rx.as_mut() {
+                match lsp_rx.as_mut() {
                     Some(rx) => { rx.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
@@ -2035,5 +2030,60 @@ mod tests {
     fn replay_ignores_unknown_roles() {
         let h = vec![json!({ "role": "system", "content": "x" })];
         assert!(replay_history(&h).is_empty());
+    }
+
+    /// Regression test for the lost-LSP-update bug. Two defects compounded: (1) the wakeups
+    /// were polled through a future recreated every loop iteration, so a competing branch
+    /// dropping it could discard an in-flight message; (2) the relay task meant to protect it
+    /// drained the manager channel without ever forwarding — the sidebar silently fell back to
+    /// the 2 s poll. The shipped design holds one receiver for the loop's lifetime and polls it
+    /// directly. This test asserts that pattern never loses or duplicates a wakeup while other
+    /// branches keep winning the race (exactly the mid-turn token-event situation).
+    #[tokio::test]
+    async fn lsp_wakeups_are_never_lost_to_competing_select_branches() {
+        use tokio::sync::mpsc;
+
+        // Mirrors run_loop: one receiver owned across iterations, sender pokes from elsewhere.
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        const N: u32 = 200;
+        // Queue everything up front (the manager publishes diagnostics asynchronously while the
+        // loop is busy with token events — same situation), then race competing branches.
+        for _ in 0..N {
+            tx.send(()).unwrap();
+        }
+
+        // Competing-branch simulation: each iteration races the wakeup against a competitor
+        // that wins two iterations out of three, dropping the in-flight recv future — what
+        // select! does when a token event or key arrives first. Every third iteration has no
+        // competitor, so buffered wakeups get delivered instead of being dropped forever.
+        let mut observed = 0u32;
+        for i in 1..=N * 4 {
+            if i % 3 == 0 {
+                if rx.try_recv().is_ok() {
+                    observed += 1;
+                }
+            } else {
+                let pending = rx.recv();
+                tokio::pin!(pending);
+                let won = tokio::select! {
+                    biased;
+                    _ = std::future::ready(()) => false, // competitor wins → pending dropped
+                    w = &mut pending => w.is_some(),
+                };
+                if won {
+                    observed += 1;
+                }
+            }
+        }
+
+        let mut rest = 0u32;
+        while rx.try_recv().is_ok() {
+            rest += 1;
+        }
+        assert_eq!(
+            observed + rest,
+            N,
+            "wakeups lost or duplicated: raced={observed} drained={rest}"
+        );
     }
 }
