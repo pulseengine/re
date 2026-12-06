@@ -142,6 +142,16 @@ is on `$PATH`, nothing starts silently: the sidebar shows an actionable hint ins
 (`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
+Sidebar icons in the **LSP** section:
+
+| icon | meaning |
+| --- | --- |
+| `● rust-analyzer` | server running, no problems reported for open files |
+| `● pyright ⚠3` | server running with 3 diagnostics (errors + warnings) across open files; the count updates as soon as the server republishes — no polling lag |
+| `○ typescript-language-server` | server was started but has exited or failed to stay alive; its diagnostic counts are cleared, so a dead server never shows a stale `⚠N` |
+| `(no servers yet — edits start them)` | no language server has been started this session — they launch lazily on the first write/edit of a matching file |
+| `⚠ py: install pyright-langserver/pylsp` | a built-in server matches `.py`, but none of its candidate binaries are on `$PATH`; install one (or set `[lsp.commands.py]`) to enable diagnostics |
+
 ![LSP section in the sidebar](assets/lsp-sidebar.png)
 
 ## GitHub Copilot (provider, incl. GHE)
