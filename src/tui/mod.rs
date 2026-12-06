@@ -2061,7 +2061,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn url_host_extracts_display_hosts() {
         assert_eq!(url_host("https://acme.ghe.com").as_deref(), Some("acme.ghe.com"));
         assert_eq!(url_host("https://ghe.corp.io/some/path").as_deref(), Some("ghe.corp.io"));
