@@ -305,6 +305,12 @@ Note: `model.max_tokens` also caps the model's per-response length, so treat it 
 declared working window for both purposes — raise it (e.g. `16384`) if compaction fires
 before a response can finish.
 
+Exception: when a GitHub Copilot model is selected, its own context window (reported by
+the `/models` capabilities) replaces `model.max_tokens` as the meter/compaction budget —
+GHE windows are typically much larger than a local deployment's declared one, so compaction
+keys off the real limit instead of the llmster-tuned config. The sidebar marks this with
+`[gh]` next to the token counts. Models that don't report a window fall back to the config.
+
 ## Troubleshooting
 
 - **`re probe` is your first stop.** It prints every registered model with its

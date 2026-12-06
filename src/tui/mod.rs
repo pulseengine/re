@@ -1557,10 +1557,23 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
 // Auto-compaction
 // ---------------------------------------------------------------------------
 
-/// Context budget in tokens: `model.max_tokens` from the config is the deployment's
-/// declared working window (see README — the compaction threshold is a fraction of it).
+/// Context window (tokens) reported by a Copilot model in `/models` capabilities, when the
+/// active model is one and the server told us its size. GitHub's windows are typically much
+/// larger than a local deployment's declared `model.max_tokens`, so compaction keys off this
+/// instead of the llmster-tuned config value while a GHE model is selected.
+pub(crate) fn gh_context_window(models: &[ModelInfo], active_id: Option<&str>) -> Option<u64> {
+    let m = models
+        .iter()
+        .find(|m| m.via_copilot && Some(m.id.as_str()) == active_id)?;
+    m.context_length.filter(|c| *c > 0)
+}
+
+/// Context budget in tokens: the selected Copilot model's own window when known, else
+/// `model.max_tokens` from the config — the deployment's declared working window (see README;
+/// the compaction threshold is a fraction of this).
 pub(crate) fn context_budget(app: &App) -> u64 {
-    app.cfg.model.max_tokens as u64
+    gh_context_window(&app.models, app.active_model.as_deref())
+        .unwrap_or(app.cfg.model.max_tokens as u64)
 }
 
 /// Threshold in tokens for auto-compaction (0 when disabled or no budget).
@@ -1946,6 +1959,32 @@ mod tests {
 
     fn ed(lines: Vec<String>, row: usize, col: usize) -> Editor {
         Editor { lines, row, col }
+    }
+
+    fn mi(id: &str, via_copilot: bool, ctx: Option<u64>) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            display_name: id.into(),
+            loaded: true,
+            context_length: ctx,
+            via_copilot,
+        }
+    }
+
+    #[test]
+    fn gh_context_window_follows_the_selected_model() {
+        let models = vec![
+            mi("strix/hallo-30b", false, Some(16_384)),
+            mi("gpt-4o", true, Some(128_000)),
+            mi("claude-sonnet-4.5", true, None), // capabilities omitted the limit
+        ];
+        // Selected Copilot model with a reported window → that window drives compaction.
+        assert_eq!(gh_context_window(&models, Some("gpt-4o")), Some(128_000));
+        // Local model selected (or nothing) → None, config's max_tokens applies.
+        assert_eq!(gh_context_window(&models, Some("strix/hallo-30b")), None);
+        assert_eq!(gh_context_window(&models, None), None);
+        // Copilot model without a reported window → None (no guessing).
+        assert_eq!(gh_context_window(&models, Some("claude-sonnet-4.5")), None);
     }
 
     #[test]

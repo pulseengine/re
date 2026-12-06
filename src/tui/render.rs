@@ -683,9 +683,15 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         } else {
             "auto off".into()
         };
+        // [gh] tag: the budget is the selected Copilot model's own window, not the config.
+        let gh_tag = if super::gh_context_window(&app.models, app.active_model.as_deref()).is_some() {
+            " [gh]"
+        } else {
+            ""
+        };
         out.push(Line::from(Span::styled(
             format!(
-                "  {} / {} tok · {auto}",
+                "  {} / {} tok · {auto}{gh_tag}",
                 fmt_tokens(used),
                 fmt_tokens(budget)
             ),
@@ -1125,7 +1131,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ),
         (
             "context meter",
-            "sidebar CONTEXT section: tokens vs model.max_tokens; │ = auto-compact threshold ([context] in config.toml)",
+            "sidebar CONTEXT section: tokens vs context window (model.max_tokens, or the selected Copilot model's own window); │ = auto-compact threshold ([context] in config.toml)",
         ),
     ];
     let mut lines = vec![Line::default()];
