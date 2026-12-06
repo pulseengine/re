@@ -73,6 +73,10 @@ pub enum AgentEvent {
         history: Vec<Value>,
         error: Option<String>,
     },
+    /// A background `/login` device flow finished for `host` (None = github.com): the stored
+    /// credential on success, a human-readable reason on failure. The UI persists it and
+    /// re-resolves the Copilot connection.
+    LoginFinished(Option<String>, Result<crate::copilot::StoredAuth, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -85,13 +89,20 @@ pub struct TurnConfig {
 }
 
 pub struct Agent {
-    llm: LlmClient,
+    /// Behind a mutex so `/login` can swap the client (new Copilot account/endpoint) while
+    /// turns run; callers clone it out before awaiting any stream.
+    llm: std::sync::Mutex<LlmClient>,
     tools: Arc<Registry>,
 }
 
 impl Agent {
     pub fn new(llm: LlmClient, tools: Arc<Registry>) -> Self {
-        Self { llm, tools }
+        Self { llm: std::sync::Mutex::new(llm), tools }
+    }
+
+    /// Replace the client in place (e.g. after re-resolving the Copilot connection).
+    pub fn set_llm(&self, llm: LlmClient) {
+        *self.llm.lock().unwrap_or_else(|e| e.into_inner()) = llm;
     }
 
     /// Run one user turn. Takes ownership of `history` (full conversation; system prompt
@@ -132,8 +143,8 @@ impl Agent {
             // only counted streamed deltas and badly under-reported agentic turns.
             let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(&request_messages)));
 
-            let mut src = match self
-                .llm
+            let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut src = match llm
                 .chat_stream(
                     &cfg.model,
                     &request_messages,
@@ -324,10 +335,8 @@ impl Agent {
         ];
 
         let cancel = Arc::new(AtomicBool::new(false)); // compaction is short; not cancellable via Esc
-        let mut src = self
-            .llm
-            .chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None)
-            .await?;
+        let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut src = llm.chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None).await?;
         let mut turn = AssistantTurn::default();
         loop {
             match src.next_event(&cancel).await {

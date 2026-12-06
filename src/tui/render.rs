@@ -14,9 +14,10 @@ use crate::agent::NoteKind;
 
 use super::theme::Theme;
 use super::{
-    App, Block, DiffState, HistSearchState, ModelState, PromptEditState, SessionState, SETTINGS_FIELDS, SPINNER,
-    SettingsState, ToolStatus, View,
+    App, Block, DiffState, HistSearchState, LoginState, ModelState, PromptEditState, SessionState,
+    SETTINGS_FIELDS, SPINNER, SettingsState, ToolStatus, View,
 };
+use crate::copilot;
 use super::wrap;
 
 pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -27,6 +28,7 @@ pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         View::Diff(st) => draw_diff(f, app, st),
         View::Models(st) => draw_models(f, app, st),
         View::Sessions(st) => draw_sessions(f, app, st),
+        View::Login(st) => draw_login(f, app, st),
         View::HistorySearch(st) => draw_history_search(f, app, st),
         View::Help => draw_help(f, app),
     })?;
@@ -1287,6 +1289,126 @@ fn draw_sessions(f: &mut Frame, app: &App, st: &SessionState) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// `/login` overlay: saved Copilot logins (most recent last, marked ● when it is the account
+/// in use), two action rows, URL-entry and waiting-for-approval states.
+fn draw_login(f: &mut Frame, app: &App, st: &LoginState) {
+    let theme = Theme::by_name(&app.cfg.ui.theme);
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+
+    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    // The account currently serving requests (matched by token against the live context).
+    let active_token = app.copilot_ctx.as_ref().map(|(_, t)| t.clone());
+    if st.sessions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no GitHub logins yet — pick an action below (or run `re auth login`)",
+            theme.muted_style(),
+        )));
+    }
+    for (i, a) in st.sessions.iter().enumerate() {
+        let sel = st.sel == i;
+        let marker_style = if sel {
+            theme.accent_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted_style()
+        };
+        let base = theme.base();
+        let host = a.enterprise_domain.as_deref().unwrap_or("github.com");
+        let ep = a
+            .api_endpoint
+            .clone()
+            .unwrap_or_else(|| copilot::copilot_base_url(a.enterprise_domain.as_deref()));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", if sel { "→" } else { "  " }), marker_style),
+            Span::styled(host.to_string(), base.add_modifier(Modifier::BOLD)),
+            if active_token.as_deref() == Some(a.token.as_str()) {
+                Span::styled("  ● in use", theme.accent_style())
+            } else {
+                Span::raw("")
+            },
+            Span::styled(format!("  {ep}"), theme.muted_style()),
+            Span::styled(
+                format!("  token {}…", a.token.chars().take(8).collect::<String>()),
+                theme.muted_style(),
+            ),
+        ]));
+    }
+    // Action rows (after the session rows).
+    let actions = ["log in to github.com…", "log in to GitHub Enterprise…"];
+    for (j, label) in actions.iter().enumerate() {
+        let i = st.sessions.len() + j;
+        let sel = st.sel == i && !st.entering_url && st.waiting.is_none();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", if sel { "→" } else { "  " }),
+                if sel { theme.accent_style().add_modifier(Modifier::BOLD) } else { theme.muted_style() },
+            ),
+            Span::styled(*label, if sel { theme.base() } else { theme.muted_style() }),
+        ]));
+    }
+    lines.push(Line::default());
+    if let Some(w) = &st.waiting {
+        let host = w.host.as_deref().unwrap_or("github.com");
+        lines.push(Line::from(Span::styled(
+            format!("logging in to {host} — open {} ", w.verification_uri),
+            theme.base(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("and enter code: {}", w.user_code),
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "waiting for you to approve in the browser… (esc closes; login finishes in background)",
+            theme.muted_style(),
+        )));
+    } else if st.entering_url {
+        lines.push(Line::from(vec![
+            Span::styled("GHE URL: ", theme.base()),
+            Span::styled(st.url.clone(), theme.accent_style().add_modifier(Modifier::BOLD)),
+            Span::styled("▏", theme.muted_style()),
+            Span::styled("   (enter start · esc cancel)", theme.muted_style()),
+        ]));
+    }
+    let footer = match st.pending_logout {
+        Some(i) if st.sessions.get(i).is_some() => Line::from(vec![
+            Span::styled(
+                "enter select · d logout (twice) · esc close   ",
+                theme.muted_style(),
+            ),
+            Span::styled(
+                format!(
+                    "press d again to log out of {}",
+                    st.sessions[i].enterprise_domain.as_deref().unwrap_or("github.com")
+                ),
+                theme.base().fg(theme.error).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        _ => Line::from(Span::styled(
+            "enter select · d logout (twice) · esc close",
+            theme.muted_style(),
+        )),
+    };
+    lines.push(footer);
+
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" login — GitHub accounts ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 /// `text` as spans where the char ranges in `hits` use `hit` and the rest `base`.
 fn highlight_spans(text: &str, hits: &[(usize, usize)], base: Style, hit: Style) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
@@ -1446,6 +1568,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         "Commands",
         &[
             ("/clear", "clear the screen (the conversation stays in context)"),
+            ("/login", "GitHub accounts: who is logged in, log in to github.com or a GHE tenant, log out"),
             ("/help /history /models", "same as F1 · ctrl+r · ctrl+l"),
             ("/sessions /settings", "same as ctrl+o · ctrl+s"),
             ("/diff /thinking /quit", "same as ctrl+d · ctrl+t · ctrl+q"),

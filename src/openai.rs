@@ -286,6 +286,7 @@ impl EventSource {
     }
 }
 
+#[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     base_url: String,
@@ -305,6 +306,7 @@ pub struct LlmClient {
 
 /// Copilot endpoint details kept alongside a local-server client so one LlmClient can serve
 /// both providers; routing is by model id (see `route_for`).
+#[derive(Clone)]
 struct CopilotBackend {
     base_url: String,
     token: String,

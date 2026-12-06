@@ -402,6 +402,31 @@ pub struct SessionState {
     pub pending_delete: Option<usize>,
 }
 
+/// `/login` account manager. Rows: one per saved Copilot login (most recent last), then two
+/// action rows — "log in to github.com" and "log in to GitHub Enterprise…". `sessions` is a
+/// snapshot of the credential file taken when it opened (or after a change).
+#[derive(Debug, Clone)]
+pub struct LoginState {
+    pub sel: usize,
+    pub sessions: Vec<copilot::StoredAuth>,
+    /// Two-step logout: Some(idx) means "press d again to confirm".
+    pub pending_logout: Option<usize>,
+    /// GHE URL entry mode (the "GitHub Enterprise…" action row).
+    pub entering_url: bool,
+    pub url: String,
+    /// A device flow is awaiting browser approval; polling continues in the background even
+    /// after the overlay closes.
+    pub waiting: Option<WaitingLogin>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitingLogin {
+    /// The host being logged into (None = github.com).
+    pub host: Option<String>,
+    pub verification_uri: String,
+    pub user_code: String,
+}
+
 /// Prompt-history search (`ctrl+r`): `results` are the saved prompts matching `query`.
 #[derive(Debug, Clone, Default)]
 pub struct HistSearchState {
@@ -421,6 +446,7 @@ pub enum View {
     Diff(DiffState),
     Models(ModelState),
     Sessions(SessionState),
+    Login(LoginState),
     Help,
 }
 
@@ -861,8 +887,13 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             },
             a = rx.recv() => match a {
                 Some(ev) => {
+                    let login_done = matches!(ev, AgentEvent::LoginFinished(..));
                     apply_agent_event(app, ev);
                     drain_queue(app).await;
+                    if login_done {
+                        // A new/removed account changes the model list and request routing.
+                        reconnect_copilot(app).await;
+                    }
                 }
                 None => break, // all senders dropped — should not happen (app holds one)
             },
@@ -913,6 +944,7 @@ async fn handle_key(app: &mut App, k: KeyEvent) -> Result<Action> {
         View::Diff(_) => diff_keys(app, k),
         View::Models(_) => models_keys(app, k).await,
         View::Sessions(_) => sessions_keys(app, k),
+        View::Login(_) => login_keys(app, k).await,
         View::HistorySearch(_) => history_search_keys(app, k),
         View::Help => {
             // Scroll keys move the text; anything else closes, as before.
@@ -1240,6 +1272,7 @@ fn slash_command(app: &mut App) -> Option<Action> {
     app.completion.close();
     match name {
         "help" => app.view = View::Help,
+        "login" => open_login(app),
         "models" => open_models(app),
         "sessions" => open_sessions(app),
         "history" => open_history_search(app),
@@ -1531,6 +1564,226 @@ fn resume_session(app: &mut App, info: session::SessionInfo) {
             app.status_msg = Some((format!("resume failed: {e:#}"), MsgKind::Error));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// /login — Copilot account manager
+// ---------------------------------------------------------------------------
+
+/// The saved logins as they are on disk (empty when none / unreadable).
+fn load_login_sessions() -> Vec<copilot::StoredAuth> {
+    copilot::auth_path()
+        .and_then(|p| copilot::load_sessions(&p).ok())
+        .unwrap_or_default()
+}
+
+fn open_login(app: &mut App) {
+    app.view = View::Login(LoginState {
+        sel: 0,
+        sessions: load_login_sessions(),
+        pending_logout: None,
+        entering_url: false,
+        url: String::new(),
+        waiting: None,
+    });
+}
+
+/// What a key means for the login overlay (decided without holding a borrow of `app`).
+enum LoginAct {
+    None,
+    Close,
+    Start(Option<String>),
+    Logout(Option<String>),
+    Info(String),
+    Err(String),
+}
+
+async fn login_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
+    let no_ctrl = !k.modifiers.contains(KeyModifiers::CONTROL);
+    let act = match &mut app.view {
+        View::Login(st) => {
+            if st.entering_url {
+                // URL entry mode: every key edits the tenant URL.
+                match k.code {
+                    KeyCode::Esc => {
+                        st.entering_url = false;
+                        st.url.clear();
+                        LoginAct::None
+                    }
+                    KeyCode::Backspace => {
+                        st.url.pop();
+                        LoginAct::None
+                    }
+                    KeyCode::Enter => {
+                        let url = std::mem::take(&mut st.url);
+                        st.entering_url = false;
+                        match copilot::normalize_domain(&url) {
+                            Some(d) => LoginAct::Start(Some(d)),
+                            None => LoginAct::Err(format!("cannot parse a host from {url:?}")),
+                        }
+                    }
+                    KeyCode::Char(c) if no_ctrl && c.is_ascii_graphic() => {
+                        st.url.push(c);
+                        LoginAct::None
+                    }
+                    _ => LoginAct::None,
+                }
+            } else if st.waiting.is_some() {
+                // A device flow runs in the background; only closing is allowed.
+                match k.code {
+                    KeyCode::Esc => LoginAct::Close,
+                    _ => LoginAct::None,
+                }
+            } else {
+                let n = st.sessions.len() + 2; // session rows + two action rows
+                match k.code {
+                    KeyCode::Esc => LoginAct::Close,
+                    KeyCode::Up | KeyCode::Char('k') if no_ctrl => {
+                        st.sel = st.sel.saturating_sub(1);
+                        st.pending_logout = None;
+                        LoginAct::None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if no_ctrl => {
+                        st.sel = (st.sel + 1).min(n - 1);
+                        st.pending_logout = None;
+                        LoginAct::None
+                    }
+                    KeyCode::Enter => match st.sessions.get(st.sel) {
+                        Some(a) => {
+                            let ep = a.api_endpoint.clone().unwrap_or_else(|| {
+                                copilot::copilot_base_url(a.enterprise_domain.as_deref())
+                            });
+                            LoginAct::Info(format!(
+                                "{} — endpoint {ep} · token {}…",
+                                a.enterprise_domain.as_deref().unwrap_or("github.com"),
+                                a.token.chars().take(8).collect::<String>()
+                            ))
+                        }
+                        // Action row 0: log in to github.com; row 1: GHE (ask for the URL).
+                        None if st.sel == st.sessions.len() => LoginAct::Start(None),
+                        _ => {
+                            st.entering_url = true;
+                            st.url.clear();
+                            LoginAct::None
+                        }
+                    },
+                    KeyCode::Char('d') if no_ctrl => match st.pending_logout {
+                        Some(i) if i == st.sel && st.sessions.get(i).is_some() => {
+                            let host = st.sessions[i].enterprise_domain.clone();
+                            st.pending_logout = None;
+                            LoginAct::Logout(host)
+                        }
+                        _ => {
+                            st.pending_logout = (st.sel < st.sessions.len()).then_some(st.sel);
+                            LoginAct::None
+                        }
+                    },
+                    _ => LoginAct::None,
+                }
+            }
+        }
+        _ => return Ok(Action::Continue),
+    };
+    match act {
+        LoginAct::Close => app.view = View::Main,
+        LoginAct::Start(host) => start_login(app, host).await,
+        LoginAct::Logout(host) => logout_account(app, host).await,
+        LoginAct::Info(m) => app.status_msg = Some((m, MsgKind::Info)),
+        LoginAct::Err(m) => app.status_msg = Some((m, MsgKind::Error)),
+        LoginAct::None => {}
+    }
+    Ok(Action::Continue)
+}
+
+/// Start a device-flow login for `host` (None = github.com): request the code synchronously
+/// (one short HTTP round-trip), then poll in the background — the result comes back as an
+/// [`AgentEvent::LoginFinished`] even after the overlay is closed.
+async fn start_login(app: &mut App, host: Option<String>) {
+    let login_base = match &host {
+        None => "https://github.com".to_string(),
+        Some(d) => format!("https://{d}"),
+    };
+    let client_id = copilot::client_id_for(host.as_deref());
+    match copilot::start_device_flow(&login_base, client_id).await {
+        Ok(code) => {
+            let tx = app.agent_tx.clone();
+            let (host_for_task, host_for_view) = (host.clone(), host);
+            let shown = (code.verification_uri.clone(), code.user_code.clone());
+            tokio::spawn(async move {
+                let res: Result<copilot::StoredAuth, String> = async {
+                    let token =
+                        copilot::poll_device_token(&login_base, client_id, &code, |_| {}).await?;
+                    Ok(copilot::stored_for(token, host_for_task.as_deref()).await)
+                }
+                .await
+                .map_err(|e: anyhow::Error| format!("{e:#}"));
+                let _ = tx.send(AgentEvent::LoginFinished(host_for_task, res));
+            });
+            if let View::Login(st) = &mut app.view {
+                st.waiting = Some(WaitingLogin {
+                    host: host_for_view,
+                    verification_uri: shown.0,
+                    user_code: shown.1,
+                });
+            }
+        }
+        Err(e) => app.status_msg = Some((format!("device login failed: {e:#}"), MsgKind::Error)),
+    }
+}
+
+/// Remove a saved login and re-resolve the Copilot connection (the removed account may be
+/// the one in use).
+async fn logout_account(app: &mut App, host: Option<String>) {
+    let label = host.clone().unwrap_or_else(|| "github.com".into());
+    if let Some(p) = copilot::auth_path() {
+        let mut list = load_login_sessions();
+        if copilot::remove_session(&mut list, host.as_deref()) {
+            if let Err(e) = copilot::save_sessions(&p, &list) {
+                app.status_msg = Some((format!("could not save: {e:#}"), MsgKind::Error));
+            }
+        }
+    }
+    if let View::Login(st) = &mut app.view {
+        st.sessions = load_login_sessions();
+        st.sel = st.sel.min(st.sessions.len().saturating_add(1));
+        st.pending_logout = None;
+    }
+    app.status_msg = Some((format!("logged out of {label}"), MsgKind::Info));
+    reconnect_copilot(app).await;
+}
+
+/// Re-resolve the Copilot connection after an in-TUI login/logout (new token, possibly a new
+/// host) and refresh the merged model list + request routing. No-op when `[copilot]` is off.
+async fn reconnect_copilot(app: &mut App) {
+    if !app.cfg.copilot.enabled {
+        return;
+    }
+    let mut llm = LlmClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
+    app.models.retain(|m| !m.via_copilot); // the old account's models go away with it
+    app.copilot_ctx = None;
+    match copilot::connect(
+        &app.cfg.copilot.token,
+        Some(&app.cfg.copilot.enterprise_domain),
+        app.cfg.copilot.api_endpoint.as_deref(),
+    )
+    .await
+    {
+        Ok(conn) => match copilot::list_models(&conn.api_base, &conn.token).await {
+            Ok(list) => {
+                let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
+                for m in list {
+                    if !app.models.iter().any(|x| x.id == m.id) {
+                        app.models.push(m);
+                    }
+                }
+                llm = llm.add_copilot_backend(&conn.api_base, &conn.token, &ids);
+                app.copilot_ctx = Some((conn.api_base, conn.token));
+            }
+            Err(e) => tracing::warn!("copilot reconnect: listing failed: {e:#}"),
+        },
+        Err(e) => tracing::warn!("copilot reconnect: {e:#}"),
+    }
+    app.agent.set_llm(llm);
 }
 
 /// Drop the current conversation and start a fresh one (the file is created lazily on
@@ -2133,6 +2386,34 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                             app.context_tokens
                         ),
                     ));
+                }
+            }
+        }
+        AgentEvent::LoginFinished(host, res) => {
+            let label = host.clone().unwrap_or_else(|| "github.com".into());
+            match res {
+                Ok(auth) => {
+                    if let Some(p) = copilot::auth_path() {
+                        let mut list = load_login_sessions();
+                        copilot::upsert_session(&mut list, auth);
+                        if let Err(e) = copilot::save_sessions(&p, &list) {
+                            app.status_msg =
+                                Some((format!("login ok but saving failed: {e:#}"), MsgKind::Error));
+                        }
+                    }
+                    // Refresh the overlay snapshot even when it was closed meanwhile.
+                    if let View::Login(st) = &mut app.view {
+                        st.waiting = None;
+                        st.sessions = load_login_sessions();
+                        st.pending_logout = None;
+                    }
+                    app.status_msg = Some((format!("logged in to {label}"), MsgKind::Info));
+                }
+                Err(e) => {
+                    if let View::Login(st) = &mut app.view {
+                        st.waiting = None;
+                    }
+                    app.status_msg = Some((format!("login to {label} failed: {e}"), MsgKind::Error));
                 }
             }
         }

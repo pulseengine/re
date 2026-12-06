@@ -86,6 +86,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `ctrl+l` | model picker — pin a model or switch back to auto-detect |
 | `ctrl+o` | sessions: resume another, start new (`n`), delete (`d`, twice) |
 | `F1` · `/help` | in-app help, grouped by topic and scrollable with `↑`/`↓`/`pgup`/`pgdn` (`ctrl+h` is backspace — many terminals send it for that key) |
+| `/login` | GitHub account manager: see every stored login (host, endpoint, token prefix, ● in use), log in to github.com or a GHE tenant from the menu (device flow runs in the background), log out (`d`, twice) |
 | `/history` `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
 | `ctrl+r` · `/history` | search past prompts: type words (all must appear, any order, any case; hits are underlined), `↑`/`↓`/`ctrl+r` select, `enter` puts it in the input, `del` removes it from history, `esc` closes. Cleared drafts are not searchable |
@@ -197,9 +198,14 @@ endpoint; no manual model ids needed.
 ```sh
 re auth login                  # interactive menu: 1) github.com  2) GHE tenant URL
 re auth login --host ghe.corp.io   # skip the menu — straight to that instance
-re auth status                 # show host, endpoint and token prefix
-re auth logout                 # delete stored credentials
+re auth status                 # list every login: host, endpoint, token prefix (* = default)
+re auth logout                 # delete all stored logins
+re auth logout --host ghe.corp.io   # log out of one account only
 ```
+
+Multiple accounts can be logged in at once (github.com and any number of GHE tenants); the
+credential file keeps them all. The account re uses is `[copilot] enterprise_domain` when set,
+else the most recent login — `/login` in the TUI shows and switches between them live.
 
 `re auth login` without `--host` shows a small character-based menu:
 

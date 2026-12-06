@@ -231,23 +231,50 @@ pub fn auth_path() -> Option<PathBuf> {
     dirs::state_dir().map(|d| d.join("re").join("copilot-auth.json"))
 }
 
-pub fn load_auth(path: &std::path::Path) -> Result<Option<StoredAuth>> {
+/// On-disk shape since multi-account support: a list of logins, most recent **last**
+/// (the default pick when no host is configured). The legacy single-object format is
+/// still read (migrated on the next write) so existing credentials keep working.
+#[derive(Serialize)]
+struct AuthFile {
+    sessions: Vec<StoredAuth>,
+}
+
+pub fn load_sessions(path: &std::path::Path) -> Result<Vec<StoredAuth>> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let a: StoredAuth = serde_json::from_str(&text).context("parsing copilot auth file")?;
-            Ok(Some(a))
+            let v: Value = serde_json::from_str(&text).context("parsing copilot auth file")?;
+            if let Some(rows) = v.get("sessions").and_then(Value::as_array) {
+                Ok(rows
+                    .iter()
+                    .filter_map(|r| serde_json::from_value::<StoredAuth>(r.clone()).ok())
+                    .collect())
+            } else if v.get("token").is_some() {
+                // Legacy single-login file.
+                let a: StoredAuth = serde_json::from_value(v).context("parsing copilot auth file")?;
+                Ok(vec![a])
+            } else {
+                Err(anyhow!("unrecognised copilot auth file {}", path.display()))
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(anyhow!("reading {}: {e}", path.display())),
     }
 }
 
-/// Write with 0600 permissions (tmp + rename, like the config save).
-pub fn save_auth(path: &std::path::Path, auth: &StoredAuth) -> Result<()> {
+/// Write with 0600 permissions (tmp + rename, like the config save). An empty list
+/// removes the file instead of writing an empty session list.
+pub fn save_sessions(path: &std::path::Path, sessions: &[StoredAuth]) -> Result<()> {
+    if sessions.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(auth)?;
+    let text = serde_json::to_string_pretty(&AuthFile { sessions: sessions.to_vec() })?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text.as_bytes())?;
     #[cfg(unix)]
@@ -257,6 +284,45 @@ pub fn save_auth(path: &std::path::Path, auth: &StoredAuth) -> Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Two credentials belong to the same account when their hosts match exactly
+/// (`None` = github.com). Unlike [`same_host`] this never conflates instances.
+fn same_account(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+/// Insert `auth` replacing any login for the same host; the new entry goes last so it
+/// becomes the default when no host is configured.
+pub fn upsert_session(list: &mut Vec<StoredAuth>, auth: StoredAuth) {
+    list.retain(|a| !same_account(a.enterprise_domain.as_deref(), auth.enterprise_domain.as_deref()));
+    list.push(auth);
+}
+
+/// Remove the login for `domain` (None = github.com); true when one was removed.
+pub fn remove_session(list: &mut Vec<StoredAuth>, domain: Option<&str>) -> bool {
+    let before = list.len();
+    list.retain(|a| !same_account(a.enterprise_domain.as_deref(), domain));
+    list.len() != before
+}
+
+/// The session whose credentials apply: the one for `domain` when a host is given
+/// (an explicit github.com matches the hostless entry), else the most recent login.
+pub fn pick_session<'a>(list: &'a [StoredAuth], domain: Option<&str>) -> Option<&'a StoredAuth> {
+    match domain.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) if is_public_github(d) => list.iter().find(|a| a.enterprise_domain.is_none()),
+        Some(d) => list.iter().find(|a| {
+            same_account(
+                a.enterprise_domain.as_deref(),
+                Some(&d.to_ascii_lowercase()),
+            )
+        }),
+        None => list.last(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,10 +348,12 @@ pub async fn resolve_token(cfg_token: &str, domain: Option<&str>) -> Result<Stri
         return Ok(t.to_string());
     }
     if let Some(p) = auth_path() {
-        if let Ok(Some(a)) = load_auth(&p) {
-            // Only reuse saved creds when they match the configured host.
-            if same_host(domain, a.enterprise_domain.as_deref()) && !a.token.is_empty() {
-                return Ok(a.token);
+        if let Ok(list) = load_sessions(&p) {
+            // Only reuse saved creds when they match the configured host (most recent first).
+            for a in list.iter().rev() {
+                if !a.token.is_empty() && same_host(domain, a.enterprise_domain.as_deref()) {
+                    return Ok(a.token.clone());
+                }
             }
         }
     }
@@ -330,30 +398,29 @@ pub async fn connect(
     cfg_domain: Option<&str>,
     cfg_api_endpoint: Option<&str>,
 ) -> Result<Connection> {
-    let saved = auth_path().and_then(|p| load_auth(&p).ok()).flatten();
-    let domain = normalize_domain(cfg_domain.unwrap_or("")).or_else(|| {
-        saved.as_ref().and_then(|a| a.enterprise_domain.clone())
-    });
+    let sessions = match auth_path() {
+        Some(p) => load_sessions(&p)?,
+        None => Vec::new(),
+    };
+    // Host: the configured one wins; else the most recent login's (a GHE login must not
+    // fall back to github.com just because [copilot] enterprise_domain is empty).
+    let cfg_host = normalize_domain(cfg_domain.unwrap_or(""));
+    let session = pick_session(&sessions, cfg_host.as_deref());
+    let domain = cfg_host.or_else(|| session.and_then(|a| a.enterprise_domain.clone()));
     // Token, tracking whether it came from the saved login: only then is its discovered
     // endpoint (if any) guaranteed to belong to the same account.
-    let cfg_tok = cfg_token.trim();
-    let saved_usable = cfg_tok.is_empty()
-        && saved.as_ref().is_some_and(|a| {
-            !a.token.is_empty() && same_host(domain.as_deref(), a.enterprise_domain.as_deref())
-        });
-    let (token, saved_used) = if !cfg_tok.is_empty() {
-        (cfg_tok.to_string(), false)
-    } else if saved_usable {
-        let a = saved.as_ref().unwrap(); // checked above
-        (a.token.clone(), true)
-    } else {
-        (resolve_token(cfg_token, domain.as_deref()).await?, false)
+    let (token, saved_used) = match cfg_token.trim() {
+        "" => match session.filter(|a| !a.token.is_empty()) {
+            Some(a) => (a.token.clone(), true),
+            None => (resolve_token(cfg_token, domain.as_deref()).await?, false),
+        },
+        t => (t.to_string(), false),
     };
     let api_base = match cfg_api_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => ep.to_string(),
         None => {
             let from_login = saved_used
-                .then(|| saved.as_ref().and_then(|a| a.api_endpoint.clone()))
+                .then(|| session.and_then(|a| a.api_endpoint.clone()))
                 .flatten();
             match from_login {
                 Some(ep) => ep,
@@ -579,14 +646,24 @@ pub async fn login(
 
     // Best-effort endpoint discovery (GHE instances may not expose the probe).
     let api_endpoint = detect_api_endpoint(&token, github_api).await;
-    Ok(StoredAuth {
-        token,
-        enterprise_domain: domain
-            .map(str::trim)
-            .filter(|d| !d.is_empty() && !is_public_github(d))
-            .map(str::to_lowercase),
-        api_endpoint,
-    })
+    Ok(StoredAuth { token, enterprise_domain: normalize_host(domain), api_endpoint })
+}
+
+/// Build the credential to store for a freshly issued token: probe the plan-specific
+/// endpoint (best effort — GHE instances may not expose it) and normalise the host.
+/// `domain` None or public = github.com. Used by the TUI `/login` flow (the CLI's
+/// [`login`] takes an injectable API base for its offline tests instead).
+pub async fn stored_for(token: String, domain: Option<&str>) -> StoredAuth {
+    let api_endpoint = detect_api_endpoint(&token, &github_api_base(domain)).await;
+    StoredAuth { token, enterprise_domain: normalize_host(domain), api_endpoint }
+}
+
+/// The host a login belongs to, normalised: `None` for github.com (and blanks).
+fn normalize_host(domain: Option<&str>) -> Option<String> {
+    domain
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !is_public_github(d))
+        .map(str::to_lowercase)
 }
 
 #[cfg(test)]
@@ -729,28 +806,80 @@ mod tests {
         assert!(models[2].chat_completions);
     }
 
+    fn auth(token: &str, host: Option<&str>) -> StoredAuth {
+        StoredAuth {
+            token: token.into(),
+            enterprise_domain: host.map(Into::into),
+            api_endpoint: None,
+        }
+    }
+
     #[test]
     fn auth_store_roundtrip_is_private() {
         let dir = std::env::temp_dir().join("re-copilot-auth-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("copilot-auth.json");
-        let auth = StoredAuth {
-            token: "gho_test".into(),
-            enterprise_domain: Some("ghe.corp.io".into()),
-            api_endpoint: Some("https://copilot-api.ghe.corp.io".into()),
-        };
-        save_auth(&path, &auth).unwrap();
-        let back = load_auth(&path).unwrap().unwrap();
-        assert_eq!(back.token, "gho_test");
-        assert_eq!(back.enterprise_domain.as_deref(), Some("ghe.corp.io"));
+        let sessions = vec![auth("gho_test", Some("ghe.corp.io")), auth("gho_pub", None)];
+        save_sessions(&path, &sessions).unwrap();
+        let back = load_sessions(&path).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].token, "gho_test");
+        assert_eq!(back[1].enterprise_domain, None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "credential file must be owner-only");
         }
+        // An empty list removes the file rather than writing an empty one.
+        save_sessions(&path, &[]).unwrap();
+        assert!(!path.exists());
+        assert!(load_sessions(&path).unwrap().is_empty(), "a missing file is no sessions");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_single_login_file_is_read() {
+        let dir = std::env::temp_dir().join("re-copilot-auth-legacy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("copilot-auth.json");
+        // The pre-multi-account shape: one bare StoredAuth object.
+        std::fs::write(
+            &path,
+            r#"{"token":"gho_old","enterprise_domain":"aptv.ghe.com","api_endpoint":"https://copilot-api.aptv.ghe.com"}"#,
+        )
+        .unwrap();
+        let back = load_sessions(&path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].token, "gho_old");
+        // …and a write migrates it to the list format.
+        save_sessions(&path, &back).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"sessions\""), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sessions_upsert_replace_pick_and_remove_by_host() {
+        let mut list = vec![auth("gho_pub", None), auth("gho_ghe", Some("ghe.corp.io"))];
+        // Re-login to ghe replaces in place of the old entry and moves it last (the default).
+        upsert_session(&mut list, auth("gho_ghe2", Some("ghe.corp.io")));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].token, "gho_ghe2");
+        // No host configured → the most recent login wins.
+        assert_eq!(pick_session(&list, None).unwrap().token, "gho_ghe2");
+        // Explicit hosts pick their own session (github.com matches the hostless entry).
+        assert_eq!(pick_session(&list, Some("github.com")).unwrap().token, "gho_pub");
+        assert_eq!(pick_session(&list, Some("ghe.corp.io")).unwrap().token, "gho_ghe2");
+        assert!(pick_session(&list, Some("other.corp.io")).is_none());
+        // Removal is host-exact: github.com never loses to a GHE request.
+        assert!(remove_session(&mut list, Some("ghe.corp.io")));
+        assert!(!remove_session(&mut list, Some("ghe.corp.io")));
+        assert_eq!(list.len(), 1);
+        assert!(remove_session(&mut list, None), "github.com session removed");
+        assert!(list.is_empty());
     }
 
     #[test]

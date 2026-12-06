@@ -66,10 +66,15 @@ enum AuthCmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Show the stored Copilot credentials and discovered endpoint
+    /// Show the stored Copilot logins (accounts) and their endpoints
     Status,
-    /// Delete the stored Copilot credentials
-    Logout,
+    /// Delete stored logins: `--host ghe.corp.io` removes one account (blank = github.com);
+    /// without `--host` every login is removed
+    Logout {
+        /// Only log out of this host
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -238,7 +243,9 @@ async fn run_device_login(path: &std::path::Path, domain: Option<String>) -> Res
         Err(e) => eprintln!("warning: endpoint reachable but model listing failed: {e:#}"),
     }
 
-    copilot::save_auth(path, &auth)?;
+    let mut list = copilot::load_sessions(path).unwrap_or_default();
+    copilot::upsert_session(&mut list, auth);
+    copilot::save_sessions(path, &list)?;
     println!("\nsaved credentials to {}", path.display());
     Ok(())
 }
@@ -300,29 +307,45 @@ async fn auth_cli(cmd: AuthCmd) -> Result<()> {
             };
             run_device_login(&path, domain).await
         }
-        AuthCmd::Status => match copilot::load_auth(&path)? {
-            None => {
+        AuthCmd::Status => {
+            let list = copilot::load_sessions(&path)?;
+            if list.is_empty() {
                 println!("not logged in — run `re auth login`");
-                Ok(())
+                return Ok(());
             }
-            Some(a) => {
+            for (i, a) in list.iter().enumerate() {
                 let host = a.enterprise_domain.as_deref().unwrap_or("github.com");
-                let ep = a
-                    .api_endpoint
-                    .clone()
-                    .unwrap_or_else(|| copilot::copilot_base_url(a.enterprise_domain.as_deref()));
-                println!("logged in ({host})");
-                println!("endpoint: {ep}");
-                println!("token:    {}…", a.token.chars().take(8).collect::<String>());
-                Ok(())
+                let ep = a.api_endpoint.clone().unwrap_or_else(|| {
+                    copilot::copilot_base_url(a.enterprise_domain.as_deref())
+                });
+                println!(
+                    "{}{host}  endpoint: {ep}  token: {}…",
+                    if i == list.len() - 1 { "* " } else { "  " }, // * = default (most recent)
+                    a.token.chars().take(8).collect::<String>()
+                );
             }
-        },
-        AuthCmd::Logout => {
-            if path.exists() {
-                std::fs::remove_file(&path)?;
-                println!("removed {}", path.display());
-            } else {
-                println!("nothing to remove ({})", path.display());
+            Ok(())
+        }
+        AuthCmd::Logout { host } => {
+            let mut list = copilot::load_sessions(&path)?;
+            match host.as_deref() {
+                Some(h) => {
+                    let domain = copilot::normalize_domain(h);
+                    if copilot::remove_session(&mut list, domain.as_deref()) {
+                        copilot::save_sessions(&path, &list)?;
+                        println!("logged out of {}", domain.unwrap_or_else(|| "github.com".into()));
+                    } else {
+                        println!("no login for {h}");
+                    }
+                }
+                None => {
+                    if path.exists() {
+                        std::fs::remove_file(&path)?;
+                        println!("removed {} (all logins)", path.display());
+                    } else {
+                        println!("nothing to remove ({})", path.display());
+                    }
+                }
             }
             Ok(())
         }
