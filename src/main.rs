@@ -2,6 +2,7 @@
 
 mod agent;
 mod config;
+mod copilot;
 mod diff;
 mod llmster;
 mod lsp;
@@ -50,6 +51,25 @@ enum Command {
         #[arg(long)]
         rm: Option<String>,
     },
+    /// GitHub Copilot credentials (login / status / logout)
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Device-flow login against github.com or a GHE instance (--host ghe.corp.io)
+    Login {
+        /// GitHub Enterprise host (blank = github.com)
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Show the stored Copilot credentials and discovered endpoint
+    Status,
+    /// Delete the stored Copilot credentials
+    Logout,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -69,6 +89,7 @@ async fn run(cli: Cli) -> Result<()> {
         None => tui::run_app(cli.config, new_session).await,
         Some(Command::Probe) => probe(cli.config).await,
         Some(Command::Sessions { rm }) => sessions_cli(rm),
+        Some(Command::Auth { cmd }) => auth_cli(cmd).await,
         Some(Command::Init) => {
             let path = config::config_path(cli.config.as_deref())?;
             init_config(&path)?;
@@ -104,6 +125,10 @@ async fn probe(config_override: Option<PathBuf>) -> Result<()> {
     };
 
     println!("re probe — server {}", cfg.server.url);
+    // Copilot provider: probe the Copilot API instead of the local server.
+    if cfg.copilot.enabled {
+        return probe_copilot(&cfg).await;
+    }
     let client = llmster::ServerClient::new(&cfg.server.url, &cfg.server.api_token);
     match client.list_models().await {
         Ok(models) => {
@@ -142,6 +167,113 @@ async fn probe(config_override: Option<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `re probe` with `[copilot] enabled`: resolve the token, discover the endpoint, list models.
+async fn probe_copilot(cfg: &config::Config) -> Result<()> {
+    let domain = copilot::normalize_domain(&cfg.copilot.enterprise_domain);
+    let token = match copilot::resolve_token(&cfg.copilot.token, domain.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("copilot: {e:#}");
+            return Ok(()); // diagnostics, not an exit-code error
+        }
+    };
+    let api_base = match &cfg.copilot.api_endpoint {
+        Some(ep) => ep.clone(),
+        None => {
+            println!("discovering endpoint via copilot_internal/user …");
+            copilot::detect_api_endpoint(&token, &copilot::github_api_base(domain.as_deref()))
+                .await
+                .unwrap_or_else(|| copilot::copilot_base_url(domain.as_deref()))
+        }
+    };
+    println!("copilot endpoint: {api_base}");
+    match copilot::list_models(&api_base, &token).await {
+        Ok(models) => {
+            if models.is_empty() {
+                println!("endpoint reachable; no models listed");
+            }
+            for m in &models {
+                let ctx = m
+                    .context_length
+                    .map(|c| format!("  ctx={c}"))
+                    .unwrap_or_default();
+                println!("  {}{}", m.display_name, ctx);
+            }
+        }
+        Err(e) => eprintln!("model listing failed: {e:#}"),
+    }
+    Ok(())
+}
+
+/// `re auth login|status|logout` — GitHub Copilot credential management.
+async fn auth_cli(cmd: AuthCmd) -> Result<()> {
+    let path = copilot::auth_path().context("cannot determine the state directory")?;
+    match cmd {
+        AuthCmd::Login { host } => {
+            let domain = host.as_deref().and_then(copilot::normalize_domain);
+            if let Some(d) = domain.as_deref() {
+                println!("logging in against GitHub Enterprise: {d}");
+            }
+            // Login bases follow the configured/derived hosts (tests inject local ones).
+            let login_base = match domain.as_deref() {
+                None => "https://github.com".to_string(),
+                Some(d) => format!("https://{d}"),
+            };
+            let github_api = copilot::github_api_base(domain.as_deref());
+            let auth = copilot::login(domain.as_deref(), &login_base, &github_api).await?;
+
+            // Verify the endpoint actually serves models before persisting.
+            let api_base = auth
+                .api_endpoint
+                .clone()
+                .unwrap_or_else(|| copilot::copilot_base_url(auth.enterprise_domain.as_deref()));
+            match copilot::list_models(&api_base, &auth.token).await {
+                Ok(models) => {
+                    println!("\nendpoint {api_base} — {} models:", models.len());
+                    for m in &models {
+                        let ctx = m
+                            .context_length
+                            .map(|c| format!("  ctx={c}"))
+                            .unwrap_or_default();
+                        println!("  {}{}", m.display_name, ctx);
+                    }
+                }
+                Err(e) => eprintln!("warning: endpoint reachable but model listing failed: {e:#}"),
+            }
+
+            copilot::save_auth(&path, &auth)?;
+            println!("\nsaved credentials to {}", path.display());
+            Ok(())
+        }
+        AuthCmd::Status => match copilot::load_auth(&path)? {
+            None => {
+                println!("not logged in — run `re auth login`");
+                Ok(())
+            }
+            Some(a) => {
+                let host = a.enterprise_domain.as_deref().unwrap_or("github.com");
+                let ep = a
+                    .api_endpoint
+                    .clone()
+                    .unwrap_or_else(|| copilot::copilot_base_url(a.enterprise_domain.as_deref()));
+                println!("logged in ({host})");
+                println!("endpoint: {ep}");
+                println!("token:    {}…", a.token.chars().take(8).collect::<String>());
+                Ok(())
+            }
+        },
+        AuthCmd::Logout => {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+                println!("removed {}", path.display());
+            } else {
+                println!("nothing to remove ({})", path.display());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// `re sessions` — list the sessions for this directory, or delete one with `--rm <id>`.

@@ -141,6 +141,42 @@ logged and never affect tool calls.
 
 ![LSP section in the sidebar](assets/lsp-sidebar.png)
 
+## GitHub Copilot (provider, incl. GHE)
+
+`re` can use **GitHub Copilot as its model provider** instead of a local server — including
+**GitHub Enterprise**: point it at your instance and everything (login, endpoint discovery,
+model list) follows that host. Models are detected automatically from the Copilot `/models`
+endpoint; no manual model ids needed.
+
+```sh
+re auth login                  # github.com — opens the device-flow page, prints a code
+re auth login --host ghe.corp.io   # GitHub Enterprise instance
+re auth status                 # show host, endpoint and token prefix
+re auth logout                 # delete stored credentials
+```
+
+How it works:
+
+- **Login** is the standard OAuth *device flow* (`read:user` scope). Credentials land in
+  `~/.local/state/re/copilot-auth.json` (mode 0600) — never in the config file. Without a
+  login, re falls back to `gh auth token` and `$GITHUB_TOKEN`.
+- **Endpoint discovery**: re probes `{github}/copilot_internal/user` for the plan-specific
+  API endpoint (`endpoints.api`). Public accounts get `https://api.githubcopilot.com`;
+  enterprise logins derive `https://copilot-api.<your-domain>` and probe your instance's own
+  REST API. Set `[copilot] api_endpoint` explicitly if auto-discovery fails on your GHE setup.
+- **Models** come from `/models` (name + context window per model); the first listed model is
+  selected when `model.name` is empty, and ctrl+l → `r` refreshes the list live.
+- Requests carry the Copilot identity headers; chat uses the `copilot-chat` surface because
+  some Business orgs gate premium models per client.
+
+```toml
+[copilot]
+enabled = false              # true = use Copilot instead of [server]
+enterprise_domain = ""       # GHE host, e.g. "git.corp.example.com" (blank = github.com)
+# api_endpoint = ""          # explicit endpoint override (skips discovery)
+# token = ""                 # explicit GitHub token (else auth file → gh CLI → $GITHUB_TOKEN)
+```
+
 ## MCP servers
 
 Configured MCP servers become model-callable tools named
@@ -203,6 +239,12 @@ enabled = true       # auto-start language servers for edited files (diagnostics
 # command = "rust-analyzer"
 # args = []
 
+[copilot]
+enabled = false    # true = GitHub Copilot as provider (see Copilot section above)
+# enterprise_domain = "ghe.corp.example.com"   # GHE instance host
+# api_endpoint = ""                            # explicit endpoint override
+# token = ""                                   # explicit token (else `re auth login`)
+
 [ui]
 theme = "dark"     # dark | light
 sidebar = true     # models + tools sidebar in the main view
@@ -237,7 +279,9 @@ before a response can finish.
   sure llmster is running (default port `1234`) and reachable from this machine,
   then set `[server].url` explicitly if it isn't on the default address.
 - **`no models available`** — load a model in LM Studio, or pin one with
-  `[model].name`.
+  `[model].name`. With `[copilot] enabled = true`, run `re auth login` first (see the
+  Copilot section); on GHE add `--host <instance>` and check `re probe` prints the
+  discovered endpoint.
 - **A built-in tool is missing from the sidebar** — tools are opt-in via
   `agent.allow_tools`, and existing configs do not gain new tools on upgrade. Add the
   name (e.g. `"web_fetch"`) to `[agent].allow_tools` in config.toml, or remove the key

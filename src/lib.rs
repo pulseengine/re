@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod copilot;
 pub mod diff;
 pub mod llmster;
 pub mod lsp;

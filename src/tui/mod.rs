@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
 use crate::config::{self, Config};
+use crate::copilot;
 use crate::llmster::{ModelInfo, ServerClient};
 use crate::lsp::LspManager;
 use crate::openai::{LlmClient, ReasoningEffort, SamplingParams};
@@ -341,6 +342,9 @@ pub struct App {
     pub models: Vec<ModelInfo>,
     /// Resolved model id for the current server (None = unresolved / auto failed).
     pub active_model: Option<String>,
+    /// Copilot provider context (api base, token) when `[copilot] enabled` and logged in;
+    /// used to refresh the model list from the Copilot `/models` endpoint.
+    pub copilot_ctx: Option<(String, String)>,
     /// Thinking level applied to requests (ctrl+t cycles it); shown next to the model in
     /// the sidebar. `None` = field not sent, server default applies.
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -455,23 +459,60 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     };
     registry.set_lsp(lsp.clone());
 
-    // Model discovery (best effort).
-    let server = ServerClient::new(&cfg.server.url, &cfg.server.api_token);
+    // Model discovery + LLM client (best effort). Provider: GitHub Copilot when
+    // `[copilot] enabled`, else the local llmster server.
     let mut models: Vec<ModelInfo> = Vec::new();
-    if let Ok(list) = server.list_models().await {
-        models = list;
-    } else {
-        tracing::warn!("model listing failed for {}", cfg.server.url);
-    }
-    let active_model = match server.resolve_model(&cfg.model.name).await {
-        Ok((id, _)) => Some(id),
-        Err(e) => {
-            tracing::warn!("model resolve failed: {e:#}");
-            None
+    let mut active_model: Option<String> = None;
+    let mut copilot_ctx: Option<(String, String)> = None;
+    let mut copilot_warn: Option<String> = None;
+    let llm;
+    if cfg.copilot.enabled {
+        let domain = copilot::normalize_domain(&cfg.copilot.enterprise_domain);
+        match copilot::resolve_token(&cfg.copilot.token, domain.as_deref()).await {
+            Ok(token) => {
+                // Endpoint: explicit config > discovered via copilot_internal/user > derived.
+                let api_base = match &cfg.copilot.api_endpoint {
+                    Some(ep) => ep.clone(),
+                    None => {
+                        copilot::detect_api_endpoint(&token, &copilot::github_api_base(domain.as_deref()))
+                            .await
+                            .unwrap_or_else(|| copilot::copilot_base_url(domain.as_deref()))
+                    }
+                };
+                match copilot::list_models(&api_base, &token).await {
+                    Ok(list) => models = list,
+                    Err(e) => tracing::warn!("copilot model listing failed: {e:#}"),
+                }
+                active_model = if cfg.model.name.is_empty() {
+                    models.first().map(|m| m.id.clone()) // auto-detect: first listed model
+                } else {
+                    Some(cfg.model.name.clone())
+                };
+                llm = LlmClient::with_copilot(&api_base, &token);
+                copilot_ctx = Some((api_base, token));
+            }
+            Err(e) => {
+                tracing::warn!("copilot: {e:#}");
+                copilot_warn = Some(format!("github copilot: {e:#} — run `re auth login`"));
+                llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
+            }
         }
-    };
-
-    let llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
+    } else {
+        let server = ServerClient::new(&cfg.server.url, &cfg.server.api_token);
+        if let Ok(list) = server.list_models().await {
+            models = list;
+        } else {
+            tracing::warn!("model listing failed for {}", cfg.server.url);
+        }
+        active_model = match server.resolve_model(&cfg.model.name).await {
+            Ok((id, _)) => Some(id),
+            Err(e) => {
+                tracing::warn!("model resolve failed: {e:#}");
+                None
+            }
+        };
+        llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
+    }
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
     let (agent_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
@@ -502,6 +543,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         root,
         models,
         active_model,
+        copilot_ctx,
         reasoning_effort,
         mcp_status,
         lsp_status: Vec::new(),
@@ -538,15 +580,24 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     if let Some(warn) = effort_warn {
         app.status_msg = Some(warn);
     }
+    // Surface copilot login problems prominently (the TUI still runs, just model-less).
+    if let Some(w) = copilot_warn.clone() {
+        app.transcript.push(Block::Note(NoteKind::Error, w));
+    }
     if let Some(id) = &app.active_model {
+        let provider = if app.copilot_ctx.is_some() {
+            "github copilot"
+        } else {
+            "llmster"
+        };
         app.transcript.push(Block::Note(
             NoteKind::Info,
             format!(
-                "model: {id} ({} — `re probe` to check the server)",
+                "model: {id} ({provider} — {} — `re probe` to check the server)",
                 app.root.display()
             ),
         ));
-    } else {
+    } else if copilot_warn.is_none() {
         app.transcript.push(Block::Note(
             NoteKind::Error,
             format!(
@@ -1749,13 +1800,26 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
             }
         }
         KeyCode::Char('r') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-            let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
-            match server.list_models().await {
-                Ok(list) => app.models = list,
-                Err(e) => app.status_msg = Some((format!("refresh failed: {e:#}"), MsgKind::Error)),
-            }
-            if let Ok((id, _)) = server.resolve_model(&app.cfg.model.name).await {
-                app.active_model = Some(id);
+            // Provider-aware refresh: Copilot `/models` or the local server.
+            match &app.copilot_ctx {
+                Some((api_base, token)) => match copilot::list_models(api_base, token).await {
+                    Ok(list) => app.models = list,
+                    Err(e) => {
+                        app.status_msg = Some((format!("refresh failed: {e:#}"), MsgKind::Error));
+                    }
+                },
+                None => {
+                    let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
+                    match server.list_models().await {
+                        Ok(list) => app.models = list,
+                        Err(e) => {
+                            app.status_msg = Some((format!("refresh failed: {e:#}"), MsgKind::Error));
+                        }
+                    }
+                    if let Ok((id, _)) = server.resolve_model(&app.cfg.model.name).await {
+                        app.active_model = Some(id);
+                    }
+                }
             }
         }
         _ => {}

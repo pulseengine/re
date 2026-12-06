@@ -51,6 +51,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub context: ContextConfig,
     pub lsp: LspConfig,
+    pub copilot: CopilotConfig,
 }
 
 impl Default for Config {
@@ -65,8 +66,29 @@ impl Default for Config {
             session: SessionConfig::default(),
             context: ContextConfig::default(),
             lsp: LspConfig::default(),
+            copilot: CopilotConfig::default(),
         }
     }
+}
+
+/// GitHub Copilot as the model provider (instead of a local llmster server).
+/// `re auth login` stores credentials in the state dir; models are discovered
+/// from the Copilot `/models` endpoint automatically. Enterprise (GHE) support:
+/// set `enterprise_domain` to your instance host — re logs in against that
+/// instance's own OAuth registry and probes it for the plan-specific API
+/// endpoint (override with `api_endpoint` if auto-discovery fails).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CopilotConfig {
+    /// Use GitHub Copilot as the provider (default false = local server).
+    pub enabled: bool,
+    /// GHE host, e.g. `"git.corp.example.com"`; empty = github.com.
+    pub enterprise_domain: String,
+    /// Explicit Copilot API endpoint override (skips `copilot_internal/user` discovery).
+    #[serde(default)]
+    pub api_endpoint: Option<String>,
+    /// Explicit GitHub token (else: saved `re auth login` creds → `gh auth token` → $GITHUB_TOKEN).
+    pub token: String,
 }
 
 /// Language Server Protocol integration. Auto-enabled by default: when a file is written or
@@ -392,6 +414,28 @@ url = "http://a:1"
         assert_eq!(c.model.max_tokens, 4096);
         assert!(!c.agent.allow_tools.is_empty());
         assert_eq!(c.ui.theme, "dark");
+    }
+
+    #[test]
+    fn copilot_defaults_and_roundtrip() {
+        // Old configs without a [copilot] table still parse, disabled by default.
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
+        assert!(!c.copilot.enabled);
+        assert_eq!(c.copilot.enterprise_domain, "");
+
+        // Enterprise settings round-trip through save/load.
+        let mut c2 = Config::default();
+        c2.copilot.enabled = true;
+        c2.copilot.enterprise_domain = "ghe.corp.io".into();
+        c2.copilot.api_endpoint = Some("https://copilot-api.ghe.corp.io".into());
+        let text = toml::to_string_pretty(&c2).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(back.copilot.enabled);
+        assert_eq!(back.copilot.enterprise_domain, "ghe.corp.io");
+        assert_eq!(
+            back.copilot.api_endpoint.as_deref(),
+            Some("https://copilot-api.ghe.corp.io")
+        );
     }
 
     #[test]

@@ -265,10 +265,33 @@ pub struct LlmClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
+    /// Chat endpoint path relative to `base_url` (local servers: `/v1/chat/completions`;
+    /// the Copilot API is OpenAI-compatible at `/chat/completions`).
+    chat_path: String,
+    /// Extra headers on every request (Copilot identity: User-Agent/Editor-Version/…).
+    extra_headers: Vec<(String, String)>,
+    /// Skip non-standard fields (`top_k`, `reasoning_effort`) the Copilot surface rejects.
+    minimal_params: bool,
 }
 
 impl LlmClient {
     pub fn new(base_url: &str, token: &str) -> Self {
+        let mut c = Self::build(base_url, token);
+        c.chat_path = "/v1/chat/completions".into();
+        c
+    }
+
+    /// Client for the GitHub Copilot API (OpenAI-compatible, no `/v1` prefix):
+    /// identity headers + chat path baked in, non-standard sampling fields dropped.
+    pub fn with_copilot(base_url: &str, token: &str) -> Self {
+        let mut c = Self::build(base_url, token);
+        c.chat_path = "/chat/completions".into();
+        c.extra_headers = crate::copilot::identity_headers("copilot-chat");
+        c.minimal_params = true;
+        c
+    }
+
+    fn build(base_url: &str, token: &str) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             // no overall read timeout: inference can take minutes; idle guard is per-chunk
@@ -282,6 +305,9 @@ impl LlmClient {
             } else {
                 Some(token.to_string())
             },
+            chat_path: String::new(),
+            extra_headers: Vec::new(),
+            minimal_params: false,
         }
     }
 
@@ -308,12 +334,17 @@ impl LlmClient {
             "max_tokens": params.max_tokens,
         });
         if let Some(k) = params.top_k {
-            body["top_k"] = serde_json::json!(k);
+            // Copilot's OpenAI-compatible surface rejects non-standard fields.
+            if !self.minimal_params {
+                body["top_k"] = serde_json::json!(k);
+            }
         }
         // Qwen4 thinking control: top-level field, validated server-side (llmster 400s on an
         // unknown value listing the supported set). chat_template_kwargs variants are ignored.
         if let Some(e) = effort {
-            body["reasoning_effort"] = serde_json::json!(e.as_str());
+            if !self.minimal_params {
+                body["reasoning_effort"] = serde_json::json!(e.as_str());
+            }
         }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
@@ -321,7 +352,10 @@ impl LlmClient {
 
         let mut req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url));
+            .post(format!("{}{}", self.base_url, self.chat_path));
+        for (k, v) in &self.extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
         if let Some(t) = &self.token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
         }
