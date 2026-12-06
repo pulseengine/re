@@ -14,7 +14,7 @@ use crate::agent::NoteKind;
 
 use super::theme::Theme;
 use super::{
-    App, Block, DiffState, ModelState, PromptEditState, SessionState, SETTINGS_FIELDS, SPINNER,
+    App, Block, DiffState, HistSearchState, ModelState, PromptEditState, SessionState, SETTINGS_FIELDS, SPINNER,
     SettingsState, ToolStatus, View,
 };
 use super::wrap;
@@ -27,6 +27,7 @@ pub fn draw(term: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         View::Diff(st) => draw_diff(f, app, st),
         View::Models(st) => draw_models(f, app, st),
         View::Sessions(st) => draw_sessions(f, app, st),
+        View::HistorySearch(st) => draw_history_search(f, app, st),
         View::Help => draw_help(f, app),
     })?;
     Ok(())
@@ -1282,6 +1283,106 @@ fn draw_sessions(f: &mut Frame, app: &App, st: &SessionState) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// `text` as spans where the char ranges in `hits` use `hit` and the rest `base`.
+fn highlight_spans(text: &str, hits: &[(usize, usize)], base: Style, hit: Style) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for &(a, b) in hits {
+        let (a, b) = (a.min(chars.len()), b.min(chars.len()));
+        if a > pos {
+            out.push(Span::styled(chars[pos..a].iter().collect::<String>(), base));
+        }
+        if b > a {
+            out.push(Span::styled(chars[a..b].iter().collect::<String>(), hit));
+        }
+        pos = pos.max(b);
+    }
+    if pos < chars.len() {
+        out.push(Span::styled(chars[pos..].iter().collect::<String>(), base));
+    }
+    out
+}
+
+fn draw_history_search(f: &mut Frame, app: &App, st: &HistSearchState) {
+    draw_history_view(f, &Theme::by_name(&app.cfg.ui.theme), st);
+}
+
+fn draw_history_view(f: &mut Frame, theme: &Theme, st: &HistSearchState) {
+    if theme.bg != Color::Reset {
+        f.render_widget(Fill::new(" ").style(theme.base()), f.area());
+    }
+    let area = f.area();
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" history ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let words = super::histsearch::tokens(&st.query);
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+        Span::styled("search ", theme.muted_style()),
+        Span::styled(st.query.clone(), theme.base()),
+        Span::styled("▏", theme.accent_style()),
+    ])];
+    lines.push(Line::default());
+    // Rows left for results: query + blank above, blank + footer below.
+    let rows = (inner.height as usize).saturating_sub(4).max(1);
+    if st.results.is_empty() {
+        let msg = if st.query.trim().is_empty() {
+            "no saved prompts yet — they appear after you send one"
+        } else {
+            "no prompt contains all of those words"
+        };
+        lines.push(Line::from(Span::styled(msg, theme.muted_style())));
+    }
+    let start = super::histsearch::window_start(st.sel, st.results.len(), rows);
+    let label_w = (inner.width as usize).saturating_sub(4).max(8);
+    for (i, prompt) in st.results.iter().enumerate().skip(start).take(rows) {
+        let sel = i == st.sel;
+        let mut label = super::histsearch::label(prompt);
+        // More lines than the one shown: say so, so a multi-line prompt isn't a surprise.
+        let extra = prompt.trim().lines().count().saturating_sub(1);
+        let tail = if extra > 0 { format!("  (+{extra} lines)") } else { String::new() };
+        label = ellipsize(&label, label_w.saturating_sub(tail.chars().count()));
+        let hits = super::histsearch::hit_ranges(&label, &words);
+        let base = if sel { theme.base().add_modifier(Modifier::BOLD) } else { theme.base() };
+        let hit = theme.accent_style().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let mut spans = vec![Span::styled(
+            format!("{} ", if sel { "→" } else { " " }),
+            if sel { theme.accent_style() } else { theme.muted_style() },
+        )];
+        spans.extend(highlight_spans(&label, &hits, base, hit));
+        if !tail.is_empty() {
+            spans.push(Span::styled(tail, theme.muted_style()));
+        }
+        lines.push(Line::from(spans));
+    }
+    // Pin the footer to the last row.
+    while lines.len() + 1 < inner.height as usize {
+        lines.push(Line::default());
+    }
+    let count = if st.results.is_empty() {
+        String::new()
+    } else {
+        format!("{}/{}  ", st.sel + 1, st.results.len())
+    };
+    let hints = fit_hints(
+        &[("enter use", 0), ("esc close", 1), ("↑↓ select", 2), ("del remove", 3), ("ctrl+r next", 4)],
+        (inner.width as usize).saturating_sub(count.chars().count()),
+    );
+    lines.push(Line::from(Span::styled(format!("{count}{hints}"), theme.muted_style())));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 // ---------------------------------------------------------------------------
 // Help view
 // ---------------------------------------------------------------------------
@@ -1296,6 +1397,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("enter", "send message"),
         ("/clear", "clear the screen (conversation stays in context)"),
         ("/help /models /sessions", "also /settings /diff /thinking /quit — same as the ctrl keys"),
+        ("ctrl+r", "search past prompts: type words, ↑↓ / ctrl+r select, enter uses it, del removes it"),
         ("↑ / ↓", "prompt history: ↑ on the first row recalls, ↓ walks back to your draft"),
         ("ctrl+c", "cancel a turn · clear the draft (↑ recalls it) · twice on empty quits"),
         ("ctrl+a/e · ctrl+u/k", "line start/end · delete to start/end"),
@@ -1624,6 +1726,58 @@ mod tests {
         let lines = block_lines(&Block::Footer("1.8k in · 220 out".into()), &t, true, false);
         assert_eq!(plain(&lines), ["  1.8k in · 220 out"]);
         assert!(lines[0].alignment.is_none());
+    }
+
+    #[test]
+    fn highlight_spans_split_text_at_hit_ranges() {
+        let base = Style::default();
+        let hit = Style::default().add_modifier(Modifier::BOLD);
+        let spans = highlight_spans("fix the parser", &[(0, 3), (8, 14)], base, hit);
+        let parts: Vec<(&str, bool)> = spans.iter().map(|s| (s.content.as_ref(), s.style == hit)).collect();
+        assert_eq!(parts, [("fix", true), (" the ", false), ("parser", true)]);
+        assert_eq!(highlight_spans("abc", &[], base, hit).len(), 1);
+        assert_eq!(highlight_spans("abc", &[(2, 99)], base, hit)[1].content.as_ref(), "c", "ranges clamp");
+    }
+
+    fn history_screen(st: &HistSearchState, w: u16, h: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let theme = Theme::by_name("dark");
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw_history_view(f, &theme, st)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| row_text(&buf, y, w)).collect()
+    }
+
+    #[test]
+    fn history_search_lists_results_marks_the_selection_and_shows_the_count() {
+        let st = HistSearchState {
+            query: "pars".into(),
+            sel: 1,
+            results: vec!["fix the parser".into(), "parser tests\nsecond line".into()],
+        };
+        let rows = history_screen(&st, 70, 12);
+        let all = rows.join("\n");
+        assert!(rows[1].contains("search pars"), "{all}");
+        assert!(rows.iter().any(|r| r.contains("  fix the parser")), "{all}");
+        assert!(rows.iter().any(|r| r.contains("→ parser tests  (+1 lines)")), "{all}");
+        assert!(rows[10].starts_with("│2/2  enter use"), "{all}");
+    }
+
+    #[test]
+    fn history_search_explains_empty_states() {
+        let none = HistSearchState::default();
+        assert!(history_screen(&none, 70, 8).join("\n").contains("no saved prompts yet"));
+        let miss = HistSearchState { query: "zzz".into(), ..Default::default() };
+        assert!(history_screen(&miss, 70, 8).join("\n").contains("no prompt contains all of those words"));
+    }
+
+    #[test]
+    fn history_search_scrolls_to_keep_the_selection_visible() {
+        let results: Vec<String> = (0..30).map(|i| format!("prompt number {i}")).collect();
+        let st = HistSearchState { query: String::new(), sel: 25, results };
+        let rows = history_screen(&st, 60, 10).join("\n");
+        assert!(rows.contains("→ prompt number 25"), "{rows}");
+        assert!(!rows.contains("prompt number 0\n"), "{rows}");
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("clear", "clear the screen (conversation stays in context)"),
     ("diff", "open the next file-edit diff (ctrl+d)"),
     ("help", "keys and commands (F1)"),
+    ("history", "search your past prompts (ctrl+r)"),
     ("models", "pick a model (ctrl+l)"),
     ("quit", "exit (ctrl+q)"),
     ("sessions", "resume, start or delete sessions (ctrl+o)"),

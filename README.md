@@ -86,6 +86,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `F1` · `/help` | in-app help (`ctrl+h` is backspace — many terminals send it for that key) |
 | `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
+| `ctrl+r` · `/history` | search past prompts: type words (all must appear, any order, any case; hits are underlined), `↑`/`↓`/`ctrl+r` select, `enter` puts it in the input, `del` removes it from history, `esc` closes. Cleared drafts are not searchable |
 | `ctrl+c` | cancel a running turn · clear the draft (`↑` recalls it) · twice on an empty input quits |
 | `ctrl+a` `ctrl+e` · `ctrl+u` `ctrl+k` · `ctrl+w` `alt+d` | line start/end · delete to start/end · delete word back/forward |
 | `alt+b` `alt+f` · `ctrl+←` `ctrl+→` | move by word |

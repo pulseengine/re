@@ -216,6 +216,7 @@ stateDiagram-v2
   Main --> Models : ctrl+l
   Main --> Sessions : ctrl+o
   Main --> Help : F1 or /help
+    Main --> HistorySearch : ctrl+r or /history
   Main --> Generating : Enter (non-empty input)
   Generating --> Main : Finished / Esc cancel
   Settings --> PromptEditor : Enter on prompt field

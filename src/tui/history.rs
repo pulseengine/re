@@ -15,9 +15,16 @@ use std::path::PathBuf;
 
 const CAP: usize = 500;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    text: String,
+    /// False for cleared drafts: recallable with Up, never written to disk or searched.
+    persisted: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct History {
-    entries: Vec<String>,
+    entries: Vec<Entry>,
     /// Index of the entry currently shown in the input; `None` = not browsing.
     cursor: Option<usize>,
     /// What was typed when browsing started.
@@ -33,12 +40,13 @@ impl History {
 
     /// Load `path` (missing or corrupt lines are skipped) and persist future pushes there.
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut entries: Vec<String> = path
+        let mut entries: Vec<Entry> = path
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|s| {
                 s.lines()
                     .filter_map(|l| serde_json::from_str::<String>(l).ok())
+                    .map(|text| Entry { text, persisted: true })
                     .collect()
             })
             .unwrap_or_default();
@@ -65,23 +73,23 @@ impl History {
 
     /// Record a sent prompt (persisted).
     pub fn push(&mut self, text: &str) {
-        if self.record(text) {
+        if self.record(text, true) {
             self.append(text);
         }
     }
 
     /// Record a cleared draft so Up can bring it back (not persisted).
     pub fn push_session(&mut self, text: &str) {
-        self.record(text);
+        self.record(text, false);
     }
 
-    fn record(&mut self, text: &str) -> bool {
+    fn record(&mut self, text: &str, persisted: bool) -> bool {
         self.cursor = None;
         self.draft.clear();
-        if text.trim().is_empty() || self.entries.last().is_some_and(|l| l == text) {
+        if text.trim().is_empty() || self.entries.last().is_some_and(|l| l.text == text) {
             return false;
         }
-        self.entries.push(text.to_string());
+        self.entries.push(Entry { text: text.to_string(), persisted });
         if self.entries.len() > CAP {
             self.entries.remove(0);
         }
@@ -103,7 +111,7 @@ impl History {
             Some(i) => i - 1,
         };
         self.cursor = Some(i);
-        Some(&self.entries[i])
+        Some(&self.entries[i].text)
     }
 
     /// Step to a newer entry; past the newest, restore the stashed draft and stop browsing.
@@ -112,11 +120,41 @@ impl History {
         let i = self.cursor?;
         if i + 1 < self.entries.len() {
             self.cursor = Some(i + 1);
-            Some(self.entries[i + 1].clone())
+            Some(self.entries[i + 1].text.clone())
         } else {
             self.cursor = None;
             Some(std::mem::take(&mut self.draft))
         }
+    }
+
+    /// Saved prompts containing every word of `query` (split like `histsearch::tokens`), newest
+    /// first, each distinct prompt once, at most `limit`. An empty query lists the newest.
+    /// Cleared drafts are not searchable.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        let words = super::histsearch::tokens(query);
+        let mut out: Vec<String> = Vec::new();
+        for e in self.entries.iter().rev().filter(|e| e.persisted) {
+            if out.len() >= limit {
+                break;
+            }
+            if super::histsearch::matches(&e.text, &words) && !out.contains(&e.text) {
+                out.push(e.text.clone());
+            }
+        }
+        out
+    }
+
+    /// Remove every saved copy of `text` (memory and disk). Returns whether anything went.
+    pub fn delete(&mut self, text: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| !(e.persisted && e.text == text));
+        self.cursor = None;
+        self.draft.clear();
+        let changed = self.entries.len() != before;
+        if changed {
+            self.rewrite();
+        }
+        changed
     }
 
     fn append(&self, text: &str) {
@@ -136,7 +174,8 @@ impl History {
         let body: String = self
             .entries
             .iter()
-            .filter_map(|e| serde_json::to_string(e).ok())
+            .filter(|e| e.persisted)
+            .filter_map(|e| serde_json::to_string(&e.text).ok())
             .map(|l| l + "\n")
             .collect();
         let _ = std::fs::write(path, body);
@@ -242,11 +281,51 @@ mod tests {
     }
 
     #[test]
+    fn search_requires_every_word_newest_first_and_dedups() {
+        let mut h = mem(&["fix the parser", "add tests", "parser tests", "fix the parser"]);
+        h.push("unrelated");
+        assert_eq!(h.search("parser", 10), ["fix the parser", "parser tests"]);
+        assert_eq!(h.search("PARSER fix", 10), ["fix the parser"], "all words, any case");
+        assert_eq!(h.search("tests parser", 10), ["parser tests"], "order of words is free");
+        assert_eq!(h.search("", 3), ["unrelated", "fix the parser", "parser tests"], "empty = newest");
+        assert!(h.search("nothing", 10).is_empty());
+        assert_eq!(h.search("", 1).len(), 1);
+    }
+
+    #[test]
+    fn cleared_drafts_are_recallable_but_not_searchable() {
+        let mut h = mem(&["saved one"]);
+        h.push_session("secret draft");
+        assert_eq!(h.search("draft", 10), Vec::<String>::new());
+        assert_eq!(h.search("", 10), ["saved one"]);
+        assert_eq!(h.prev(""), Some("secret draft"), "Up still recalls it");
+    }
+
+    #[test]
+    fn delete_removes_every_copy_in_memory_and_on_disk() {
+        let p = tmp("delete");
+        let mut h = History::load(Some(p.clone()));
+        for t in ["a", "b", "a", "c"] {
+            h.push(t);
+        }
+        h.push_session("draft");
+        assert!(h.delete("a"));
+        assert!(!h.delete("a"), "already gone");
+        assert_eq!(h.search("", 10), ["c", "b"]);
+        let again = History::load(Some(p.clone()));
+        assert_eq!(again.search("", 10), ["c", "b"], "persisted");
+        assert!(again.entries.iter().all(|e| e.text != "draft"), "drafts never reach the file");
+        let mut h2 = History::load(Some(p.clone()));
+        assert_eq!(h2.prev(""), Some("c"));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn corrupt_lines_are_skipped_and_missing_file_is_fine() {
         let p = tmp("corrupt");
         std::fs::write(&p, "\"ok\"\nnot json\n\"also ok\"\n").unwrap();
         let h = History::load(Some(p.clone()));
-        assert_eq!(h.entries, ["ok", "also ok"]);
+        assert_eq!(h.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["ok", "also ok"]);
         let _ = std::fs::remove_file(&p);
         assert!(History::load(Some(p)).entries.is_empty());
     }

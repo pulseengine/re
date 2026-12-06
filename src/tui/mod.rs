@@ -2,6 +2,7 @@
 
 mod complete;
 mod format;
+mod histsearch;
 mod history;
 mod mention;
 mod render;
@@ -400,8 +401,20 @@ pub struct SessionState {
     pub pending_delete: Option<usize>,
 }
 
+/// Prompt-history search (`ctrl+r`): `results` are the saved prompts matching `query`.
+#[derive(Debug, Clone, Default)]
+pub struct HistSearchState {
+    pub query: String,
+    pub sel: usize,
+    pub results: Vec<String>,
+}
+
+/// Most results the history search lists.
+const HIST_RESULT_LIMIT: usize = 100;
+
 pub enum View {
     Main,
+    HistorySearch(HistSearchState),
     Settings(SettingsState),
     PromptEditor(PromptEditState),
     Diff(DiffState),
@@ -884,6 +897,7 @@ async fn handle_key(app: &mut App, k: KeyEvent) -> Result<Action> {
         View::Diff(_) => diff_keys(app, k),
         View::Models(_) => models_keys(app, k).await,
         View::Sessions(_) => sessions_keys(app, k),
+        View::HistorySearch(_) => history_search_keys(app, k),
         View::Help => {
             app.view = View::Main;
             Ok(Action::Continue)
@@ -915,6 +929,7 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             KeyCode::Char('s') => open_settings(app),
             KeyCode::Char('l') => open_models(app),
             KeyCode::Char('o') => open_sessions(app),
+            KeyCode::Char('r') => open_history_search(app),
             KeyCode::Char('d') => open_next_diff(app),
             // Many terminals send Backspace as ctrl+h; help lives on F1 and /help.
             KeyCode::Char('h') => app.input.backspace(),
@@ -1193,6 +1208,7 @@ fn slash_command(app: &mut App) -> Option<Action> {
         "help" => app.view = View::Help,
         "models" => open_models(app),
         "sessions" => open_sessions(app),
+        "history" => open_history_search(app),
         "settings" => open_settings(app),
         "diff" => open_next_diff(app),
         "thinking" => cycle_reasoning_effort(app),
@@ -1254,6 +1270,72 @@ fn open_next_diff(app: &mut App) {
 // ---------------------------------------------------------------------------
 // Sessions: picker view, resume / new / delete, persistence at turn boundaries
 // ---------------------------------------------------------------------------
+
+fn open_history_search(app: &mut App) {
+    let results = app.prompt_history.search("", HIST_RESULT_LIMIT);
+    app.view = View::HistorySearch(HistSearchState { query: String::new(), sel: 0, results });
+}
+
+fn history_search_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    let View::HistorySearch(st) = &mut app.view else {
+        return Ok(Action::Continue);
+    };
+    let last = st.results.len().saturating_sub(1);
+    let mut requery = false;
+    match k.code {
+        KeyCode::Esc => app.view = View::Main,
+        KeyCode::Char('c') if ctrl => app.view = View::Main,
+        KeyCode::Enter => {
+            let pick = st.results.get(st.sel).cloned();
+            app.view = View::Main;
+            if let Some(text) = pick {
+                app.input.set_text(&text);
+                app.completion.close();
+            }
+        }
+        KeyCode::Up => st.sel = st.sel.saturating_sub(1),
+        KeyCode::Char('p') if ctrl => st.sel = st.sel.saturating_sub(1),
+        KeyCode::Down => st.sel = (st.sel + 1).min(last),
+        // A second ctrl+r steps to the next (older) match, like a shell.
+        KeyCode::Char('n' | 'r') if ctrl => st.sel = (st.sel + 1).min(last),
+        KeyCode::PageUp => st.sel = st.sel.saturating_sub(8),
+        KeyCode::PageDown => st.sel = (st.sel + 8).min(last),
+        KeyCode::Home => st.sel = 0,
+        KeyCode::End => st.sel = last,
+        KeyCode::Backspace => {
+            st.query.pop();
+            requery = true;
+        }
+        KeyCode::Char('u') if ctrl => {
+            st.query.clear();
+            requery = true;
+        }
+        KeyCode::Delete => {
+            if let Some(text) = st.results.get(st.sel).cloned() {
+                let sel = st.sel;
+                app.prompt_history.delete(&text);
+                let q = st.query.clone();
+                st.results = app.prompt_history.search(&q, HIST_RESULT_LIMIT);
+                st.sel = sel.min(st.results.len().saturating_sub(1));
+                app.status_msg = Some(("removed from history".into(), MsgKind::Info));
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+            st.query.push(c);
+            requery = true;
+        }
+        _ => {}
+    }
+    if requery {
+        if let View::HistorySearch(st) = &mut app.view {
+            st.results = app.prompt_history.search(&st.query, HIST_RESULT_LIMIT);
+            st.sel = 0;
+        }
+    }
+    Ok(Action::Continue)
+}
 
 fn open_sessions(app: &mut App) {
     let list = app
