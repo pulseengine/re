@@ -1,0 +1,571 @@
+//! Minimal Language Server Protocol client (JSON-RPC 2.0 over stdio, Content-Length framing).
+//!
+//! v1 scope: diagnostics only. When a file is written/edited by the agent, we notify the
+//! appropriate language server (`textDocument/didOpen` or `didChange`) and collect any
+//! `textDocument/publishDiagnostics` it pushes back. The sidebar shows which servers are
+//! running and how many problems they currently report for the workspace.
+//!
+//! Auto-enabled by default: a built-in table maps common file extensions to well-known
+//! language server commands; if the binary is on `$PATH`, the server starts lazily the first
+//! time a matching file changes. Config can override commands or disable entirely.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::config::LspConfig;
+
+/// How long to wait for a server's `initialize` response.
+const INIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------
+// Built-in language → command table (first match wins)
+// ---------------------------------------------------------------------------
+
+pub struct LangServer {
+    pub name: &'static str,
+    pub extensions: &'static [&'static str],
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+}
+
+const BUILTINS: &[LangServer] = &[
+    LangServer {
+        name: "rust-analyzer",
+        extensions: &["rs"],
+        command: "rust-analyzer",
+        args: &[],
+    },
+    LangServer {
+        name: "pyright",
+        extensions: &["py", "pyi"],
+        command: "pyright-langserver",
+        args: &["--stdio"],
+    },
+    LangServer {
+        name: "typescript-language-server",
+        extensions: &["ts", "tsx", "js", "jsx"],
+        command: "typescript-language-server",
+        args: &["--stdio"],
+    },
+    LangServer {
+        name: "pylsp",
+        extensions: &["py"],
+        command: "pylsp",
+        args: &[],
+    },
+];
+
+fn builtin_for_ext(ext: &str) -> Option<&'static LangServer> {
+    BUILTINS.iter().find(|s| s.extensions.contains(&ext))
+}
+
+/// Resolve the language server for a file path, preferring config overrides over built-ins.
+fn resolve_server(path: &Path, cfg: &LspConfig) -> Option<LangSpec> {
+    let ext = path.extension()?.to_str()?;
+
+    // 1. Config override by extension (exact match).
+    if let Some(cmd) = cfg.commands.get(ext) {
+        return Some(LangSpec {
+            name: format!("{ext}-lsp"),
+            command: cmd.command.clone(),
+            args: cmd.args.clone(),
+        });
+    }
+
+    // 2. Built-in table.
+    if let Some(b) = builtin_for_ext(ext) {
+        return Some(LangSpec {
+            name: b.name.to_string(),
+            command: b.command.to_string(),
+            args: b.args.iter().map(|s| s.to_string()).collect(),
+        });
+    }
+
+    None
+}
+
+struct LangSpec {
+    name: String,
+    command: String,
+    args: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Per-server client state (one per running language server process)
+// ---------------------------------------------------------------------------
+
+struct Inner {
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    next_id: AtomicU64,
+    alive: AtomicBool,
+    /// Latest diagnostics keyed by URI string; value is the count of problems.
+    diags: Mutex<HashMap<String, usize>>,
+}
+
+pub struct LspClient {
+    name: String,
+    inner: Arc<Inner>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Files this client has opened (URI strings). Used to avoid duplicate didOpen.
+    opened: Mutex<HashSet<String>>,
+}
+
+impl LspClient {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::Relaxed)
+    }
+
+    /// Total diagnostic count across all open files for this server.
+    pub fn diag_count(&self) -> usize {
+        // try_lock: the dispatch task holds the lock only briefly; skipping a poll beat is fine.
+        self.inner
+            .diags
+            .try_lock()
+            .map(|d| d.values().sum())
+            .unwrap_or(0)
+    }
+
+    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        if !self.is_alive() {
+            bail!("lsp server `{}` is down", self.name);
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let frame = encode_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let (tx, rx) = oneshot::channel();
+        self.inner.pending.lock().await.insert(id, tx);
+        if self.tx.send(frame).is_err() {
+            self.inner.pending.lock().await.remove(&id);
+            bail!("lsp server `{}` stdin closed", self.name);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(msg))) => bail!("lsp `{}`: {msg}", self.name),
+            Ok(Err(_)) => bail!("lsp `{}` went away during `{method}`", self.name),
+            Err(_) => {
+                self.inner.pending.lock().await.remove(&id);
+                bail!("lsp `{}` timed out on `{method}` ({timeout:?})", self.name)
+            }
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        let _ = self.tx.send(encode_frame(&json!({ "jsonrpc": "2.0", "method": method, "params": params })));
+    }
+
+    /// Open or update a file in the server and request diagnostics. Safe to call repeatedly;
+    /// duplicate opens are skipped (the server already has the content).
+    pub async fn sync_file(&self, path: &Path) -> Result<()> {
+        let uri = path_to_uri(path);
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {} for lsp", path.display()))?;
+        let is_new = {
+            let mut opened = self.opened.lock().await;
+            if opened.contains(&uri) {
+                false
+            } else {
+                opened.insert(uri.clone());
+                true
+            }
+        };
+
+        if is_new {
+            // Guess language_id from extension (good enough for v1 diagnostics).
+            let lang = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("plaintext")
+                .to_string();
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lang,
+                        "version": 1,
+                        "text": text,
+                    }
+                }),
+            );
+        } else {
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": 2 },
+                    "contentChanges": [{ "text": text }]
+                }),
+            );
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manager: holds all running clients and routes file changes to the right server
+// ---------------------------------------------------------------------------
+
+pub struct LspManager {
+    cfg: LspConfig,
+    root: PathBuf,
+    /// One client per language-server name (lazily started).
+    clients: Mutex<HashMap<String, Arc<LspClient>>>,
+}
+
+impl LspManager {
+    pub fn new(cfg: LspConfig, root: PathBuf) -> Self {
+        Self {
+            cfg,
+            root,
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Snapshot for the sidebar: (name, alive, diag_count). Sorted by name.
+    pub async fn status(&self) -> Vec<(String, bool, usize)> {
+        let map = self.clients.lock().await;
+        let mut out: Vec<_> = map
+            .iter()
+            .map(|(k, c)| (k.clone(), c.is_alive(), c.diag_count()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Notify the appropriate server that `path` changed on disk. Lazily starts the server
+    /// if needed. No-op when LSP is disabled or no server matches the extension.
+    pub async fn file_changed(&self, path: &Path) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let Some(spec) = resolve_server(path, &self.cfg) else {
+            return;
+        };
+
+        // Get or start the client for this language.
+        let client = {
+            let mut map = self.clients.lock().await;
+            if let Some(c) = map.get(&spec.name) {
+                c.clone()
+            } else {
+                match start_server(&spec, &self.root).await {
+                    Ok(c) => {
+                        map.insert(spec.name.clone(), c.clone());
+                        tracing::info!(server = %spec.name, "lsp started");
+                        c
+                    }
+                    Err(e) => {
+                        tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Err(e) = client.sync_file(path).await {
+            tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server lifecycle
+// ---------------------------------------------------------------------------
+
+async fn start_server(spec: &LangSpec, root: &Path) -> Result<Arc<LspClient>> {
+    let mut cmd = Command::new(&spec.command);
+    cmd.args(&spec.args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning lsp `{}`", spec.command))?;
+
+    let stdin = child.stdin.take().context("stdin of lsp child")?;
+    let stdout = child.stdout.take().context("stdout of lsp child")?;
+    if let Some(stderr) = child.stderr.take() {
+        // Drain stderr to logs so a chatty server cannot block on a full pipe.
+        let name = spec.name.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(server = %name, "[lsp stderr] {line}");
+            }
+        });
+    }
+
+    let inner = Arc::new(Inner {
+        pending: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(0),
+        alive: AtomicBool::new(true),
+        diags: Mutex::new(HashMap::new()),
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Writer task.
+    {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = stdin;
+            while let Some(bytes) = rx.recv().await {
+                if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            inner.alive.store(false, Ordering::Relaxed);
+        });
+    }
+
+    // Reader task: demultiplex responses and handle notifications (diagnostics).
+    {
+        let inner = inner.clone();
+        let name = spec.name.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut stdout = stdout;
+            let mut dec = crate::mcp::FrameDecoder::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) => break, // EOF → server exited
+                    Ok(n) => {
+                        if let Ok(frames) = dec.push(&buf[..n]) {
+                            for msg in frames {
+                                dispatch(inner.clone(), name.clone(), msg).await;
+                            }
+                        } else {
+                            tracing::warn!(server = %name, "[lsp] malformed frame");
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            inner.alive.store(false, Ordering::Relaxed);
+        });
+    }
+
+    // Status task: mark down when the child exits.
+    {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            inner.alive.store(false, Ordering::Relaxed);
+        });
+    }
+
+    let client = Arc::new(LspClient {
+        name: spec.name.clone(),
+        inner: inner.clone(),
+        tx: tx.clone(),
+        opened: Mutex::new(HashSet::new()),
+    });
+
+    // Handshake: initialize → initialized notification.
+    let init_params = json!({
+        "processId": std::process::id(),
+        "clientInfo": { "name": "re", "version": env!("CARGO_PKG_VERSION") },
+        "locale": "en",
+        "rootUri": path_to_uri(root),
+        "capabilities": {
+            "textDocument": {
+                "publishDiagnostics": { "relatedInformation": true }
+            }
+        }
+    });
+    client.request("initialize", init_params, INIT_TIMEOUT).await?;
+    client.notify("initialized", json!({}));
+
+    Ok(client)
+}
+
+async fn dispatch(inner: Arc<Inner>, server_name: String, msg: Value) {
+    // Response to one of our requests.
+    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+        let res = if let Some(err) = msg.get("error") {
+            Err(format!("jsonrpc error: {err}"))
+        } else {
+            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+        };
+        let mut pending = inner.pending.lock().await;
+        if let Some(tx) = pending.remove(&id) {
+            let _ = tx.send(res);
+        }
+        return;
+    }
+
+    // Server-initiated notification. We only care about publishDiagnostics for v1.
+    if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
+        if let Some(params) = msg.get("params") {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let count = params
+                .get("diagnostics")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if !uri.is_empty() {
+                let mut diags = inner.diags.lock().await;
+                if count == 0 {
+                    diags.remove(uri);
+                } else {
+                    diags.insert(uri.to_string(), count);
+                }
+                tracing::debug!(server = %server_name, uri, count, "lsp diagnostics updated");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn path_to_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    format!("file://{}", abs.display())
+}
+
+fn encode_frame(msg: &Value) -> Vec<u8> {
+    crate::mcp::encode_frame(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_resolution() {
+        let cfg = LspConfig::default();
+        assert!(resolve_server(Path::new("a.rs"), &cfg).is_some());
+        assert_eq!(resolve_server(Path::new("a.rs"), &cfg).unwrap().name, "rust-analyzer");
+        assert!(resolve_server(Path::new("b.py"), &cfg).is_some());
+        assert!(resolve_server(Path::new("c.ts"), &cfg).is_some());
+        assert!(resolve_server(Path::new("d.txt"), &cfg).is_none());
+    }
+
+    #[test]
+    fn config_override_wins() {
+        let mut cfg = LspConfig::default();
+        cfg.commands.insert(
+            "rs".into(),
+            crate::config::LspServerCmd {
+                command: "my-rust-ls".into(),
+                args: vec!["--fast".into()],
+            },
+        );
+        let spec = resolve_server(Path::new("x.rs"), &cfg).unwrap();
+        assert_eq!(spec.command, "my-rust-ls");
+        assert_eq!(spec.args, vec!["--fast"]);
+    }
+
+    #[test]
+    fn uri_format() {
+        let u = path_to_uri(Path::new("/tmp/foo.rs"));
+        assert!(u.starts_with("file:///"));
+        assert!(u.ends_with("/tmp/foo.rs"));
+    }
+}
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// End-to-end against a tiny Python LSP stand-in (skipped when python3 is absent):
+    /// file_changed lazily starts the server, hands it didOpen, and the published
+    /// diagnostics show up in status().
+    #[tokio::test]
+    async fn lazy_start_and_diagnostics_round_trip() {
+        let Some(py) = (["python3", "python"].iter().map(|c| which(c)).flatten()).next() else {
+            eprintln!("no python3 — skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join("re-lsp-it");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_ls.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":")
+        headers[k.strip().lower()] = v.strip()
+    return json.loads(sys.stdin.buffer.read(int(headers["content-length"])))
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"capabilities":{}}})
+    elif m.get("method") == "textDocument/didOpen":
+        send({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics",
+              "params":{"uri":m["params"]["textDocument"]["uri"],
+                        "diagnostics":[{"message":"x","severity":1,
+                          "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]}})
+    elif "id" in m:
+        send({"jsonrpc":"2.0","id":m["id"],"result":None})
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = BTreeMap::new();
+        cmds.insert(
+            "rs".to_string(),
+            crate::config::LspServerCmd {
+                command: py.to_str().unwrap_or("python3").to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+            },
+        );
+        let cfg = crate::config::LspConfig {
+            enabled: true,
+            commands: cmds,
+        };
+        let mgr = LspManager::new(cfg, dir.clone());
+        let f = dir.join("sample.rs");
+        std::fs::write(&f, "fn main() {}\n").unwrap();
+
+        mgr.file_changed(&f).await;
+        // give the server time to start, handshake and publish
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let st = mgr.status().await;
+            if st.iter().any(|(_, alive, diags)| *alive && *diags == 1) {
+                return; // success
+            }
+        }
+        panic!("diagnostics never arrived: {:?}", mgr.status().await);
+    }
+
+    fn which(cmd: &str) -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(cmd))
+                .find(|p| p.is_file())
+        })
+    }
+}

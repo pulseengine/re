@@ -19,6 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
 use crate::config::{self, Config};
 use crate::llmster::{ModelInfo, ServerClient};
+use crate::lsp::LspManager;
 use crate::openai::{LlmClient, ReasoningEffort, SamplingParams};
 use crate::session;
 use crate::tools::Registry;
@@ -344,6 +345,8 @@ pub struct App {
     /// the sidebar. `None` = field not sent, server default applies.
     pub reasoning_effort: Option<ReasoningEffort>,
     pub mcp_status: Vec<(String, bool)>,
+    /// LSP servers currently running (name, alive, diagnostic count), refreshed periodically.
+    pub lsp_status: Vec<(String, bool, usize)>,
     /// Session store; None when no state dir exists (persistence disabled).
     pub sessions_store: Option<session::Store>,
     /// The session being written to; created lazily on the first completed turn.
@@ -382,6 +385,8 @@ pub struct App {
     pub context_tokens: u64,
     /// True while an automatic compaction request is in flight (blocks new turns).
     pub compact_pending: bool,
+    /// LSP manager shared with the tool registry; `None` when disabled.
+    pub lsp: Option<Arc<LspManager>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -442,6 +447,14 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         }
     }
 
+    // LSP manager (auto-enabled by default; servers start lazily on first file change).
+    let lsp = if cfg.lsp.enabled {
+        Some(Arc::new(LspManager::new(cfg.lsp.clone(), root.clone())))
+    } else {
+        None
+    };
+    registry.set_lsp(lsp.clone());
+
     // Model discovery (best effort).
     let server = ServerClient::new(&cfg.server.url, &cfg.server.api_token);
     let mut models: Vec<ModelInfo> = Vec::new();
@@ -491,6 +504,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         active_model,
         reasoning_effort,
         mcp_status,
+        lsp_status: Vec::new(),
         sessions_store,
         session: resumed_session,
         session_warned: false,
@@ -517,6 +531,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         // reports real usage at the next turn boundary.
         context_tokens: crate::agent::estimate_history_tokens(&resumed_msgs.clone().unwrap_or_default()),
         compact_pending: false,
+        lsp,
         cfg,
     };
 
@@ -601,6 +616,14 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         // Recreated each iteration: a fired Sleep cannot be re-polled.
         let tick = tokio::time::sleep(std::time::Duration::from_millis(100));
         tokio::pin!(tick);
+        // LSP status poll: every 2 s, refresh the sidebar's server list + diagnostic counts.
+        // The interval is created once and re-armed after each fire (a fired sleep cannot be
+        // re-polled, but resetting the deadline in place keeps a single timer alive).
+        let mut lsp_tick = if app.lsp.is_some() {
+            Some(tokio::time::interval(std::time::Duration::from_secs(2)))
+        } else {
+            None
+        };
         tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) if k.kind == ratatui::crossterm::event::KeyEventKind::Press => {
@@ -618,6 +641,16 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             // figure live between token events (e.g. during tool execution).
             _ = &mut tick, if app.generating => {
                 app.frame_count += 1;
+            }
+            _ = async {
+                match lsp_tick.as_mut() {
+                    Some(t) => { t.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(mgr) = &app.lsp {
+                    app.lsp_status = mgr.status().await;
+                }
             }
         }
     }

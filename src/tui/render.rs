@@ -561,6 +561,42 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             Span::styled(dot, style),
         ]));
     }
+    // LSP servers: same visual language as MCP — name + status dot, plus a diagnostic count
+    // when the server has reported problems for open files.
+    if !app.lsp_status.is_empty() || app.cfg.lsp.enabled {
+        out.push(Line::default());
+        out.push(Line::from(Span::styled(
+            "LSP",
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )));
+        if app.lsp_status.is_empty() {
+            out.push(Line::from(Span::styled(
+                "  (no servers yet — edits start them)",
+                theme.muted_style(),
+            )));
+        }
+        for (name, alive, diags) in &app.lsp_status {
+            let dot = if *alive { "●" } else { "○" };
+            let style = if !*alive {
+                theme.base().fg(theme.error)
+            } else if *diags > 0 {
+                theme.base().fg(theme.warning)
+            } else {
+                theme.base().fg(theme.success)
+            };
+            let mut line = vec![
+                Span::styled(format!("  {name} "), theme.muted_style()),
+                Span::styled(dot.to_string(), style),
+            ];
+            if *diags > 0 {
+                line.push(Span::styled(
+                    format!(" {}⚠", diags),
+                    theme.base().fg(theme.warning),
+                ));
+            }
+            out.push(Line::from(line));
+        }
+    }
     // Context occupancy: block bar with threshold marker plus exact token counts.
     let budget = super::context_budget(app);
     if budget > 0 {
@@ -976,7 +1012,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 18] = [
+    let rows: [(&str, &str); 19] = [
         ("enter", "send message"),
         ("/clear", "clear the screen (conversation stays in context)"),
         ("ctrl+j", "newline in input"),
@@ -996,6 +1032,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ),
         ("ctrl+o", "sessions: resume / new / delete"),
         ("ctrl+h", "this help"),
+        ("/clear", "clear the screen (conversation stays in context)"),
         ("ctrl+q", "quit"),
         (
             "pgup / pgdn",

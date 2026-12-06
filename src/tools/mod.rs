@@ -60,6 +60,8 @@ pub struct Registry {
     builtin_specs: Vec<ToolSpec>,
     mcp_tools: Vec<(String /* server name */, crate::mcp::McpTool)>,
     mcp_servers: HashMap<String, Arc<McpServer>>,
+    /// LSP manager; `None` when disabled or unavailable. Set once at startup via `set_lsp`.
+    lsp: Option<Arc<crate::lsp::LspManager>>,
 }
 
 impl Registry {
@@ -77,7 +79,13 @@ impl Registry {
             builtin_specs,
             mcp_tools: Vec::new(),
             mcp_servers: HashMap::new(),
+            lsp: None,
         }
+    }
+
+    /// Attach the LSP manager (called once from startup after config is loaded).
+    pub fn set_lsp(&mut self, mgr: Option<Arc<crate::lsp::LspManager>>) {
+        self.lsp = mgr;
     }
 
     pub fn add_mcp(
@@ -121,12 +129,34 @@ impl Registry {
         match name {
             "search" => self.sync(move || do_search(&root, &args)).await,
             "read" => self.sync(move || do_read(&root, &args)).await,
-            "write" => self.sync(move || do_write(&root, &args)).await,
-            "edit" => self.sync(move || do_edit(&root, &args)).await,
+            "write" => {
+                let lsp_args = args.clone();
+                let out = self.sync(move || do_write(&root, &args)).await;
+                self.notify_lsp_write(&lsp_args).await;
+                out
+            }
+            "edit" => {
+                let lsp_args = args.clone();
+                let out = self.sync(move || do_edit(&root, &args)).await;
+                self.notify_lsp_write(&lsp_args).await;
+                out
+            }
             "bash" => self.run_bash(&args).await,
             "web_fetch" => self.run_web_fetch(&args).await,
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
         }
+    }
+
+    /// After a successful write/edit, tell the matching language server so it can republish
+    /// diagnostics. Fire-and-forget: LSP failures never fail the tool call itself.
+    async fn notify_lsp_write(&self, args: &Value) {
+        let Some(mgr) = self.lsp.as_ref() else { return };
+        let Ok(path_str) = arg_str(args, "path") else { return };
+        let path = resolve(&self.root, path_str);
+        if !path.exists() {
+            return; // write failed or file was deleted — nothing to sync
+        }
+        mgr.file_changed(&path).await;
     }
 
     async fn sync<

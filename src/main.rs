@@ -4,6 +4,7 @@ mod agent;
 mod config;
 mod diff;
 mod llmster;
+mod lsp;
 mod mcp;
 mod openai;
 mod session;

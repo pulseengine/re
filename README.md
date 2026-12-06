@@ -112,6 +112,33 @@ to fall back to all defaults.
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
 
+## LSP (diagnostics)
+
+Enabled by default (`[lsp].enabled = true`). When the model writes or edits a file and a
+matching language server binary is on `$PATH`, `re` starts it lazily, feeds it the file and
+collects its diagnostics — the sidebar's **LSP** section lists each running server with a
+status dot (`●` ok / `○` down) and a `⚠N` count of reported problems. Built-in coverage:
+
+| files | server command |
+| --- | --- |
+| `.rs` | `rust-analyzer` |
+| `.py`, `.pyi` | `pyright-langserver --stdio` (falls back to `pylsp`) |
+| `.ts` `.tsx` `.js` `.jsx` | `typescript-language-server --stdio` |
+
+Override or add commands per file extension:
+
+```toml
+[lsp]
+enabled = true
+[lsp.commands.rs]
+command = "rust-analyzer"
+args = []
+```
+
+Servers only start when a matching file actually changes — an unrelated workspace never
+pays the startup cost. v1 is diagnostics-only (no hover/definition yet); LSP failures are
+logged and never affect tool calls.
+
 ## MCP servers
 
 Configured MCP servers become model-callable tools named
@@ -167,6 +194,12 @@ auto_compact = true  # summarize older history automatically when the estimated
                      # context reaches threshold × model.max_tokens at a turn boundary
 threshold = 0.75     # fraction (0..1] that triggers compaction; shown as the │
                      # marker on the ctx meter in the sidebar's CONTEXT section
+
+[lsp]
+enabled = true       # auto-start language servers for edited files (diagnostics in sidebar)
+# [lsp.commands.rs]  # optional per-extension command overrides — see LSP section above
+# command = "rust-analyzer"
+# args = []
 
 [ui]
 theme = "dark"     # dark | light

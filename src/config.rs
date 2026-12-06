@@ -50,6 +50,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub session: SessionConfig,
     pub context: ContextConfig,
+    pub lsp: LspConfig,
 }
 
 impl Default for Config {
@@ -63,8 +64,41 @@ impl Default for Config {
             ui: UiConfig::default(),
             session: SessionConfig::default(),
             context: ContextConfig::default(),
+            lsp: LspConfig::default(),
         }
     }
+}
+
+/// Language Server Protocol integration. Auto-enabled by default: when a file is written or
+/// edited and a matching language server binary is on `$PATH`, re starts it lazily, feeds it
+/// the file and collects diagnostics (shown in the sidebar's LSP section). The built-in table
+/// covers Rust (`rust-analyzer`), Python (`pyright-langserver`/`pylsp`) and JS/TS
+/// (`typescript-language-server`); `[lsp.commands]` overrides commands per file extension.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspConfig {
+    /// Master switch (default true). Servers still only start when their binary exists.
+    pub enabled: bool,
+    /// Per-extension command overrides, e.g. `[lsp.commands] rs = { command = "rust-analyzer" }`.
+    pub commands: BTreeMap<String, LspServerCmd>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            commands: BTreeMap::new(),
+        }
+    }
+}
+
+/// One language server command override.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspServerCmd {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 /// Automatic context compaction: when the estimated session token count reaches
