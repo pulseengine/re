@@ -343,6 +343,8 @@ pub enum Block {
         status: ToolStatus,
         diff: Option<String>,
         diff_stats: Option<(usize, usize)>,
+        /// Full (capped) tool output; shown instead of the summary when expanded (alt+e).
+        output: String,
     },
     Note(NoteKind, String),
     /// Dim per-turn stats line under a finished reply (`1.8k in · 220 out · 41 tok/s · 3.2s`).
@@ -463,6 +465,8 @@ pub struct App {
     pub last_ctrl_c: Option<Instant>,
     /// alt+t: show every thinking block in full instead of a one-line summary.
     pub thinking_expanded: bool,
+    /// alt+e: show tool output in full (capped) instead of its one-line summary.
+    pub tools_expanded: bool,
     /// `turn_start` carried to the Finished handler so the footer can show wall time.
     pub turn_start_for_footer: Option<Instant>,
     /// Transcript row at the top of the viewport, as last drawn.
@@ -689,6 +693,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         prompt_history: history::History::load(history::History::default_path()),
         last_ctrl_c: None,
         thinking_expanded: false,
+        tools_expanded: false,
         turn_start_for_footer: None,
         view_top: 0,
         generating: false,
@@ -952,6 +957,16 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
                 app.measure_width = 0;
                 app.status_msg = Some((
                     if app.thinking_expanded { "thinking: expanded" } else { "thinking: collapsed" }
+                        .into(),
+                    MsgKind::Info,
+                ));
+                return Ok(Action::Continue);
+            }
+            KeyCode::Char('e') => {
+                app.tools_expanded = !app.tools_expanded;
+                app.measure_width = 0;
+                app.status_msg = Some((
+                    if app.tools_expanded { "tool output: expanded" } else { "tool output: collapsed" }
                         .into(),
                     MsgKind::Info,
                 ));
@@ -1519,6 +1534,7 @@ fn replay_history(history: &[Value]) -> Vec<Block> {
                             status: ToolStatus::Running,
                             diff: None,
                             diff_stats: None,
+                            output: String::new(),
                         });
                         pending.push((
                             out.len() - 1,
@@ -1532,7 +1548,8 @@ fn replay_history(history: &[Value]) -> Vec<Block> {
                 if let Some(pos) = pending.iter().position(|(_, pid)| pid == id) {
                     let (bi, _) = pending.remove(pos);
                     let content = m.get("content").and_then(Value::as_str).unwrap_or("");
-                    if let Some(Block::Tool { status, summary, .. }) = out.get_mut(bi) {
+                    if let Some(Block::Tool { status, summary, output, .. }) = out.get_mut(bi) {
+                        *output = crate::agent::cap_output(content);
                         *status = if content.starts_with("error:") {
                             ToolStatus::Failed
                         } else {
@@ -1776,9 +1793,10 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 status: ToolStatus::Running,
                 diff: None,
                 diff_stats: None,
+                output: String::new(),
             });
         }
-        AgentEvent::ToolDone { ok, summary, diff } => {
+        AgentEvent::ToolDone { ok, summary, diff, output } => {
             let pos = (0..app.transcript.len())
                 .rev()
                 .find(|&i| {
@@ -1796,6 +1814,7 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 summary: s,
                 diff: d,
                 diff_stats,
+                output: o,
                 ..
             }) = app.transcript.get_mut(pos)
             {
@@ -1805,6 +1824,7 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                     ToolStatus::Failed
                 };
                 *s = summary;
+                *o = output;
                 *d = diff.clone();
                 *diff_stats = diff.as_deref().map(diff_counts);
             }

@@ -65,6 +65,9 @@ fn measure_lines(lines: &[Line<'static>], width: u16) -> usize {
 /// itself (the title bar then carries the essentials: model, thinking level, context).
 const SIDEBAR_MIN_WIDTH: u16 = 90;
 
+/// Output lines shown per tool when expanded (alt+e).
+const EXPANDED_TOOL_LINES: usize = 40;
+
 fn sidebar_visible(enabled: bool, width: u16) -> bool {
     enabled && width >= SIDEBAR_MIN_WIDTH
 }
@@ -106,7 +109,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         // Thinking stays open while it streams (last block of a running turn) or when the
         // user expanded all of it (alt+t); finished blocks fold to one line.
         let live = app.generating && i + 1 == app.transcript.len();
-        let bl = block_lines(b, &theme, !app.thinking_expanded && !live);
+        let bl = block_lines(b, &theme, !app.thinking_expanded && !live, app.tools_expanded);
         // Re-measure everything while generating (blocks mutate), otherwise only on resize.
         if app.measure_width != transcript_area.width || app.generating {
             app.block_heights[i] = measure_lines(&bl, transcript_area.width);
@@ -432,8 +435,14 @@ fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<
     spans
 }
 
-/// `collapse_thinking`: render a thinking block as its one-line summary.
-fn block_lines(b: &Block, theme: &Theme, collapse_thinking: bool) -> Vec<Line<'static>> {
+/// `collapse_thinking`: render a thinking block as its one-line summary. `expand_tools`: show a
+/// tool's output (capped) under its row instead of the one-line summary.
+fn block_lines(
+    b: &Block,
+    theme: &Theme,
+    collapse_thinking: bool,
+    expand_tools: bool,
+) -> Vec<Line<'static>> {
     let mut out = vec![];
     match b {
         Block::User(t) => {
@@ -467,6 +476,7 @@ fn block_lines(b: &Block, theme: &Theme, collapse_thinking: bool) -> Vec<Line<'s
             summary,
             status,
             diff_stats,
+            output,
             ..
         } => {
             // Status glyph first so a column of tool calls scans like a checklist.
@@ -502,8 +512,19 @@ fn block_lines(b: &Block, theme: &Theme, collapse_thinking: bool) -> Vec<Line<'s
                     ToolStatus::Success => theme.muted_style(),
                     _ => theme.base().fg(theme.error),
                 };
-                for l in summary.split('\n').take(3) {
+                let (rows, hidden) = if expand_tools && !output.is_empty() {
+                    super::toollabel::output_lines(output, EXPANDED_TOOL_LINES, 200)
+                } else {
+                    (summary.split('\n').take(3).map(str::to_string).collect(), 0)
+                };
+                for l in rows {
                     out.push(Line::from(Span::styled(format!("  {l}"), style)));
+                }
+                if hidden > 0 {
+                    out.push(Line::from(Span::styled(
+                        format!("  … {hidden} more lines"),
+                        theme.muted_style(),
+                    )));
                 }
             }
         }
@@ -674,17 +695,19 @@ fn sidebar_model_picks<'a>(
     (local, cp)
 }
 
-/// Sidebar TOOLS rows: the built-ins actually enabled, then any `allow_tools` entries that
-/// match nothing, flagged so a typo or stale name is not mistaken for a working tool.
+/// Sidebar TOOLS body: the built-ins actually enabled on ONE line (the sidebar wraps it), then
+/// any `allow_tools` entries that match nothing, flagged `name?` in the warning colour so a typo
+/// or stale name is not mistaken for a working tool. Empty when there is nothing to show.
 fn tool_rows(enabled: &[String], unknown: &[String], theme: &Theme) -> Vec<Line<'static>> {
-    let mut rows: Vec<Line<'static>> = enabled
-        .iter()
-        .map(|t| Line::from(Span::styled(format!("  {t}"), theme.base())))
-        .collect();
-    rows.extend(unknown.iter().map(|t| {
-        Line::from(Span::styled(format!("  {t} ? unknown"), theme.base().fg(theme.warning)))
-    }));
-    rows
+    if enabled.is_empty() && unknown.is_empty() {
+        return vec![];
+    }
+    let mut spans = vec![Span::styled(format!("  {}", enabled.join(" · ")), theme.base())];
+    for (i, t) in unknown.iter().enumerate() {
+        let sep = if i == 0 && enabled.is_empty() { "" } else { " · " };
+        spans.push(Span::styled(format!("{sep}{t}?"), theme.base().fg(theme.warning)));
+    }
+    vec![Line::from(spans)]
 }
 
 /// Draw the sidebar. Lines wrap rather than clip: a long model id or the
@@ -764,29 +787,30 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         theme.accent_style().add_modifier(Modifier::BOLD),
     )));
     out.extend(tool_rows(&app.builtin_tools, &app.unknown_tools, theme));
-    for (name, alive) in &app.mcp_status {
-        let dot = if *alive { "●" } else { "○" };
-        let style = if *alive {
-            theme.base().fg(theme.success)
-        } else {
-            theme.base().fg(theme.error)
-        };
-        out.push(Line::from(vec![
-            Span::styled(format!("  mcp {name} "), theme.muted_style()),
-            Span::styled(dot, style),
-        ]));
-    }
-    // LSP servers: same visual language as MCP — name + status dot, plus a diagnostic count
-    // when the server has reported problems for open files.
-    if !app.lsp_status.is_empty() || app.cfg.lsp.enabled {
+    // SERVICES: MCP servers and LSP servers share one section and one visual language —
+    // name + status dot, plus a diagnostic count for LSP servers that reported problems.
+    let show_lsp = !app.lsp_status.is_empty() || app.cfg.lsp.enabled;
+    if !app.mcp_status.is_empty() || show_lsp {
         out.push(Line::default());
         out.push(Line::from(Span::styled(
-            "LSP",
+            "SERVICES",
             theme.accent_style().add_modifier(Modifier::BOLD),
         )));
-        if app.lsp_status.is_empty() {
+        for (name, alive) in &app.mcp_status {
+            let dot = if *alive { "●" } else { "○" };
+            let style = if *alive {
+                theme.base().fg(theme.success)
+            } else {
+                theme.base().fg(theme.error)
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("  mcp {name} "), theme.muted_style()),
+                Span::styled(dot, style),
+            ]));
+        }
+        if show_lsp && app.lsp_status.is_empty() {
             out.push(Line::from(Span::styled(
-                "  (no servers yet — edits start them)",
+                "  lsp: none yet — edits start them",
                 theme.muted_style(),
             )));
         }
@@ -812,11 +836,13 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             out.push(Line::from(line));
         }
         // Languages whose server binary is missing from $PATH — actionable hint.
-        for hint in &app.lsp_missing {
-            out.push(Line::from(Span::styled(
-                format!("  ⚠ {hint}"),
-                theme.base().fg(theme.warning),
-            )));
+        if show_lsp {
+            for hint in &app.lsp_missing {
+                out.push(Line::from(Span::styled(
+                    format!("  ⚠ {hint}"),
+                    theme.base().fg(theme.warning),
+                )));
+            }
         }
     }
     // Context occupancy: block bar with threshold marker plus exact token counts. Built last
@@ -1276,6 +1302,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("ctrl+w · alt+d", "delete word back / forward"),
         ("alt+b/f · ctrl+←/→", "move by word"),
         ("alt+pgup / alt+pgdn", "previous / next prompt in the transcript (ctrl+home/end: top/bottom, ctrl+↑/↓: line)"),
+        ("alt+e", "show / fold tool output (first 40 lines of each tool's result)"),
         ("alt+t", "show / fold all thinking blocks (finished ones fold to a one-line summary)"),
         ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
         ("@path", "mention a workspace file: type @ then a name (fuzzy), tab inserts the path"),
@@ -1523,11 +1550,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_rows_list_enabled_tools_and_flag_unknown_ones() {
+    fn tool_rows_are_one_wrappable_line_with_unknown_names_flagged() {
         let theme = Theme::by_name("dark");
         let rows = tool_rows(&["read".into(), "web_fetch".into()], &["web_serach".into()], &theme);
-        let text: Vec<String> = rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(text, ["  read", "  web_fetch", "  web_serach ? unknown"]);
+        assert_eq!(rows.len(), 1, "one line, the sidebar wraps it");
+        let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "  read · web_fetch · web_serach?");
+        let warn = rows[0].spans.last().unwrap();
+        assert_eq!(warn.style.fg, Some(theme.warning));
+        let only_bad = tool_rows(&[], &["x".into()], &theme);
+        assert_eq!(only_bad[0].spans.iter().map(|s| s.content.as_ref()).collect::<String>(), "  x?");
         assert!(tool_rows(&[], &[], &theme).is_empty());
     }
 
@@ -1543,6 +1575,7 @@ mod tests {
             status,
             diff: None,
             diff_stats: stats,
+            output: "line1\nline2\nline3".into(),
         }
     }
 
@@ -1550,27 +1583,45 @@ mod tests {
     fn tool_rows_lead_with_status_and_a_compact_target() {
         let t = Theme::by_name("dark");
         let ok = tool("read", r#"{"path": "Cargo.toml", "start_line": 1, "end_line": 3}"#, ToolStatus::Success, None);
-        assert_eq!(plain(&block_lines(&ok, &t, true)), ["✓ read Cargo.toml:1-3", "  42 lines"]);
+        assert_eq!(plain(&block_lines(&ok, &t, true, false)), ["✓ read Cargo.toml:1-3", "  42 lines"]);
         let run = tool("bash", r#"{"command": "cargo test"}"#, ToolStatus::Running, None);
-        assert_eq!(plain(&block_lines(&run, &t, true)), ["… bash cargo test"], "no summary while running");
+        assert_eq!(plain(&block_lines(&run, &t, true, false)), ["… bash cargo test"], "no summary while running");
         let bad = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Failed, Some((1, 1)));
-        assert_eq!(plain(&block_lines(&bad, &t, true))[0], "✗ edit a.rs", "no diff stats on failure");
+        assert_eq!(plain(&block_lines(&bad, &t, true, false))[0], "✗ edit a.rs", "no diff stats on failure");
         let edit = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Success, Some((3, 1)));
-        assert_eq!(plain(&block_lines(&edit, &t, true))[0], "✓ edit a.rs  +3 −1");
+        assert_eq!(plain(&block_lines(&edit, &t, true, false))[0], "✓ edit a.rs  +3 −1");
+    }
+
+    #[test]
+    fn expanded_tool_output_replaces_the_summary_and_reports_the_rest() {
+        let t = Theme::by_name("dark");
+        let mut b = tool("bash", r#"{"command": "ls"}"#, ToolStatus::Success, None);
+        assert_eq!(plain(&block_lines(&b, &t, true, true)), ["✓ bash ls", "  line1", "  line2", "  line3"]);
+        if let Block::Tool { output, .. } = &mut b {
+            *output = (0..60).map(|i| format!("r{i}\n")).collect();
+        }
+        let rows = plain(&block_lines(&b, &t, true, true));
+        assert_eq!(rows.len(), 1 + EXPANDED_TOOL_LINES + 1);
+        assert_eq!(rows.last().unwrap(), "  … 20 more lines");
+        assert_eq!(plain(&block_lines(&b, &t, true, false)), ["✓ bash ls", "  42 lines"], "collapsed keeps the summary");
+        if let Block::Tool { output, .. } = &mut b {
+            output.clear();
+        }
+        assert_eq!(plain(&block_lines(&b, &t, true, true)).len(), 2, "no stored output: summary stays");
     }
 
     #[test]
     fn finished_thinking_folds_and_live_thinking_stays_open() {
         let t = Theme::by_name("dark");
         let b = Block::Thinking { text: "one\ntwo\nthree".into() };
-        assert_eq!(block_lines(&b, &t, true).len(), 1);
-        assert_eq!(block_lines(&b, &t, false).len(), 4, "header + 3 lines");
+        assert_eq!(block_lines(&b, &t, true, false).len(), 1);
+        assert_eq!(block_lines(&b, &t, false, false).len(), 4, "header + 3 lines");
     }
 
     #[test]
     fn footer_renders_as_one_dim_left_aligned_line() {
         let t = Theme::by_name("dark");
-        let lines = block_lines(&Block::Footer("1.8k in · 220 out".into()), &t, true);
+        let lines = block_lines(&Block::Footer("1.8k in · 220 out".into()), &t, true, false);
         assert_eq!(plain(&lines), ["  1.8k in · 220 out"]);
         assert!(lines[0].alignment.is_none());
     }

@@ -53,6 +53,8 @@ pub enum AgentEvent {
         ok: bool,
         summary: String,
         diff: Option<String>,
+        /// The tool's full output, capped (`cap_output`) — shown by the UI's expand key.
+        output: String,
     },
     Note(NoteKind, String),
     /// Turn complete. Carries the updated conversation history (owned by the UI).
@@ -265,6 +267,7 @@ impl Agent {
                             outcome.summary.clone()
                         },
                         diff: outcome.diff.clone(),
+                        output: cap_output(&outcome.output),
                     });
 
                     history.push(json!({
@@ -485,6 +488,14 @@ fn assistant_msg_with_calls(turn: &AssistantTurn, calls_json: &[Value]) -> Value
     msg
 }
 
+/// Most of a tool's output the UI keeps for display (the model still sees all of it).
+const OUTPUT_KEEP_CHARS: usize = 8_000;
+
+/// `s` cut to `OUTPUT_KEEP_CHARS` on a char boundary.
+pub(crate) fn cap_output(s: &str) -> String {
+    s.chars().take(OUTPUT_KEEP_CHARS).collect()
+}
+
 /// First line of a tool output, capped — used for transcript summaries and for
 /// rebuilding them from persisted history.
 pub(crate) fn first_line(s: &str) -> String {
@@ -614,6 +625,13 @@ mod tests {
         assert!(e_big > e_small * 10);
         // ~4 chars/token + 1 per message
         assert_eq!(e_small, 5 / 4 + 1);
+    }
+
+    #[test]
+    fn cap_output_keeps_a_bounded_prefix_on_char_boundaries() {
+        assert_eq!(cap_output("short"), "short");
+        let long = "é".repeat(OUTPUT_KEEP_CHARS + 50);
+        assert_eq!(cap_output(&long).chars().count(), OUTPUT_KEEP_CHARS);
     }
 
     #[test]

@@ -89,6 +89,14 @@ pub fn label(name: &str, preview: &str, fallback_max: usize) -> String {
     target(name, preview).unwrap_or_else(|| clip(preview, fallback_max))
 }
 
+/// Lines of a tool's output for the expanded view: at most `max_lines`, each cut to
+/// `max_cols` chars, plus how many lines were left out. Blank trailing lines are dropped.
+pub fn output_lines(output: &str, max_lines: usize, max_cols: usize) -> (Vec<String>, usize) {
+    let all: Vec<&str> = output.trim_end().lines().collect();
+    let shown = all.iter().take(max_lines).map(|l| clip(l.trim_end(), max_cols)).collect();
+    (shown, all.len().saturating_sub(max_lines))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +161,15 @@ mod tests {
     fn multibyte_values_do_not_panic() {
         assert_eq!(target("read", r#"{"path": "dossier/été.txt"}"#).unwrap(), "dossier/été.txt");
         assert_eq!(clip("ééééé", 3), "ééé…");
+    }
+
+    #[test]
+    fn output_lines_caps_rows_and_columns_and_counts_the_rest() {
+        let out = "a\nb\nc\nd\n\n\n";
+        assert_eq!(output_lines(out, 2, 10), (vec!["a".to_string(), "b".to_string()], 2));
+        assert_eq!(output_lines(out, 10, 10).1, 0, "trailing blanks are not 'hidden lines'");
+        let (rows, _) = output_lines(&"x".repeat(50), 5, 8);
+        assert_eq!(rows, ["xxxxxxxx…"]);
+        assert_eq!(output_lines("", 5, 5), (vec![], 0));
     }
 }

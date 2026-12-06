@@ -64,7 +64,7 @@ visual row, keeping their column, so the caret stays reachable on wrapped lines.
 
 Tool calls render as a checklist row — `✓ read src/main.rs:10-40`, `✓ edit Cargo.toml  +3 −1`,
 `✗ bash cargo test` — instead of raw JSON. Each finished turn ends with a dim footer — `1.8k in · 220 out · 41 tok/s · 3.2s` — that stays
-in the transcript (the figures the server didn't report are left out). The sidebar hides below 90 columns (the title bar then
+in the transcript (the figures the server didn't report are left out). The sidebar lists tools on one wrapped line (`name?` = a configured name that matches no tool), groups MCP and LSP servers under SERVICES, and hides below 90 columns (the title bar then
 shows `ctx N%`), and the status bar drops its lowest-priority hints instead of clipping.
 
 ## Keymap
@@ -88,6 +88,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `ctrl+a` `ctrl+e` · `ctrl+u` `ctrl+k` · `ctrl+w` `alt+d` | line start/end · delete to start/end · delete word back/forward |
 | `alt+b` `alt+f` · `ctrl+←` `ctrl+→` | move by word |
 | `alt+pgup` `alt+pgdn` · `ctrl+home` `ctrl+end` · `ctrl+↑` `ctrl+↓` | transcript: previous/next prompt · top/bottom · one line |
+| `alt+e` | expand / fold tool output: shows up to 40 lines of each tool's result instead of its one-line summary |
 | `alt+t` | expand / fold every thinking block (finished ones show as `⚡ thinking · ~142 tokens`; the live one stays open while it streams) |
 | `shift+tab` | cycle thinking level (same as `ctrl+t`; selects upward when the completion popup is open) |
 | `pgup` / `pgdn` | scroll the transcript (auto-repins at the bottom) |
