@@ -206,7 +206,7 @@ impl Agent {
                 // model can finish what it started; in-flight tool-call fragments are
                 // dropped (their JSON may be incomplete).
                 if !turn.content.is_empty() || !turn.reasoning.is_empty() {
-                    history.push(assistant_msg(&turn, false));
+                    history.push(assistant_msg(&mut turn, false));
                 }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                 return Ok((history, last_usage, None));
@@ -215,23 +215,39 @@ impl Agent {
             last_usage = turn.usage.or(last_usage);
 
             // ---- branch: tools or final text ----------------------------------
-            if turn.wants_tools() {
-                // record the assistant message with its tool calls; reasoning is attached
-                // and carried forward for the next step (DeepSeek requires it back)
-                history.push(assistant_msg(&turn, true));
+            if turn.wants_tools() { // mutates: fills synthetic ids on id-less providers
+                // Record the assistant message with its tool calls; reasoning is attached
+                // and carried forward for the next step (DeepSeek requires it back). Only
+                // named calls are echoed — placeholder parts would break strict servers.
+                // Assign synthetic ids first (mutable), then echo: assistant_msg_named takes
+                // the filtered list by value-clone to avoid overlapping borrows.
+                let calls_json: Vec<Value> = {
+                    let calls = turn.real_tool_calls();
+                    calls.iter().map(|t| json!({
+                        "id": t.id,
+                        "type": "function",
+                        "function": { "name": t.name, "arguments": t.arguments }
+                    })).collect()
+                };
+                history.push(assistant_msg_with_calls(&turn, &calls_json));
 
-                for call in &turn.tool_calls {
+                let calls_owned: Vec<(String, String, String)> = turn
+                    .real_tool_calls()
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t.name.clone(), t.arguments.clone()))
+                    .collect();
+                for (call_id, call_name, call_args) in &calls_owned {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let args_preview: String = call.arguments.chars().take(140).collect();
+                    let args_preview: String = call_args.chars().take(140).collect();
                     let _ = tx.send(AgentEvent::ToolStart {
-                        name: call.name.clone(),
+                        name: call_name.clone(),
                         args_preview,
                     });
 
-                    let outcome = match serde_json::from_str::<Value>(&call.arguments) {
-                        Ok(args) => self.tools.run(&call.name, &args).await,
+                    let outcome = match serde_json::from_str::<Value>(call_args) {
+                        Ok(args) => self.tools.run(call_name, &args).await,
                         Err(e) => crate::tools::ToolOutcome {
                             ok: false,
                             output: format!("error: tool arguments are not valid JSON ({e})"),
@@ -253,7 +269,7 @@ impl Agent {
 
                     history.push(json!({
                         "role": "tool",
-                        "tool_call_id": call.id,
+                        "tool_call_id": call_id,
                         "content": outcome.output,
                     }));
                 }
@@ -270,7 +286,7 @@ impl Agent {
             }
 
             // ---- final text ----------------------------------------------------
-            history.push(assistant_msg(&turn, false));
+            history.push(assistant_msg(&mut turn, false));
             let timing = (decode_ns > 0 && gen_tokens > 0)
                 .then(|| (gen_tokens, decode_ns as f64 / 1e9));
             return Ok((history, last_usage, timing));
@@ -433,7 +449,18 @@ pub fn estimate_history_tokens(history: &[Value]) -> u64 {
 /// Build an assistant history entry, attaching `reasoning_content` when the model streamed
 /// reasoning (required back by DeepSeek-style servers on tool-carrying requests; harmless —
 /// ignored — for others). `with_tools` adds the accumulated tool calls.
-fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
+fn assistant_msg(turn: &mut AssistantTurn, with_tools: bool) -> Value {
+    if with_tools {
+        let calls_json: Vec<Value> = {
+            let calls = turn.real_tool_calls();
+            calls.iter().map(|t| json!({
+                "id": t.id,
+                "type": "function",
+                "function": { "name": t.name, "arguments": t.arguments }
+            })).collect()
+        };
+        return assistant_msg_with_calls(turn, &calls_json);
+    }
     let mut msg = json!({
         "role": "assistant",
         "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
@@ -441,18 +468,20 @@ fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
     if !turn.reasoning.is_empty() {
         msg["reasoning_content"] = json!(turn.reasoning);
     }
-    if with_tools {
-        msg["tool_calls"] = json!(
-            turn.tool_calls
-                .iter()
-                .map(|t| json!({
-                    "id": t.id,
-                    "type": "function",
-                    "function": { "name": t.name, "arguments": t.arguments }
-                }))
-                .collect::<Vec<_>>()
-        );
+    msg
+}
+
+/// Assistant entry carrying pre-built tool-call JSON (see the caller for filtering and
+/// synthetic-id assignment — keeping this fn borrow-free avoids overlapping &mut/& borrows).
+fn assistant_msg_with_calls(turn: &AssistantTurn, calls_json: &[Value]) -> Value {
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
+    });
+    if !turn.reasoning.is_empty() {
+        msg["reasoning_content"] = json!(turn.reasoning);
     }
+    msg["tool_calls"] = Value::Array(calls_json.to_vec());
     msg
 }
 

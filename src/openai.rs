@@ -188,9 +188,32 @@ impl AssistantTurn {
         }
     }
 
+    /// Tool calls with a name — the ones worth executing and echoing back. Placeholder
+    /// parts (finish_reason said `tool_calls` but no delta ever arrived) are excluded so we
+    /// never send an empty call or show a phantom failed tool row. Parts the provider
+    /// streamed without an id (GitHub Copilot omits it on some models) get a synthetic one
+    /// here, once, so the echoed assistant message and the `tool_call_id` results pair up —
+    /// strict servers reject unmatched ids and every tool in the turn would fail.
+    pub fn real_tool_calls(&mut self) -> Vec<&ToolCallPart> {
+        for t in &mut self.tool_calls {
+            if !t.name.is_empty() && t.id.is_empty() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                t.id = format!("call_{nanos:x}{n:x}");
+            }
+        }
+        self.tool_calls.iter().filter(|t| !t.name.is_empty()).collect()
+    }
+
     /// `true` when the server asked us to run tools.
-    pub fn wants_tools(&self) -> bool {
-        !self.tool_calls.is_empty() || self.finish_reason.as_deref() == Some("tool_calls")
+    pub fn wants_tools(&mut self) -> bool {
+        !self.real_tool_calls().is_empty()
+            || self.finish_reason.as_deref() == Some("tool_calls")
     }
 }
 
@@ -577,6 +600,7 @@ mod tests {
         ]);
         assert_eq!(turn.content, "Hello");
         assert_eq!(turn.finish_reason.as_deref(), Some("stop"));
+        let mut turn = turn;
         assert!(!turn.wants_tools());
     }
 
@@ -608,8 +632,45 @@ mod tests {
         assert_eq!(args["path"], "a.rs");
         assert_eq!(turn.tool_calls[1].id, "call_b");
         assert_eq!(turn.tool_calls[1].name, "edit");
+        let mut turn = turn;
         assert!(turn.wants_tools());
         assert_eq!(turn.usage, Some((10, 5)));
+    }
+
+    #[test]
+    fn id_less_provider_gets_synthetic_call_id() {
+        // GitHub Copilot (some models) streams tool_calls without an `id` field. Without a
+        // synthetic one the echoed assistant message and the tool result can't be paired,
+        // strict servers reject the follow-up request, and every tool row shows failed.
+        let mut turn = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]},"index":0}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        ]);
+        assert!(turn.wants_tools());
+        let first_id = {
+            let calls = turn.real_tool_calls();
+            assert_eq!(calls.len(), 1);
+            assert!(!calls[0].id.is_empty(), "synthetic id assigned");
+            assert!(calls[0].id.starts_with("call_"));
+            calls[0].id.clone()
+        };
+        // A second call through real_tool_calls keeps the same id (assignment is once).
+        let again = turn.real_tool_calls();
+        assert_eq!(again[0].id, first_id);
+
+        // Providers that DO send ids keep them untouched.
+        let mut t2 = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"name":"read","arguments":""}}]},"index":0}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        assert_eq!(t2.real_tool_calls()[0].id, "call_real");
+
+        // Placeholder parts (no name) are never executed or echoed.
+        let mut t3 = AssistantTurn::default();
+        t3.apply(&ChunkEvent::Done { finish_reason: Some("tool_calls".into()), usage: None });
+        assert!(t3.wants_tools()); // finish_reason says tools…
+        assert!(t3.real_tool_calls().is_empty(), "…but there is nothing to run");
     }
 
     #[test]
