@@ -283,7 +283,7 @@ pub struct Popup {
     pub ctx: Context,
     pub items: Vec<Item>,
     pub sel: usize,
-    /// The user moved the selection, so Enter accepts instead of sending.
+    /// The user moved the selection, so Enter accepts instead of sending (slash popups always do).
     pub moved: bool,
     /// Opened by Tab: keeps bare-path tokens in context while it stays open.
     pub explicit: bool,
@@ -354,9 +354,11 @@ impl Completion {
         }
     }
 
-    /// Enter accepts only when the user moved the selection; otherwise it sends the message.
+    /// Enter accepts when the user moved the selection — or whenever a slash-command popup is open,
+    /// where sending the partial token as text would be meaningless (a fully typed command closes
+    /// the popup first, so Enter still sends it). Otherwise Enter sends the message.
     pub fn enter_accepts(&self) -> bool {
-        self.popup.as_ref().is_some_and(|p| p.moved)
+        self.popup.as_ref().is_some_and(|p| p.moved || p.ctx.kind == Kind::Slash)
     }
 
     /// Insert the highlighted candidate. Directories keep the popup open one level deeper.
@@ -372,9 +374,9 @@ impl Completion {
     }
 
     /// Route a key while the popup is open; `true` = consumed. Esc closes (so it never reaches
-    /// cancel-generation), Up/Down/Shift+Tab move the highlight, Enter accepts only once the
-    /// highlight was moved (otherwise it falls through and sends the message). With no popup
-    /// nothing is consumed, so Up/Down keep moving the caret across wrapped rows.
+    /// cancel-generation), Up/Down/Shift+Tab move the highlight, Enter accepts once the highlight
+    /// was moved or for slash commands (otherwise it falls through and sends the message). With no
+    /// popup nothing is consumed, so Up/Down keep moving the caret across wrapped rows.
     pub fn key(&mut self, code: KeyCode, ed: &mut Editor) -> bool {
         if self.popup.is_none() {
             return false;
@@ -748,6 +750,22 @@ mod tests {
         let e = ed("/");
         c.refresh(&e, false);
         assert_eq!(values(&c).len(), SLASH_COMMANDS.len(), "bare slash lists the commands");
+    }
+
+    #[test]
+    fn enter_accepts_a_highlighted_slash_command_without_moving() {
+        let (mut c, _t) = comp_with(&[]);
+        let mut e = ed("/c");
+        c.refresh(&e, false);
+        assert_eq!(values(&c), ["/clear"]);
+        assert!(c.enter_accepts(), "a slash popup accepts on Enter without moving the selection");
+        assert!(c.key(KeyCode::Enter, &mut e));
+        assert_eq!(e.text(), "/clear");
+        // A fully typed command closes the popup, so Enter sends it instead.
+        let mut e = ed("/clear");
+        c.refresh(&e, false);
+        assert!(c.popup.is_none());
+        assert!(!c.enter_accepts());
     }
 
     #[test]

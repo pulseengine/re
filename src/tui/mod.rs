@@ -1045,7 +1045,8 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         return Ok(Action::Continue);
     }
     // Completion popup keys come first (see `Completion::key`): Esc closes it before it can
-    // cancel a turn, Up/Down move the highlight, Enter accepts only after the highlight moved.
+    // cancel a turn, Up/Down move the highlight, Enter accepts for slash commands or once the
+    // highlight was moved.
     if !ctrl && app.completion.key(k.code, &mut app.input) {
         return Ok(Action::Continue);
     }
