@@ -173,12 +173,12 @@ re auth logout                 # delete stored credentials
 ```
 re auth — choose where to register this device:
   1) github.com            (default)
-  2) GitHub Enterprise     (provide a tenant URL, e.g. https://aptv.ghe.com)
+  2) GitHub Enterprise     (provide a tenant URL, e.g. https://<tenant>.ghe.com)
 choice [1/2]:
 ```
 
 Option 1 registers the device against github.com; option 2 asks for your tenant URL
-(any form — `aptv.ghe.com`, `https://aptv.ghe.com`, or with a path) and runs the same
+(any form — `<tenant>.ghe.com`, `https://<tenant>.ghe.com`, or with a path) and runs the same
 device-flow registration through that tenant. Both then print a verification URL + code,
 poll until you authorize, verify the endpoint serves models, and save credentials.
 

@@ -248,7 +248,7 @@ async fn run_device_login(path: &std::path::Path, domain: Option<String>) -> Res
 
 /// Character-based menu for `re auth login` without `--host`:
 ///   1) github.com device registration (default)
-///   2) GitHub Enterprise — ask for the tenant URL, e.g. https://aptv.ghe.com
+///   2) GitHub Enterprise — ask for the tenant URL, e.g. https://<tenant>.ghe.com
 ///
 /// Returns the chosen domain (None = public github.com). Std-only I/O so it works
 /// over SSH and in CI-less environments; non-tty stdin falls back to option 1.
@@ -257,7 +257,7 @@ fn login_menu() -> Result<Option<String>> {
 
     println!("re auth — choose where to register this device:");
     println!("  1) github.com            (default)");
-    println!("  2) GitHub Enterprise     (provide a tenant URL, e.g. https://aptv.ghe.com)");
+    println!("  2) GitHub Enterprise     (provide a tenant URL, e.g. https://<tenant>.ghe.com)");
     print!("choice [1/2]: ");
     std::io::stdout().flush()?;
 
@@ -271,7 +271,7 @@ fn login_menu() -> Result<Option<String>> {
     match line.trim() {
         "" | "1" => Ok(None),
         "2" => loop {
-            print!("GHE URL (e.g. https://aptv.ghe.com): ");
+            print!("GHE URL (e.g. https://<tenant>.ghe.com): ");
             std::io::stdout().flush()?;
             let mut url = String::new();
             if stdin.lock().read_line(&mut url)? == 0 {
