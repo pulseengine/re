@@ -329,21 +329,26 @@ impl Agent {
     }
 }
 
-/// Split point for compaction: index where the kept tail starts. The tail is the last
-/// `keep_tail` messages, advanced forward to the next user-message boundary so tool
-/// results are never orphaned from their assistant call. `None` when there is nothing
-/// meaningful to summarize (short history or a negligible prefix).
+/// Split point for compaction: index where the kept tail starts. The tail is at least
+/// `keep_tail` messages, extended *backward* to the nearest preceding user-message
+/// boundary so tool results are never orphaned from their assistant call and the tail
+/// always begins at a clean conversation turn. `None` when there is nothing meaningful
+/// to summarize (short history or no user boundary with enough prefix).
 pub fn compaction_split(history: &[Value], keep_tail: usize) -> Option<usize> {
     let n = history.len();
     if n <= keep_tail + 2 {
         return None; // everything fits in the tail anyway
     }
-    let mut start = (n - keep_tail).max(1);
-    while start < n && role_of(&history[start]) != Some("user") {
-        start += 1;
+    // Start from the earliest acceptable tail position and walk backward to find a
+    // user-message boundary. This guarantees the tail includes at least `keep_tail`
+    // messages *and* starts at a clean turn, even when the last few messages are all
+    // tool/assistant (no user message near the end).
+    let mut start = (n - keep_tail).min(n.saturating_sub(1));
+    while start > 2 && role_of(&history[start]) != Some("user") {
+        start -= 1;
     }
-    if start < 2 || start >= n {
-        return None; // prefix too small to summarize, or no user boundary left
+    if start < 2 || role_of(history.get(start).unwrap_or(&Value::Null)) != Some("user") {
+        return None; // no user boundary found with enough prefix to summarize
     }
     Some(start)
 }
@@ -477,11 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn split_moves_forward_to_a_user_boundary() {
+    fn split_moves_backward_to_a_user_boundary() {
         // Layout (keep_tail = 6): u0..u3, [call,result], u4..u7 → n=10, naive tail start
-        // is index 4 — the assistant tool call. The split must move forward to the next
-        // user message so the discarded prefix never ends mid-exchange... and the kept
-        // tail never starts with an orphaned result either.
+        // is index 4 — the assistant tool call. The split must move *backward* to the
+        // nearest preceding user message so the kept tail starts at a clean turn boundary.
         let mut h: Vec<Value> = (0..4).map(|i| user(&format!("u{i}"))).collect();
         h.push(assistant_tool_call("c1"));
         h.push(tool_result("c1"));
@@ -490,8 +494,33 @@ mod tests {
         }
         assert_eq!(h.len(), 10);
         let split = compaction_split(&h, COMPACT_KEEP_TAIL).expect("a split");
-        assert_eq!(split, 6); // walked forward past call(4) and result(5) to u4
+        // Backward from index 4: history[4] is assistant (tool call), history[3] is u3 → split=3
+        assert_eq!(split, 3);
         assert_eq!(role_of(&h[split]), Some("user"));
+    }
+
+    #[test]
+    fn split_finds_user_boundary_when_tail_has_none() {
+        // The bug that caused auto-compaction to never fire: last messages are all
+        // tool/assistant with no user near the end. Backward scan must still find one.
+        let mut h = vec![user("start"), user("second")];
+        for i in 0..8 {
+            h.push(assistant_tool_call(&format!("c{i}")));
+            h.push(tool_result(&format!("c{i}")));
+        }
+        // n=18, keep_tail=6 → naive start=12 (tool result). Walk backward: indices 12..2
+        // are all tool/assistant until index 1 ("second"). Split should be 1... but that's <2.
+        // Actually index 0 is "start", index 1 is "second". start must be >=2, so None.
+        // Add more user messages at the front to make a valid split possible.
+        let mut h2 = vec![user("a"), user("b"), user("c")];
+        for i in 0..8 {
+            h2.push(assistant_tool_call(&format!("c{i}")));
+            h2.push(tool_result(&format!("c{i}")));
+        }
+        // n=19, keep_tail=6 → naive start=13. Backward: 13(tool),12(assist),...,3(user "c").
+        let split = compaction_split(&h2, COMPACT_KEEP_TAIL).expect("split found via backward scan");
+        assert_eq!(role_of(&h2[split]), Some("user"));
+        assert!(split >= 2);
     }
 
     #[test]

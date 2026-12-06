@@ -559,6 +559,12 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     // known before any request is sent). Check now, not just at turn boundaries —
     // otherwise the first message would ship an over-budget prompt to the server.
     maybe_auto_compact(&mut app);
+    if app.compact_pending {
+        // Scroll to bottom so the user sees the "auto-compacting…" note below the
+        // replayed history (otherwise it's invisible under 300+ messages).
+        app.at_bottom = true;
+        app.scroll = 0;
+    }
 
     let mut term = ratatui::init();
     let res = run_loop(&mut term, &mut app).await;
