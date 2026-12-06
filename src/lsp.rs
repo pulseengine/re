@@ -569,3 +569,22 @@ while True:
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test surface for the integration tests in tests/test_lsp.rs (binary crate:
+// integration tests can only use what is publicly reachable, so these thin
+// re-exports exist solely under `cfg(test)`-adjacent usage — they are harmless
+// in normal builds and keep the test file honest about the public API).
+// ---------------------------------------------------------------------------
+
+/// Resolve the server name for a path with the given config (None = no match).
+#[allow(dead_code)] // integration-test surface (tests/test_lsp.rs)
+pub fn resolve_for(path: PathBuf, cfg: &LspConfig) -> Option<String> {
+    resolve_server(&path, cfg).map(|s| s.name)
+}
+
+/// Notify the manager that `path` changed (same call the write/edit tools make).
+#[allow(dead_code)] // integration-test surface (tests/test_lsp.rs)
+pub async fn file_changed(mgr: &LspManager, path: &Path) {
+    mgr.file_changed(path).await;
+}

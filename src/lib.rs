@@ -1,0 +1,13 @@
+//! Library surface of `re`: the modules the binary is built from, exposed so
+//! integration tests (`tests/`) can drive them directly.
+
+pub mod agent;
+pub mod config;
+pub mod diff;
+pub mod llmster;
+pub mod lsp;
+pub mod mcp;
+pub mod openai;
+pub mod session;
+pub mod tools;
+pub mod tui;

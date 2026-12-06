@@ -1,0 +1,204 @@
+//! Integration tests for the LSP client (`src/lsp.rs`).
+//!
+//! These run against a tiny Python stand-in language server (no real toolchain needed):
+//! it answers `initialize` and publishes one diagnostic per opened file, which is enough
+//! to verify the full round trip — lazy start → handshake → didOpen → diagnostics.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// A fake LSP server in Python: speaks Content-Length framed JSON-RPC on stdio, answers
+/// `initialize`, and pushes one diagnostic for every `textDocument/didOpen` it receives.
+const FAKE_SERVER: &str = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode().partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+    elif method == "textDocument/didOpen":
+        uri = m["params"]["textDocument"]["uri"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [{
+                    "message": "fake diagnostic",
+                    "severity": 1,
+                    "range": {"start": {"line": 0, "character": 0},
+                              "end": {"line": 0, "character": 5}},
+                }],
+            },
+        })
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#;
+
+/// Locate a python interpreter; None skips the test (CI without python).
+fn python() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        ["python3", "python"]
+            .iter()
+            .flat_map(|name| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(name))
+                    .collect::<Vec<_>>()
+            })
+            .find(|p| p.is_file())
+    })
+}
+
+/// hello_lsp: the end-to-end smoke test. Points re's LSP manager at the fake server via
+/// a `[lsp.commands]` override, "edits" a Rust file, and asserts the server starts,
+/// receives the document and its diagnostic shows up in the status snapshot.
+#[test]
+fn hello_lsp() {
+    let Some(py) = python() else {
+        eprintln!("skipping hello_lsp: no python3 on PATH");
+        return;
+    };
+
+    // Workspace with one fake server script and one Rust file to "edit".
+    let dir = std::env::temp_dir().join("re-test-lsp-hello");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("hello_ls.py");
+    std::fs::write(&script, FAKE_SERVER).unwrap();
+    let source = dir.join("hello.rs");
+    std::fs::write(&source, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+
+    // Build the manager through the public config surface (same path the TUI uses).
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig {
+        enabled: true,
+        commands: cmds,
+    };
+
+    // Drive it on a fresh runtime (tests are sync by default).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+
+        // Nothing running yet.
+        assert!(mgr.status().await.is_empty(), "no servers before any edit");
+
+        // The agent's write/edit path: notify the manager about the changed file.
+        re::lsp::file_changed(&mgr, &source).await;
+
+        // Wait (bounded) for lazy start + handshake + diagnostics round trip.
+        let mut seen = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let st = mgr.status().await;
+            if st.iter().any(|(_name, alive, diags)| *alive && *diags == 1) {
+                seen = true;
+                break;
+            }
+        }
+        assert!(
+            seen,
+            "hello_lsp: fake server never reported its diagnostic; last status: {:?}",
+            mgr.status().await
+        );
+
+        // A second change must not duplicate the document or the diagnostic count.
+        re::lsp::file_changed(&mgr, &source).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let st = mgr.status().await;
+        assert_eq!(st.len(), 1, "still exactly one server");
+        assert_eq!(st[0].2, 1, "diagnostic count stays at 1 after didChange");
+    });
+
+    println!("hello_lsp: ok — server started, document synced, diagnostic counted");
+}
+
+/// Disabled config never starts anything, even for a matching file.
+#[test]
+fn disabled_starts_nothing() {
+    let dir = std::env::temp_dir().join("re-test-lsp-disabled");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("x.rs");
+    std::fs::write(&source, "fn main() {}").unwrap();
+
+    let cfg = re::config::LspConfig {
+        enabled: false,
+        commands: BTreeMap::new(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir);
+        re::lsp::file_changed(&mgr, &source).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(mgr.status().await.is_empty(), "disabled LSP must stay idle");
+    });
+}
+
+/// Unknown extensions match no built-in server and start nothing.
+#[test]
+fn unknown_extension_starts_nothing() {
+    let dir = std::env::temp_dir().join("re-test-lsp-unknown");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let cfg = re::config::LspConfig::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir);
+        re::lsp::file_changed(&mgr, &file).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(mgr.status().await.is_empty(), ".txt has no language server");
+    });
+}
+
+/// Sanity: the built-in resolution table maps the languages we use.
+#[test]
+fn builtin_table_covers_common_languages() {
+    let cfg = re::config::LspConfig::default();
+    for (file, expected) in [
+        ("a.rs", "rust-analyzer"),
+        ("b.py", "pyright"),
+        ("c.ts", "typescript-language-server"),
+        ("d.jsx", "typescript-language-server"),
+    ] {
+        let name = re::lsp::resolve_for(PathBuf::from(file), &cfg)
+            .unwrap_or_else(|| panic!("{file} should resolve to a built-in server"));
+        assert_eq!(name, expected, "{file} resolved wrong");
+    }
+    assert!(re::lsp::resolve_for(PathBuf::from("e.txt"), &cfg).is_none());
+}

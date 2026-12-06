@@ -328,7 +328,7 @@ impl Default for View {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum MsgKind {
+pub enum MsgKind {
     Info,
     Error,
 }
