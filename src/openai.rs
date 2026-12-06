@@ -295,6 +295,8 @@ impl LlmClient {
 
     /// Client for the GitHub Copilot API (OpenAI-compatible, no `/v1` prefix):
     /// identity headers + chat path baked in, non-standard sampling fields dropped.
+    /// Kept for copilot-only setups; the merged picker uses `add_copilot_backend`.
+    #[allow(dead_code)]
     pub fn with_copilot(base_url: &str, token: &str) -> Self {
         let mut c = Self::build(base_url, token);
         c.chat_path = "/chat/completions".into();
