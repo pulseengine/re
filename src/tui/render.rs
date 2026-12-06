@@ -1305,7 +1305,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("alt+e", "show / fold tool output (first 40 lines of each tool's result)"),
         ("alt+t", "show / fold all thinking blocks (finished ones fold to a one-line summary)"),
         ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
-        ("@path", "mention a workspace file: type @ then a name (fuzzy), tab inserts the path"),
+        ("@path", "attach a workspace file: type @ then a name (fuzzy), tab inserts the path; its text is sent with the message"),
         ("ctrl+j", "newline in input (long lines wrap by themselves)"),
         ("esc", "cancel generation (while running)"),
         ("ctrl+d", "open next file-edit diff"),

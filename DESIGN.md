@@ -230,7 +230,7 @@ terminal width — long words hard-break, wide glyphs count their cells — and 
 `ui.sidebar`) lists models (⚡ = loaded/active) and tools (built-in + per-MCP-server
 counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
 
-Keys: `Enter` send · `Tab` complete (`/cmd`, `@file`, bare `src/pa` paths) · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
+`@path` mentions are expanded on send by `tui/mention.rs` (workspace-only, text-only, size-capped; the typed text is what the transcript and history keep). Keys: `Enter` send · `Tab` complete (`/cmd`, `@file`, bare `src/pa` paths) · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
 `s` settings · `m` models (Enter pins model, `a` back to auto) · `t` thinking level cycle
 (off → minimal → low → medium → high → xhigh; shown next to the active model in the
 sidebar, sent as top-level `reasoning_effort`) · `o` sessions picker ·

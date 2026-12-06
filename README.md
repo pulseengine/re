@@ -54,9 +54,11 @@ detected via pid locks and reclaimed automatically.
 
 Type `@` followed by part of a file name to mention a workspace file: a popup ranks matches
 (basename prefix, then substring, then fuzzy; `.gitignore` honoured) and `tab` inserts the
-path. `@src/` drills into a directory one level at a time. The mention stays plain text in
-your message — the model reads the file with its `read` tool. Paths containing spaces are not
-offered.
+path. `@src/` drills into a directory one level at a time. On send, every `@path` that names a
+text file inside the workspace is attached to the message the model receives (up to 8 files, 32 KB
+each, 96 KB total; longer files are cut and say so, binary or out-of-workspace paths are skipped).
+The transcript still shows what you typed, plus a dim `attached a.rs · b.rs` line, and resumed
+sessions hide the file bodies the same way. Paths containing spaces are not offered.
 
 The input box uses the full terminal width and word-wraps (long words hard-break), growing
 up to a third of the screen — the text you send is never modified, and `↑`/`↓` move by

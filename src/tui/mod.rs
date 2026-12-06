@@ -3,6 +3,7 @@
 mod complete;
 mod format;
 mod history;
+mod mention;
 mod render;
 mod scroll;
 mod toollabel;
@@ -1501,7 +1502,11 @@ fn replay_history(history: &[Value]) -> Vec<Block> {
         match m.get("role").and_then(Value::as_str) {
             Some("user") => {
                 if let Some(s) = m.get("content").and_then(Value::as_str) {
-                    out.push(Block::User(s.to_string()));
+                    let (shown, paths) = mention::split(s);
+                    out.push(Block::User(shown.to_string()));
+                    if !paths.is_empty() {
+                        out.push(Block::Footer(format!("attached {}", paths.join(" · "))));
+                    }
                 }
             }
             Some("assistant") => {
@@ -1648,7 +1653,12 @@ async fn send_turn(app: &mut App) {
     }
 
     app.prompt_history.push(&text);
+    // @path mentions: the model gets the files' contents; the transcript shows what was typed.
+    let (model_text, attached) = mention::expand(&text, &app.root);
     app.transcript.push(Block::User(text.clone()));
+    if let Some(line) = mention::summary(&attached) {
+        app.transcript.push(Block::Footer(line));
+    }
     app.input = Editor::default();
     app.completion.close();
     app.generating = true;
@@ -1685,7 +1695,7 @@ async fn send_turn(app: &mut App) {
     let tx_task = tx.clone(); // run_turn owns this; the outer tx sends Finished
     tokio::spawn(async move {
         match agent
-            .run_turn(history, &text, &cfg_snapshot, tx_task, cancel2)
+            .run_turn(history, &model_text, &cfg_snapshot, tx_task, cancel2)
             .await
         {
             Ok((hist, usage, timing)) => {
@@ -2564,6 +2574,15 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert!(matches!(&b[0], Block::User(t) if t == "fix it"));
         assert!(matches!(&b[1], Block::Assistant { text } if text == "done"));
+    }
+
+    #[test]
+    fn replay_hides_attached_file_bodies_and_lists_their_paths() {
+        let content = "explain @a.rs\n\n<attached_files>\n<file path=\"a.rs\">\nfn a() {}\n</file>\n</attached_files>";
+        let blocks = replay_history(&[json!({ "role": "user", "content": content })]);
+        assert!(matches!(&blocks[0], Block::User(t) if t == "explain @a.rs"), "{blocks:?}");
+        assert!(matches!(&blocks[1], Block::Footer(t) if t == "attached a.rs"), "{blocks:?}");
+        assert_eq!(blocks.len(), 2);
     }
 
     #[test]
