@@ -1879,7 +1879,9 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
                 app.cfg.model.name = m.id.clone();
                 match Config::save(&app.cfg_path, &app.cfg) {
                     Ok(()) => {
-                        app.status_msg = Some((format!("pinned model {}", m.id), MsgKind::Info))
+                        // [gh] tag confirms a Copilot pin at a glance (also in title bar).
+                        let tag = if m.via_copilot { " [gh]" } else { "" };
+                        app.status_msg = Some((format!("pinned model {}{tag}", m.id), MsgKind::Info))
                     }
                     Err(e) => {
                         app.status_msg = Some((format!("save failed: {e:#}"), MsgKind::Error))

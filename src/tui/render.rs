@@ -258,8 +258,18 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         }
         None => {
             let model = app.active_model.as_deref().unwrap_or("no model");
+            let cp = app
+                .active_model
+                .as_ref()
+                .map(|id| app.models.iter().any(|m| m.id == *id && m.via_copilot))
+                .unwrap_or(false);
             (
-                format!("{model} · {}", app.cfg.ui.theme),
+                format!(
+                    "{}{} · {}",
+                    model,
+                    if cp { " [gh]" } else { "" },
+                    app.cfg.ui.theme
+                ),
                 theme.muted_style(),
             )
         }
@@ -276,7 +286,14 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         Span::raw("  "),
     ];
     match &app.active_model {
-        Some(m) => spans.push(Span::styled(m.clone(), theme.base())),
+        // [gh] tag: instantly tells a pinned GitHub Copilot model from a local one.
+        Some(m) => {
+            let cp = app.models.iter().any(|x| x.id == *m && x.via_copilot);
+            spans.push(Span::styled(
+                if cp { format!("{m} [gh]") } else { m.clone() },
+                theme.base(),
+            ));
+        }
         None => spans.push(Span::styled("no model", theme.muted_style())),
     }
     // Which session is being written to (short id; full ids in the ctrl+o picker).
@@ -506,6 +523,23 @@ fn input_segment_line(
     Line::from(spans)
 }
 
+/// Which models the sidebar MODELS section shows: the local (llmster) model in use — or the
+/// local default when a Copilot model is selected — plus the selected Copilot model, if any.
+fn sidebar_model_picks<'a>(
+    models: &'a [crate::llmster::ModelInfo],
+    active_id: Option<&str>,
+) -> (Option<&'a crate::llmster::ModelInfo>, Option<&'a crate::llmster::ModelInfo>) {
+    let is_active = |m: &&crate::llmster::ModelInfo| Some(m.id.as_str()) == active_id;
+    let local = models
+        .iter()
+        .find(|m| !m.via_copilot && is_active(m))
+        .or_else(|| models.iter().find(|m| !m.via_copilot && m.loaded))
+        .or_else(|| models.iter().find(|m| !m.via_copilot));
+    let cp = active_id
+        .and_then(|id| models.iter().find(|m| m.via_copilot && m.id == id));
+    (local, cp)
+}
+
 fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![Line::from(Span::styled(
         "MODELS",
@@ -516,30 +550,52 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             "  (none listed)",
             theme.muted_style(),
         )));
-    }
-    for m in &app.models {
-        let active = app.active_model.as_deref() == Some(m.id.as_str());
-        let mark = if m.loaded { "⚡" } else { "·" };
-        let style = if active {
-            theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
-        } else if m.loaded {
-            theme.base()
-        } else {
-            theme.muted_style()
-        };
-        // thinking level rides next to the active model: "⚡ qwen4 (high)"
-        let effort = if active {
-            app.reasoning_effort
+    } else {
+        // IDE-style (VS Code / Cursor): the sidebar shows what is actually selected, not
+        // the whole catalog — the local llmster model plus the GitHub Copilot model when
+        // one is pinned. The full list lives in the ctrl+l picker.
+        let active_id = app.active_model.as_deref();
+        let (local_pick, cp_pick) = sidebar_model_picks(&app.models, active_id);
+        if let Some(m) = local_pick {
+            let active = active_id == Some(m.id.as_str());
+            let mark = if m.loaded { "⚡" } else { "·" };
+            let style = if active {
+                theme.base().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style() // local default shown while a GHE model is selected
+            };
+            // thinking level rides next to the active model: "⚡ qwen4 (high)"
+            let effort = if active {
+                app.reasoning_effort
+                    .map(|e| format!(" ({})", e.short()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("  {mark} "), style),
+                Span::styled(m.id.clone(), style),
+                Span::styled(effort, theme.muted_style()),
+            ]));
+        }
+        if let Some(m) = cp_pick {
+            // Selected Copilot model: cloud mark + [gh] tag so the provider is unmissable.
+            let effort = app
+                .reasoning_effort
                 .map(|e| format!(" ({})", e.short()))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        out.push(Line::from(vec![
-            Span::styled(format!("  {mark} "), style),
-            Span::styled(m.id.clone(), style),
-            Span::styled(effort, theme.muted_style()),
-        ]));
+                .unwrap_or_default();
+            out.push(Line::from(vec![
+                Span::styled(
+                    "  ☁ ",
+                    theme.base().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{} [gh]", m.id),
+                    theme.base().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(effort, theme.muted_style()),
+            ]));
+        }
     }
     out.push(Line::default());
     out.push(Line::from(Span::styled(
@@ -1186,5 +1242,50 @@ mod tests {
         assert_eq!(ctx_zone_color(0.61, 0.75, &theme), theme.warning);
         assert_eq!(ctx_zone_color(0.80, 0.75, &theme), theme.warning);
         assert_eq!(ctx_zone_color(1.0, 0.75, &theme), theme.error);
+    }
+
+    fn mi(id: &str, loaded: bool, via_copilot: bool) -> crate::llmster::ModelInfo {
+        crate::llmster::ModelInfo {
+            id: id.into(),
+            display_name: id.into(),
+            loaded,
+            context_length: None,
+            via_copilot,
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_local_model_plus_selected_ghe_only() {
+        let models = vec![
+            mi("strix/hallo-30b", true, false),
+            mi("deepseek-r1", false, false),
+            mi("gpt-4o", true, true),
+            mi("claude-sonnet-4.5", true, true),
+        ];
+
+        // Local model active: only that one shows (no GHE line — none selected).
+        let (local, cp) = sidebar_model_picks(&models, Some("strix/hallo-30b"));
+        assert_eq!(local.map(|m| m.id.as_str()), Some("strix/hallo-30b"));
+        assert!(cp.is_none(), "no GHE line when a local model is selected");
+
+        // Copilot model active: the GHE model shows AND the local default stays visible.
+        let (local, cp) = sidebar_model_picks(&models, Some("gpt-4o"));
+        assert_eq!(cp.map(|m| m.id.as_str()), Some("gpt-4o"));
+        assert_eq!(
+            local.map(|m| m.id.as_str()),
+            Some("strix/hallo-30b"),
+            "loaded local model is the fallback line"
+        );
+
+        // No active model: local default, no GHE line.
+        let (local, cp) = sidebar_model_picks(&models, None);
+        assert_eq!(local.map(|m| m.id.as_str()), Some("strix/hallo-30b"));
+        assert!(cp.is_none());
+
+        // Copilot-only world (llmster dark): just the selected GHE model.
+        let cp_only = vec![mi("gpt-4o", true, true)];
+        let (local, cp) = sidebar_model_picks(&cp_only, Some("gpt-4o"));
+        assert!(local.is_none());
+        assert_eq!(cp.map(|m| m.id.as_str()), Some("gpt-4o"));
     }
 }
