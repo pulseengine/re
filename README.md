@@ -174,6 +174,8 @@ sidebar = true     # models + tools sidebar in the main view
 
 ### Context meter & auto-compaction
 
+![Context bar with auto-compaction threshold](assets/context-bar.png)
+
 The sidebar's CONTEXT section shows a context meter — `░░░░░░░│░░░░` with exact token
 counts (`8.2k / 131k tok · auto@75%`) — where the fill is the estimated session token
 usage against `model.max_tokens`, the `│` marks the compaction threshold, and the color
