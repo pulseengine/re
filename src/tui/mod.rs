@@ -327,6 +327,10 @@ pub struct App {
     /// the sidebar. `None` = field not sent, server default applies.
     pub reasoning_effort: Option<ReasoningEffort>,
     pub mcp_status: Vec<(String, bool)>,
+    /// Built-in tools actually offered to the model (after the allow-list), for the sidebar.
+    pub builtin_tools: Vec<String>,
+    /// `allow_tools` entries that match no built-in (shown flagged instead of as working tools).
+    pub unknown_tools: Vec<String>,
     /// LSP servers currently running (name, alive, diagnostic count), refreshed periodically.
     pub lsp_status: Vec<(String, bool, usize)>,
     /// Sidebar hints for languages whose server binary is not on `$PATH`
@@ -516,6 +520,8 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
             .or_else(|| models.iter().find(|m| usable(m)))
             .map(|m| m.id.clone());
     }
+    let builtin_tools = registry.builtin_names();
+    let unknown_tools = Registry::unknown_allowed(&cfg.agent.allow_tools);
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
     let (agent_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
@@ -550,6 +556,8 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         copilot_ctx,
         reasoning_effort,
         mcp_status,
+        builtin_tools,
+        unknown_tools,
         lsp_status: Vec::new(),
         lsp_missing: Vec::new(),
         sessions_store,

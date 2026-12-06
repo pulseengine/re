@@ -76,7 +76,7 @@ impl Registry {
             all
         } else {
             all.into_iter()
-                .filter(|s| allow_builtins.iter().any(|a| a == &s.name))
+                .filter(|s| allow_builtins.iter().any(|a| canonical_tool_name(a) == s.name))
                 .collect()
         };
         Self {
@@ -86,6 +86,23 @@ impl Registry {
             mcp_servers: HashMap::new(),
             lsp: None,
         }
+    }
+
+    /// Entries of `allow` that match no built-in tool (typos, tools from other versions).
+    pub fn unknown_allowed(allow: &[String]) -> Vec<String> {
+        let all = builtin_specs();
+        allow
+            .iter()
+            .filter(|a| !all.iter().any(|s| s.name == canonical_tool_name(a)))
+            .cloned()
+            .collect()
+    }
+
+    /// Names of the built-in tools actually enabled (what the model is offered). The sidebar
+    /// lists these rather than the raw config, so a stale or misspelled `allow_tools` entry
+    /// (e.g. the old `web_search`) is never shown as if it worked.
+    pub fn builtin_names(&self) -> Vec<String> {
+        self.builtin_specs.iter().map(|s| s.name.clone()).collect()
     }
 
     /// Attach the LSP manager (called once from startup after config is loaded).
@@ -645,6 +662,15 @@ fn resolve(root: &Path, p: &str) -> PathBuf {
 }
 
 // ---- built-in specs ---------------------------------------------------------
+
+/// Old names still accepted in `allow_tools` so existing configs keep working after a rename
+/// (`web_search` became `web_fetch`).
+fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "web_search" => "web_fetch",
+        other => other,
+    }
+}
 
 fn builtin_specs() -> Vec<ToolSpec> {
     vec![
@@ -1640,6 +1666,16 @@ mod tests {
             "https://a.com/x+y=1"
         );
         assert_eq!(url_decode("a+b+c"), "a b c");
+    }
+
+    #[test]
+    fn allow_list_accepts_the_old_web_search_name_and_reports_unknowns() {
+        let dir = tmpdir("alias");
+        let allow: Vec<String> = ["read", "web_search", "bogus"].map(String::from).to_vec();
+        let reg = Registry::new(dir.path.clone(), &allow);
+        assert_eq!(reg.builtin_names(), ["read", "web_fetch"], "old name enables the renamed tool");
+        assert_eq!(Registry::unknown_allowed(&allow), ["bogus"]);
+        assert!(Registry::unknown_allowed(&["web_fetch".into(), "bash".into()]).is_empty());
     }
 
     #[tokio::test]

@@ -82,7 +82,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
 
     // ---- body: transcript (+ optional sidebar) -----------------------------
     let body_chunks = if app.cfg.ui.sidebar {
-        vec![Constraint::Min(10), Constraint::Length(30)]
+        vec![Constraint::Min(10), Constraint::Length(if area.width >= 110 { 36 } else { 30 })]
     } else {
         vec![Constraint::Min(10)]
     };
@@ -130,7 +130,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     app.measure_width = transcript_area.width;
 
     if app.cfg.ui.sidebar && body_areas.len() > 1 {
-        f.render_widget(Paragraph::new(sidebar_lines(app, &theme)), body_areas[1]);
+        draw_sidebar(f, body_areas[1], sidebar_lines(app, &theme));
     }
 
     // ---- input box -----------------------------------------------------------
@@ -602,6 +602,25 @@ fn sidebar_model_picks<'a>(
     (local, cp)
 }
 
+/// Sidebar TOOLS rows: the built-ins actually enabled, then any `allow_tools` entries that
+/// match nothing, flagged so a typo or stale name is not mistaken for a working tool.
+fn tool_rows(enabled: &[String], unknown: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line<'static>> = enabled
+        .iter()
+        .map(|t| Line::from(Span::styled(format!("  {t}"), theme.base())))
+        .collect();
+    rows.extend(unknown.iter().map(|t| {
+        Line::from(Span::styled(format!("  {t} ? unknown"), theme.base().fg(theme.warning)))
+    }));
+    rows
+}
+
+/// Draw the sidebar. Lines wrap rather than clip: a long model id or the
+/// "no /chat/completions" warning must stay fully readable in the narrow column.
+fn draw_sidebar(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![Line::from(Span::styled(
         "MODELS",
@@ -672,9 +691,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         "TOOLS",
         theme.accent_style().add_modifier(Modifier::BOLD),
     )));
-    for t in &app.cfg.agent.allow_tools {
-        out.push(Line::from(Span::styled(format!("  {t}"), theme.base())));
-    }
+    out.extend(tool_rows(&app.builtin_tools, &app.unknown_tools, theme));
     for (name, alive) in &app.mcp_status {
         let dot = if *alive { "●" } else { "○" };
         let style = if *alive {
@@ -1394,6 +1411,36 @@ mod tests {
         let buf = popup_screen(&[("/clear", "clear the screen")], 0, "/cl", 0, 60);
         let text = screen_text(&buf, 60).join("\n");
         assert!(text.contains("/clear") && text.contains("clear the screen"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_wraps_long_lines_instead_of_clipping() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let lines = vec![
+            Line::from("  ☁ claude-sonnet-5.5 [gh] (high)"),
+            Line::from("    ⚠ no /chat/completions support"),
+        ];
+        let mut term = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        term.draw(|f| draw_sidebar(f, Rect::new(0, 0, 30, 8), lines.clone())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = (0..8).map(|y| row_text(&buf, y, 30)).collect::<Vec<_>>().join(" ");
+        let squashed: String = text.split_whitespace().collect();
+        for needle in ["claude-sonnet-5.5", "[gh]", "(high)", "no/chat/completionssupport"] {
+            assert!(squashed.contains(needle), "{needle:?} fully visible in: {text:?}");
+        }
+        // the 33-cell model line really did wrap: no single row holds all of it
+        let rows: Vec<String> = (0..8).map(|y| row_text(&buf, y, 30)).collect();
+        assert!(!rows.iter().any(|r| r.contains("[gh] (high)")), "{rows:?}");
+        assert_eq!(rows[0], "  ☁ claude-sonnet-5.5 [gh]", "{rows:?}");
+    }
+
+    #[test]
+    fn tool_rows_list_enabled_tools_and_flag_unknown_ones() {
+        let theme = Theme::by_name("dark");
+        let rows = tool_rows(&["read".into(), "web_fetch".into()], &["web_serach".into()], &theme);
+        let text: Vec<String> = rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(text, ["  read", "  web_fetch", "  web_serach ? unknown"]);
+        assert!(tool_rows(&[], &[], &theme).is_empty());
     }
 
     #[test]
