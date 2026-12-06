@@ -13,13 +13,13 @@ pub fn block_start(heights: &[usize], i: usize) -> usize {
 /// next = the first one starting below it. `None` when there is no such prompt (for "next"
 /// the caller treats that as "go to the bottom").
 pub fn prompt_jump(heights: &[usize], is_user: &[bool], cur: usize, forward: bool) -> Option<usize> {
-    let starts = (0..heights.len().min(is_user.len()))
+    let mut starts = (0..heights.len().min(is_user.len()))
         .filter(|&i| is_user[i])
         .map(|i| block_start(heights, i));
     if forward {
-        starts.into_iter().find(|&s| s > cur)
+        starts.find(|&s| s > cur)
     } else {
-        starts.filter(|&s| s < cur).next_back()
+        starts.rfind(|&s| s < cur)
     }
 }
 
