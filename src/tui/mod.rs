@@ -482,6 +482,8 @@ pub struct App {
     pub thinking_expanded: bool,
     /// alt+e: show tool output in full (capped) instead of its one-line summary.
     pub tools_expanded: bool,
+    /// Top row of the help overlay (it scrolls when the terminal is shorter than the text).
+    pub help_scroll: usize,
     /// Prompts typed while a turn runs (at most `PromptQueue::CAP`); sent in order afterwards.
     pub queue: queue::PromptQueue,
     /// The visible error is the queue-full rejection (cleared once the queue moves on).
@@ -715,6 +717,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         last_ctrl_c: None,
         thinking_expanded: false,
         tools_expanded: false,
+        help_scroll: 0,
         queue: queue::PromptQueue::default(),
         queue_full_shown: false,
         turn_errored: false,
@@ -912,7 +915,18 @@ async fn handle_key(app: &mut App, k: KeyEvent) -> Result<Action> {
         View::Sessions(_) => sessions_keys(app, k),
         View::HistorySearch(_) => history_search_keys(app, k),
         View::Help => {
-            app.view = View::Main;
+            // Scroll keys move the text; anything else closes, as before.
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => app.help_scroll = app.help_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => app.help_scroll += 1,
+                KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
+                KeyCode::PageDown | KeyCode::Char(' ') => app.help_scroll += 10,
+                KeyCode::Home => app.help_scroll = 0,
+                _ => {
+                    app.help_scroll = 0;
+                    app.view = View::Main;
+                }
+            }
             Ok(Action::Continue)
         }
     }

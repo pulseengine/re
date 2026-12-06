@@ -64,6 +64,13 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `mcp.rs` | stdio JSON-RPC 2.0 client: Content-Length framing, id-correlated requests, initialize handshake, `tools/list`, `tools/call`; dead-process detection |
 | `session.rs` | session store + persistence: JSONL files under `$XDG_STATE_HOME/re/sessions/`, pid-file locking with stale reclamation, append-or-atomic-rewrite sync, torn-line tolerance on load |
 | `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, sessions picker, help), line-based renderer for model output (the `OUTPUT_FORMAT` contract appended to every system prompt), theme (dark/light) |
+| `tui/complete.rs` | Tab-completion popup: `/command`, `@file`, bare path tokens; capped/timed workspace index, ranking, popup key routing |
+| `tui/wrap.rs` | word-wrap layout for the input box (row breaking, caret row, cell widths) shared by renderer, height calc and Up/Down |
+| `tui/history.rs` · `histsearch.rs` | prompt history: JSONL store (newest 500, cleared drafts kept in memory only), Up/Down recall with draft stash; `ctrl+r` search helpers (all-words match, hit ranges, scroll window) |
+| `tui/queue.rs` | bounded FIFO (3) for prompts typed while a turn runs; `Full` rejection keeps the draft |
+| `tui/mention.rs` | `@path` expansion on send: workspace-only, text-only, size-capped; `split` hides the bodies when a session is replayed |
+| `tui/toollabel.rs` | compact tool-row labels (`read src/a.rs:10-40`) from the truncated JSON preview; expanded-output line capping |
+| `tui/scroll.rs` | transcript block offsets and previous/next-prompt jumps |
 
 ## Config schema (`~/.config/re/config.toml`)
 
@@ -205,37 +212,57 @@ forward to a user-message boundary so no tool result is orphaned) is rendered to
 (capped, reasoning excluded) and summarized in one tools-less chat request; the new history
 is `[summary-user, ack-assistant] ++ tail`. Success replaces `app.history` and persists via
 the normal shrink-rewrite sync; failure keeps the conversation untouched, notes the error,
-and retries at the next boundary. New turns are blocked while a compaction is in flight.
+and retries at the next boundary. Prompts typed while a compaction is in flight are queued like those typed during a turn.
 
 ## TUI state machine
 
 ```mermaid
 stateDiagram-v2
-  Main --> Settings : ctrl+s
-  Main --> DiffViewer : ctrl+d (cycles diffs)
-  Main --> Models : ctrl+l
-  Main --> Sessions : ctrl+o
+  Main --> Settings : ctrl+s or /settings
+  Main --> DiffViewer : ctrl+d or /diff (cycles diffs)
+  Main --> Models : ctrl+l or /models
+  Main --> Sessions : ctrl+o or /sessions
   Main --> Help : F1 or /help
-    Main --> HistorySearch : ctrl+r or /history
-  Main --> Generating : Enter (non-empty input)
-  Generating --> Main : Finished / Esc cancel
+  Main --> HistorySearch : ctrl+r or /history
+  HistorySearch --> Main : Enter (fills input) / Esc
+  Main --> Generating : Enter (non-empty input, idle)
+  Generating --> Generating : Enter queues (max 3) · 4th refused
+  Generating --> Generating : Finished, queue non-empty → next prompt starts
+  Generating --> Main : Finished, queue empty
+  Generating --> Main : Esc / ctrl+c cancel (queue discarded)
   Settings --> PromptEditor : Enter on prompt field
   PromptEditor --> Settings : Esc
   Settings --> Main : Ctrl+S save / Esc discard
 ```
 
-Layout: title bar · transcript (scrollable, word-wrapped; tool blocks show status + diff
-summary) · input box (multiline: `Ctrl+J` newline, `Enter` send; text word-wraps to the full
-terminal width — long words hard-break, wide glyphs count their cells — and Up/Down navigate
-*visual* rows keeping their display column; the box grows to a third of the screen) · status line with key hints. Right sidebar (toggle with
-`ui.sidebar`) lists models (⚡ = loaded/active) and tools (built-in + per-MCP-server
-counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
+Layout: title bar (model, thinking level, session; `ctx N%` when the sidebar is hidden) ·
+transcript (scrollable, word-wrapped) · input box · status line. Transcript blocks: user
+prompt, thinking (open while streaming, folded to one line afterwards), assistant text, tool
+rows (`✓ read src/a.rs:1-40`, optional `+N −M` diff stats, one-line summary or — with `alt+e` —
+up to 40 lines of the result), a dim per-turn footer (`1.8k in · 220 out · 41 tok/s · 3.2s`)
+and centered notes. The input box is multiline (`Ctrl+J` newline, `Enter` send), word-wraps
+to the full terminal width — long words hard-break, wide glyphs count their cells — and
+Up/Down move by *visual* row keeping their display column; it grows to a third of the screen.
+The status line fits its hints by priority (lowest dropped first, never clipped) and gives the
+right-hand message (queue depth, cancel/quit, errors) first claim on space. The right sidebar
+(`ui.sidebar`; hidden below 90 columns) shows CONTEXT first (the figure that changes every
+turn), then MODELS, TOOLS on one wrapped line (`name?` flags an `allow_tools` entry that matches
+nothing) and SERVICES (MCP + LSP servers with status dots and diagnostic counts).
 
-`@path` mentions are expanded on send by `tui/mention.rs` (workspace-only, text-only, size-capped; the typed text is what the transcript and history keep). Keys: `Enter` send · `Tab` complete (`/cmd`, `@file`, bare `src/pa` paths) · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
-`s` settings · `m` models (Enter pins model, `a` back to auto) · `t` thinking level cycle
-(off → minimal → low → medium → high → xhigh; shown next to the active model in the
-sidebar, sent as top-level `reasoning_effort`) · `o` sessions picker ·
-`?` help · `Ctrl+Q` quit.
+Input while a turn runs: `Enter` queues the prompt (`tui/queue.rs`, capacity 3, status bar
+`queued n/3`); further prompts are refused with an error and stay in the input. Queued prompts
+start one by one from the event loop after each `Finished`; cancelling or a failed turn
+discards the queue into the in-memory history so `↑` still recalls them.
+
+Keys are fixed in code (no remapping); the complete, grouped list lives in `HELP_SECTIONS`
+in `tui/render.rs` (the `F1` overlay, scrollable) and in the README keymap, and a test fails if
+a chord or slash command is bound but missing from the overlay. View switches are Ctrl
+chords so plain typing is never intercepted: `ctrl+s` settings · `ctrl+l` models · `ctrl+o`
+sessions · `ctrl+d` diff · `ctrl+r` history search · `F1` help · `ctrl+t`/`shift+tab` thinking
+level · `ctrl+c` cancel/clear/quit-twice · `ctrl+q` quit. `ctrl+h` is Backspace (terminals send
+it for that key). Editing follows readline (`ctrl+a/e/u/k/w`, `alt+b/f/d`). Slash commands
+(`/clear /help /history /models /sessions /settings /diff /thinking /quit`) are listed in
+`complete::SLASH_COMMANDS`, offered by Tab, and executed by `slash_command` / `start_turn`.
 
 ## Error handling
 
@@ -269,6 +296,14 @@ Input wrapping is a pure module
 (`tui/wrap.rs`: row breaking, caret row, cell math) unit-tested directly, plus editor-level
 visual-row navigation and `TestBackend` render tests (word boundaries, caret in the spare
 column, wide glyphs, height caps).
+Prompt history (`tui/history.rs`: recall/draft stash, caps, persistence, search, delete),
+the `ctrl+r` helpers (`histsearch.rs`), the bounded queue (`queue.rs`), `@path` expansion
+(`mention.rs`: traversal and symlink escapes, binary/non-UTF-8, size and count limits, split
+round-trip), tool labels, scroll maths, the readline editor primitives, the priority-fit status
+bar, folded thinking, tool-row rendering and the help-overlay completeness check are pure and
+unit-tested without a terminal (`TestBackend` for the overlays). Behaviour that crosses the
+event loop (queue draining, cancel discarding the queue, `@path` reaching the model, expand and
+fold keys) was verified in a real PTY against a scripted fake OpenAI server.
 Ignored live tests (run with `cargo test -- --ignored`) drive the real network: web SERP
 fetch through curl and — against a running llmster — that `reasoning_effort: "none"` streams
 no reasoning chunks while `"high"` does.

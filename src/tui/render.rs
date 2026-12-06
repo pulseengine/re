@@ -1391,84 +1391,112 @@ fn draw_history_view(f: &mut Frame, theme: &Theme, st: &HistSearchState) {
 // Help view
 // ---------------------------------------------------------------------------
 
-fn draw_help(f: &mut Frame, app: &App) {
+/// Help content: `(section, [(keys, what)])`. One place, so the overlay and its tests agree.
+const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Sending",
+        &[
+            ("enter", "send; while a turn runs it queues up to 3 (alt+↑ pulls the newest back)"),
+            ("ctrl+j", "newline in the input (long lines wrap by themselves)"),
+            ("esc · ctrl+c", "cancel the running turn (and drop queued prompts)"),
+            ("ctrl+c", "idle: clear the draft (↑ recalls it); twice on an empty input quits"),
+            ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
+            ("@path", "attach a workspace file: @ then a name; its text is sent with the message"),
+        ],
+    ),
+    (
+        "History",
+        &[
+            ("↑ / ↓", "on the first/last row: recall earlier prompts; ↓ returns to your draft"),
+            ("ctrl+r", "search past prompts: type words, ↑↓ select, enter uses, del removes"),
+        ],
+    ),
+    (
+        "Editing",
+        &[
+            ("ctrl+a / ctrl+e", "line start / end"),
+            ("ctrl+u / ctrl+k", "delete to line start / end"),
+            ("ctrl+w · alt+d", "delete word back / forward"),
+            ("alt+b/f · ctrl+←/→", "move by word"),
+            ("arrows · home · end", "move the caret (↑↓ follow wrapped rows)"),
+            ("backspace · delete", "edit (ctrl+h is backspace)"),
+        ],
+    ),
+    (
+        "Transcript",
+        &[
+            ("pgup / pgdn", "scroll (re-pins to the bottom)"),
+            ("ctrl+↑/↓ · ctrl+home/end", "scroll a line · jump to top / bottom"),
+            ("alt+pgup / alt+pgdn", "previous / next prompt"),
+            ("alt+e", "show / fold tool output (first 40 lines of each result)"),
+            ("alt+t", "show / fold thinking blocks (finished ones fold to one line)"),
+            ("ctrl+d", "open the next file-edit diff"),
+        ],
+    ),
+    (
+        "Model & session",
+        &[
+            ("ctrl+t · shift+tab", "cycle thinking level: off → minimal → low → medium → high → xhigh"),
+            ("ctrl+l", "model picker — pin a model or switch back to auto-detect"),
+            ("ctrl+o", "sessions: resume / new / delete"),
+            ("ctrl+s", "settings: server, sampling, theme, system prompt"),
+        ],
+    ),
+    (
+        "Commands",
+        &[
+            ("/clear", "clear the screen (the conversation stays in context)"),
+            ("/help /history /models", "same as F1 · ctrl+r · ctrl+l"),
+            ("/sessions /settings", "same as ctrl+o · ctrl+s"),
+            ("/diff /thinking /quit", "same as ctrl+d · ctrl+t · ctrl+q"),
+        ],
+    ),
+    (
+        "App",
+        &[
+            ("F1", "this help"),
+            ("ctrl+q", "quit"),
+            ("in pickers", "models: enter pin · a auto · r refresh; diff: esc/q close, arrows/pgup/pgdn scroll"),
+            ("context meter", "sidebar CONTEXT: tokens vs window; │ = auto-compact threshold ([context] in config.toml)"),
+        ],
+    ),
+];
+
+/// Flatten `HELP_SECTIONS` into display lines: a bold heading, then `keys  description` rows.
+fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (i, (title, rows)) in HELP_SECTIONS.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(
+            title.to_string(),
+            theme.base().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )));
+        for (k, v) in rows.iter() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {k:<26}"),
+                    theme.accent_style().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(v.to_string(), theme.base()),
+            ]));
+        }
+    }
+    lines
+}
+
+/// Rows the help text occupies once word-wrapped to `width`.
+fn help_total_rows(lines: &[Line<'static>], width: u16) -> usize {
+    measure_lines(lines, width.max(1))
+}
+
+fn draw_help(f: &mut Frame, app: &mut App) {
     let theme = Theme::by_name(&app.cfg.ui.theme);
     if theme.bg != Color::Reset {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: &[(&str, &str)] = &[
-        ("enter", "send message — while a turn runs it queues up to 3; alt+↑ pulls the newest back"),
-        ("/clear", "clear the screen (conversation stays in context)"),
-        ("/help /models /sessions", "also /settings /diff /thinking /quit — same as the ctrl keys"),
-        ("ctrl+r", "search past prompts: type words, ↑↓ / ctrl+r select, enter uses it, del removes it"),
-        ("↑ / ↓", "prompt history: ↑ on the first row recalls, ↓ walks back to your draft"),
-        ("ctrl+c", "cancel a turn · clear the draft (↑ recalls it) · twice on empty quits"),
-        ("ctrl+a/e · ctrl+u/k", "line start/end · delete to start/end"),
-        ("ctrl+w · alt+d", "delete word back / forward"),
-        ("alt+b/f · ctrl+←/→", "move by word"),
-        ("alt+pgup / alt+pgdn", "previous / next prompt in the transcript (ctrl+home/end: top/bottom, ctrl+↑/↓: line)"),
-        ("alt+e", "show / fold tool output (first 40 lines of each tool's result)"),
-        ("alt+t", "show / fold all thinking blocks (finished ones fold to a one-line summary)"),
-        ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
-        ("@path", "attach a workspace file: type @ then a name (fuzzy), tab inserts the path; its text is sent with the message"),
-        ("ctrl+j", "newline in input (long lines wrap by themselves)"),
-        ("esc", "cancel generation (while running)"),
-        ("ctrl+d", "open next file-edit diff"),
-        (
-            "ctrl+t",
-            "cycle thinking level: off → low → high → xhigh (Qwen4-style)",
-        ),
-        (
-            "ctrl+s",
-            "settings: server, sampling params, theme, system prompt",
-        ),
-        (
-            "ctrl+l",
-            "model picker — pin a model or switch to auto-detect",
-        ),
-        ("ctrl+o", "sessions: resume / new / delete"),
-        ("F1", "this help (ctrl+h is backspace)"),
-        ("ctrl+q", "quit"),
-        (
-            "pgup / pgdn",
-            "scroll transcript (auto-repins at the bottom)",
-        ),
-        ("arrows · home · end", "move caret in input"),
-        ("backspace · delete", "edit input"),
-        (
-            "settings: ctrl+s",
-            "save settings to config.toml (applies next turn)",
-        ),
-        (
-            "models: enter / a / r",
-            "pin model / auto-detect / refresh list",
-        ),
-        (
-            "diff viewer: esc or q",
-            "close; arrows/pgup/pgdn/space scroll",
-        ),
-        (
-            "context meter",
-            "sidebar CONTEXT section: tokens vs context window (model.max_tokens, or the selected Copilot model's own window); │ = auto-compact threshold ([context] in config.toml)",
-        ),
-    ];
-    let mut lines = vec![Line::default()];
-    for (k, v) in rows {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{k:<26}"),
-                theme.accent_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(v.to_string(), theme.base()),
-        ]));
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "any key closes",
-        theme.muted_style(),
-    )));
-
     f.render_widget(
         WBlock::default()
             .borders(Borders::ALL)
@@ -1483,7 +1511,25 @@ fn draw_help(f: &mut Frame, app: &App) {
         area.width.saturating_sub(2),
         area.height.saturating_sub(2),
     );
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let body_h = inner.height.saturating_sub(2) as usize; // blank + footer
+    let lines = help_lines(&theme);
+    let total = help_total_rows(&lines, inner.width);
+    let max_scroll = total.saturating_sub(body_h);
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let body = Rect::new(inner.x, inner.y, inner.width, body_h as u16);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.help_scroll as u16, 0)),
+        body,
+    );
+    let footer = if max_scroll == 0 {
+        "any key closes".to_string()
+    } else {
+        format!("↑↓ pgup/pgdn scroll · esc closes   ({}/{})", app.help_scroll + 1, max_scroll + 1)
+    };
+    f.render_widget(
+        Line::from(Span::styled(footer, theme.muted_style())),
+        Rect::new(inner.x, inner.y + inner.height.saturating_sub(1), inner.width, 1),
+    );
 }
 
 #[cfg(test)]
@@ -1730,6 +1776,50 @@ mod tests {
         let lines = block_lines(&Block::Footer("1.8k in · 220 out".into()), &t, true, false);
         assert_eq!(plain(&lines), ["  1.8k in · 220 out"]);
         assert!(lines[0].alignment.is_none());
+    }
+
+    #[test]
+    fn help_documents_every_global_chord_and_slash_command() {
+        let text: String = HELP_SECTIONS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(k, v)| format!("{k} {v}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // chords bound in `main_keys` / the Alt block / the history overlay
+        for chord in [
+            "ctrl+j", "ctrl+c", "ctrl+r", "ctrl+a", "ctrl+e", "ctrl+u", "ctrl+k", "ctrl+w", "ctrl+t",
+            "ctrl+l", "ctrl+o", "ctrl+s", "ctrl+d", "ctrl+q", "shift+tab", "alt+d", "alt+b", "alt+e",
+            "alt+t", "alt+pgup", "alt+↑", "ctrl+home", "F1", "tab", "pgup",
+        ] {
+            assert!(text.contains(chord), "help is missing {chord}");
+        }
+        // every slash command appears (they share rows, so look for the bare name)
+        for (name, _) in crate::tui::complete::SLASH_COMMANDS {
+            assert!(text.contains(&format!("/{name}")), "help is missing /{name}");
+        }
+    }
+
+    #[test]
+    fn help_rows_are_unique_and_sections_are_not_empty() {
+        let mut keys: Vec<&str> = Vec::new();
+        for (title, rows) in HELP_SECTIONS {
+            assert!(!rows.is_empty(), "{title}");
+            for (k, _) in rows.iter() {
+                if *k != "ctrl+c" && *k != "esc · ctrl+c" {
+                    assert!(!keys.contains(k), "duplicate help row {k}");
+                }
+                keys.push(k);
+            }
+        }
+    }
+
+    #[test]
+    fn help_scrolls_when_the_terminal_is_shorter_than_the_text() {
+        let theme = Theme::by_name("dark");
+        let lines = help_lines(&theme);
+        let tall = help_total_rows(&lines, 100);
+        assert!(tall > 20, "help is long enough to need scrolling on a small terminal: {tall}");
+        assert!(help_total_rows(&lines, 40) > tall, "narrower terminals wrap to more rows");
     }
 
     #[test]

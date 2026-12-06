@@ -77,14 +77,14 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `/clear` | clear the screen (the conversation stays in context, like Linux's `clear`) |
 | `tab` | complete under the caret: `/command`, `@file` (opens as you type) or a `src/pa` path (press Tab). Tab accepts, `↑`/`↓`/`shift+tab` select, `esc` closes, `enter` accepts only after you moved the selection |
 | `ctrl+j` | insert a newline (long lines already wrap by themselves; use this for separate paragraphs / lists) |
-| `esc` | cancel generation while it is running |
+| `esc` | cancel generation while it is running (also discards queued prompts) |
 | `ctrl+d` | open the next file-edit diff (cycles through them) |
 | `ctrl+t` | cycle thinking level: off → minimal → low → medium → high → xhigh (Qwen4-style models; shown next to the model in the sidebar) |
 | `ctrl+s` | settings: server, sampling params, theme, system prompt |
 | `ctrl+l` | model picker — pin a model or switch back to auto-detect |
 | `ctrl+o` | sessions: resume another, start new (`n`), delete (`d`, twice) |
-| `F1` · `/help` | in-app help (`ctrl+h` is backspace — many terminals send it for that key) |
-| `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
+| `F1` · `/help` | in-app help, grouped by topic and scrollable with `↑`/`↓`/`pgup`/`pgdn` (`ctrl+h` is backspace — many terminals send it for that key) |
+| `/history` `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
 | `ctrl+r` · `/history` | search past prompts: type words (all must appear, any order, any case; hits are underlined), `↑`/`↓`/`ctrl+r` select, `enter` puts it in the input, `del` removes it from history, `esc` closes. Cleared drafts are not searchable |
 | `enter` while a turn runs | queues the prompt (up to 3; the status bar shows `queued n/3`); they are sent one after another when the turn ends. A 4th is refused with an error and stays in the input. `esc`/`ctrl+c` cancel the turn and discard the queue (`↑` recalls the prompts); a failed turn discards it too. `alt+↑` pulls the newest queued prompt back into an empty input |
