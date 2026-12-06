@@ -32,8 +32,16 @@ const INDEX_TTL: Duration = Duration::from_secs(10);
 
 /// Slash commands the input understands: `(name, description)`. `send_turn` executes them, so a
 /// new command must be added here *and* handled there.
-pub const SLASH_COMMANDS: &[(&str, &str)] =
-    &[("clear", "clear the screen (conversation stays in context)")];
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("clear", "clear the screen (conversation stays in context)"),
+    ("diff", "open the next file-edit diff (ctrl+d)"),
+    ("help", "keys and commands (F1)"),
+    ("models", "pick a model (ctrl+l)"),
+    ("quit", "exit (ctrl+q)"),
+    ("sessions", "resume, start or delete sessions (ctrl+o)"),
+    ("settings", "server, sampling, theme (ctrl+s)"),
+    ("thinking", "cycle the thinking level (ctrl+t)"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -382,6 +390,10 @@ impl Completion {
 
     /// Tab: accept when the popup is open; otherwise try to open one (accepting at once when
     /// there is exactly one candidate, like a shell).
+    pub fn is_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
     pub fn tab(&mut self, ed: &mut Editor) {
         if self.popup.is_some() {
             self.accept(ed);
@@ -734,7 +746,7 @@ mod tests {
         assert!(c.popup.is_none(), "unknown command: no popup");
         let e = ed("/");
         c.refresh(&e, false);
-        assert_eq!(values(&c), ["/clear"], "bare slash lists the commands");
+        assert_eq!(values(&c).len(), SLASH_COMMANDS.len(), "bare slash lists the commands");
     }
 
     #[test]

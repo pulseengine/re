@@ -2,7 +2,9 @@
 
 mod complete;
 mod format;
+mod history;
 mod render;
+mod scroll;
 pub mod theme;
 mod wrap;
 
@@ -116,6 +118,108 @@ impl Editor {
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
         }
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.lines = text.split('\n').map(str::to_string).collect();
+        self.row = self.lines.len() - 1;
+        self.col = self.line_len(self.row);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.iter().all(|l| l.is_empty())
+    }
+
+    /// Delete from the caret to the end of the line (joins the next line when already there).
+    pub fn kill_to_end(&mut self) {
+        if self.col < self.line_len(self.row) {
+            let b = self.col_byte(self.row, self.col);
+            self.lines[self.row].truncate(b);
+        } else {
+            self.delete_forward();
+        }
+    }
+
+    /// Delete from the start of the line to the caret.
+    pub fn kill_to_start(&mut self) {
+        let b = self.col_byte(self.row, self.col);
+        self.lines[self.row].replace_range(..b, "");
+        self.col = 0;
+    }
+
+    /// Column of the start of the word before the caret (skips spaces, then a word).
+    fn word_left_col(&self) -> usize {
+        let cs: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = self.col.min(cs.len());
+        while c > 0 && cs[c - 1].is_whitespace() {
+            c -= 1;
+        }
+        while c > 0 && !cs[c - 1].is_whitespace() {
+            c -= 1;
+        }
+        c
+    }
+
+    /// Column just past the word after the caret (skips spaces, then a word).
+    fn word_right_col(&self) -> usize {
+        let cs: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = self.col.min(cs.len());
+        while c < cs.len() && cs[c].is_whitespace() {
+            c += 1;
+        }
+        while c < cs.len() && !cs[c].is_whitespace() {
+            c += 1;
+        }
+        c
+    }
+
+    pub fn word_right_target(&self) -> usize {
+        self.word_right_col()
+    }
+
+    /// Delete from the caret to column `to` (>= caret) on the current line.
+    pub fn delete_to(&mut self, to: usize) {
+        let (a, b) = (self.col_byte(self.row, self.col), self.col_byte(self.row, to));
+        if b > a {
+            self.lines[self.row].replace_range(a..b, "");
+        }
+    }
+
+    /// Index of the last visual row when wrapping at `w` (0 = logical lines).
+    pub fn last_visual_row(&self, w: usize) -> usize {
+        if w == 0 {
+            self.lines.len() - 1
+        } else {
+            wrap::layout(&self.lines, w).len() - 1
+        }
+    }
+
+    pub fn word_left(&mut self) {
+        if self.col == 0 {
+            self.move_left(); // hop to the end of the previous line
+        } else {
+            self.col = self.word_left_col();
+        }
+    }
+
+    pub fn word_right(&mut self) {
+        if self.col >= self.line_len(self.row) {
+            self.move_right();
+        } else {
+            self.col = self.word_right_col();
+        }
+    }
+
+    /// Delete the word before the caret (joins lines when at column 0).
+    pub fn delete_word_back(&mut self) {
+        if self.col == 0 {
+            self.backspace();
+            return;
+        }
+        let from = self.word_left_col();
+        let (a, b) = (self.col_byte(self.row, from), self.col_byte(self.row, self.col));
+        self.lines[self.row].replace_range(a..b, "");
+        self.col = from;
     }
 
     pub fn move_left(&mut self) {
@@ -350,6 +454,12 @@ pub struct App {
     pub fold_width: usize,
     pub history: Vec<Value>,
     pub input: Editor,
+    /// Up/Down prompt recall (persisted).
+    pub prompt_history: history::History,
+    /// When ctrl+c last pressed on an empty idle input (a second press within 2s quits).
+    pub last_ctrl_c: Option<Instant>,
+    /// Transcript row at the top of the viewport, as last drawn.
+    pub view_top: usize,
     /// Tab-completion popup + workspace index for the input box.
     pub completion: complete::Completion,
     pub generating: bool,
@@ -569,6 +679,9 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         fold_width: 0,
         history: resumed_msgs.clone().unwrap_or_default(),
         input: Editor::default(),
+        prompt_history: history::History::load(history::History::default_path()),
+        last_ctrl_c: None,
+        view_top: 0,
         generating: false,
         cancel: Arc::new(AtomicBool::new(false)),
         agent_tx,
@@ -785,39 +898,69 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     if ctrl {
         match k.code {
             KeyCode::Char('s') => open_settings(app),
-            KeyCode::Char('l') => {
-                // Label the overlay with where these models come from: GHE tenant when a
-                // Copilot context is active (its domain if known, else the API endpoint host),
-                // github.com for plain Copilot, otherwise the local server URL.
-                let cp_label = match &app.copilot_ctx {
-                    Some((api_base, _)) => {
-                        let host = copilot::normalize_domain(&app.cfg.copilot.enterprise_domain)
-                            .or_else(|| url_host(api_base));
-                        match host {
-                            Some(h) if h.ends_with("github.com") || h == "github.com" => {
-                                "github.com (copilot)".to_string()
-                            }
-                            Some(h) => format!("{h} (GHE copilot)"),
-                            None => "copilot".to_string(),
-                        }
-                    }
-                    None => String::new(),
-                };
-                // Merged list: name both sources; Copilot-only when the local server is dark.
-                let has_local = app.models.iter().any(|m| !m.via_copilot);
-                let provider = match (has_local, cp_label.is_empty()) {
-                    (true, false) => format!("{} + {}", app.cfg.server.url, cp_label),
-                    (false, false) => cp_label,
-                    _ => app.cfg.server.url.clone(),
-                };
-                app.view = View::Models(ModelState::new(provider));
-            }
+            KeyCode::Char('l') => open_models(app),
             KeyCode::Char('o') => open_sessions(app),
             KeyCode::Char('d') => open_next_diff(app),
-            KeyCode::Char('h') => app.view = View::Help,
+            // Many terminals send Backspace as ctrl+h; help lives on F1 and /help.
+            KeyCode::Char('h') => app.input.backspace(),
+            KeyCode::Char('a') => app.input.home(),
+            KeyCode::Char('e') => app.input.end(),
+            KeyCode::Char('u') => app.input.kill_to_start(),
+            KeyCode::Char('k') => app.input.kill_to_end(),
+            KeyCode::Char('w') => app.input.delete_word_back(),
+            KeyCode::Left => app.input.word_left(),
+            KeyCode::Right => app.input.word_right(),
+            KeyCode::Char('c') => return Ok(ctrl_c(app)),
+            KeyCode::Home => scroll_to(app, Some(0)),
+            KeyCode::End => scroll_to(app, None),
+            KeyCode::Up => scroll_to(app, Some(app.view_top.saturating_sub(1))),
+            KeyCode::Down => scroll_to(app, Some(app.view_top + 1)),
             KeyCode::Char('t') => cycle_reasoning_effort(app),
             _ => {}
         }
+        // Caret/scroll chords are fully handled here; the plain-key match below would move again.
+        if matches!(
+            k.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Up | KeyCode::Down
+        ) {
+            app.completion.refresh(&app.input, false);
+            return Ok(Action::Continue);
+        }
+    }
+    if k.modifiers.contains(KeyModifiers::ALT) {
+        let handled = match k.code {
+            KeyCode::Char('b') | KeyCode::Left => {
+                app.input.word_left();
+                true
+            }
+            KeyCode::Char('f') | KeyCode::Right => {
+                app.input.word_right();
+                true
+            }
+            KeyCode::Char('d') => {
+                let to = app.input.word_right_target();
+                app.input.delete_to(to);
+                true
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                jump_prompt(app, k.code == KeyCode::PageDown);
+                return Ok(Action::Continue);
+            }
+            _ => false,
+        };
+        if handled {
+            app.completion.refresh(&app.input, false);
+            return Ok(Action::Continue);
+        }
+    }
+    if k.code == KeyCode::F(1) {
+        app.view = View::Help;
+        return Ok(Action::Continue);
+    }
+    // Shift+Tab cycles thinking, unless the completion popup wants it (handled just below).
+    if k.code == KeyCode::BackTab && !app.completion.is_open() {
+        cycle_reasoning_effort(app);
+        return Ok(Action::Continue);
     }
     // Completion popup keys come first (see `Completion::key`): Esc closes it before it can
     // cancel a turn, Up/Down move the highlight, Enter accepts only after the highlight moved.
@@ -838,6 +981,9 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n')
     );
     if is_enter {
+        if let Some(action) = slash_command(app) {
+            return Ok(action);
+        }
         send_turn(app).await;
         return Ok(Action::Continue);
     }
@@ -861,8 +1007,21 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         KeyCode::Left => app.input.move_left(),
         KeyCode::Right => app.input.move_right(),
         // Up/Down navigate *visual* rows so wrapped input lines are reachable.
-        KeyCode::Up => app.input.move_up_folded(app.fold_width),
-        KeyCode::Down => app.input.move_down_folded(app.fold_width),
+        KeyCode::Up => {
+            if app.input.visual_row(app.fold_width) == 0 && history_prev(app) {
+                return Ok(Action::Continue);
+            }
+            app.input.move_up_folded(app.fold_width)
+        }
+        KeyCode::Down => {
+            let last = app.input.last_visual_row(app.fold_width);
+            if !(app.prompt_history.is_browsing()
+                && app.input.visual_row(app.fold_width) == last
+                && history_next(app))
+            {
+                app.input.move_down_folded(app.fold_width)
+            }
+        }
         KeyCode::Home => app.input.home(),
         KeyCode::End => app.input.end(),
         KeyCode::PageUp => {
@@ -887,6 +1046,124 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         app.completion.refresh(&app.input, false);
     }
     Ok(Action::Continue)
+}
+
+fn open_models(app: &mut App) {
+    // Label the overlay with where these models come from: GHE tenant when a
+    // Copilot context is active (its domain if known, else the API endpoint host),
+    // github.com for plain Copilot, otherwise the local server URL.
+    let cp_label = match &app.copilot_ctx {
+        Some((api_base, _)) => {
+            let host = copilot::normalize_domain(&app.cfg.copilot.enterprise_domain)
+                .or_else(|| url_host(api_base));
+            match host {
+                Some(h) if h.ends_with("github.com") || h == "github.com" => {
+                    "github.com (copilot)".to_string()
+                }
+                Some(h) => format!("{h} (GHE copilot)"),
+                None => "copilot".to_string(),
+            }
+        }
+        None => String::new(),
+    };
+    // Merged list: name both sources; Copilot-only when the local server is dark.
+    let has_local = app.models.iter().any(|m| !m.via_copilot);
+    let provider = match (has_local, cp_label.is_empty()) {
+        (true, false) => format!("{} + {}", app.cfg.server.url, cp_label),
+        (false, false) => cp_label,
+        _ => app.cfg.server.url.clone(),
+    };
+    app.view = View::Models(ModelState::new(provider));
+}
+
+/// Recall the previous prompt into the input. False when there is nothing older.
+fn history_prev(app: &mut App) -> bool {
+    let cur = app.input.text();
+    match app.prompt_history.prev(&cur).map(str::to_string) {
+        Some(t) => {
+            app.input.set_text(&t);
+            app.completion.close();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Step toward newer prompts, restoring the stashed draft past the newest. False if not browsing.
+fn history_next(app: &mut App) -> bool {
+    match app.prompt_history.next() {
+        Some(t) => {
+            app.input.set_text(&t);
+            app.completion.close();
+            true
+        }
+        None => false,
+    }
+}
+
+/// ctrl+c: cancel a running turn; else clear a draft (Up recalls it); else a second press
+/// within two seconds quits.
+fn ctrl_c(app: &mut App) -> Action {
+    if app.generating {
+        app.cancel.store(true, Ordering::Relaxed);
+        app.status_msg = Some(("cancelling…".into(), MsgKind::Info));
+    } else if !app.input.is_empty() {
+        let t = app.input.text();
+        app.prompt_history.push_session(&t);
+        app.input = Editor::default();
+        app.completion.close();
+        app.status_msg = Some(("draft cleared — ↑ recalls it".into(), MsgKind::Info));
+    } else if app.last_ctrl_c.is_some_and(|t| t.elapsed().as_secs() < 2) {
+        return Action::Quit;
+    } else {
+        app.last_ctrl_c = Some(Instant::now());
+        app.status_msg = Some(("press ctrl+c again to quit".into(), MsgKind::Info));
+    }
+    Action::Continue
+}
+
+/// Scroll the transcript to a row (`None` = bottom, re-pinning to follow new output).
+fn scroll_to(app: &mut App, row: Option<usize>) {
+    match row {
+        Some(n) => {
+            app.at_bottom = false;
+            app.scroll = n; // the renderer clamps and re-pins at the bottom
+        }
+        None => app.at_bottom = true,
+    }
+}
+
+fn jump_prompt(app: &mut App, forward: bool) {
+    let is_user: Vec<bool> = app.transcript.iter().map(|b| matches!(b, Block::User(_))).collect();
+    match scroll::prompt_jump(&app.block_heights, &is_user, app.view_top, forward) {
+        Some(row) => scroll_to(app, Some(row)),
+        None if forward => scroll_to(app, None),
+        None => {}
+    }
+}
+
+/// Run an input line that is a slash command other than `/clear` (handled by `send_turn`).
+/// `None` when the input is not one of them.
+fn slash_command(app: &mut App) -> Option<Action> {
+    let text = app.input.text();
+    let name = text.trim().strip_prefix('/')?;
+    if !complete::SLASH_COMMANDS.iter().any(|(n, _)| *n == name) || name == "clear" {
+        return None;
+    }
+    app.prompt_history.push(text.trim());
+    app.input = Editor::default();
+    app.completion.close();
+    match name {
+        "help" => app.view = View::Help,
+        "models" => open_models(app),
+        "sessions" => open_sessions(app),
+        "settings" => open_settings(app),
+        "diff" => open_next_diff(app),
+        "thinking" => cycle_reasoning_effort(app),
+        "quit" => return Some(Action::Quit),
+        _ => {}
+    }
+    Some(Action::Continue)
 }
 
 fn open_settings(app: &mut App) {
@@ -1273,6 +1550,7 @@ async fn send_turn(app: &mut App) {
     // The conversation itself stays intact — history and the session file are untouched,
     // so the model still sees everything from previous turns.
     if text == "/clear" {
+        app.prompt_history.push(&text);
         let kept = app.history.len();
         app.transcript.clear();
         app.transcript.push(Block::Note(
@@ -1332,6 +1610,7 @@ async fn send_turn(app: &mut App) {
         }
     }
 
+    app.prompt_history.push(&text);
     app.transcript.push(Block::User(text.clone()));
     app.input = Editor::default();
     app.completion.close();
@@ -2040,6 +2319,85 @@ mod tests {
             false,
             &[json!({ "role": "user", "content": "hi" })]
         ));
+    }
+
+    #[test]
+    fn word_motions_skip_spaces_then_words() {
+        let mut e = ed(vec!["foo  bar baz".into()], 0, 12);
+        e.word_left();
+        assert_eq!(e.col, 9);
+        e.word_left();
+        assert_eq!(e.col, 5);
+        e.word_right();
+        assert_eq!(e.col, 8);
+        e.word_right();
+        e.word_right();
+        assert_eq!(e.col, 12, "stays at the end of the last line");
+    }
+
+    #[test]
+    fn word_left_and_right_cross_line_boundaries() {
+        let mut e = ed(vec!["ab".into(), "cd".into()], 1, 0);
+        e.word_left();
+        assert_eq!((e.row, e.col), (0, 2));
+        e.word_right();
+        assert_eq!((e.row, e.col), (1, 0));
+    }
+
+    #[test]
+    fn kill_and_delete_word_edit_in_place() {
+        let mut e = ed(vec!["one two three".into()], 0, 7);
+        e.delete_word_back();
+        assert_eq!((e.lines[0].as_str(), e.col), ("one  three", 4));
+        e.kill_to_end();
+        assert_eq!(e.lines[0], "one ");
+        e.kill_to_start();
+        assert_eq!((e.lines[0].as_str(), e.col), ("", 0));
+    }
+
+    #[test]
+    fn kill_to_end_joins_next_line_at_eol_and_word_delete_joins_at_bol() {
+        let mut e = ed(vec!["ab".into(), "cd".into()], 0, 2);
+        e.kill_to_end();
+        assert_eq!(e.lines, ["abcd"]);
+        let mut e = ed(vec!["ab".into(), "cd".into()], 1, 0);
+        e.delete_word_back();
+        assert_eq!((e.lines.clone(), e.row, e.col), (vec!["abcd".to_string()], 0, 2));
+    }
+
+    #[test]
+    fn editing_handles_multibyte_text() {
+        let mut e = ed(vec!["héllo wörld".into()], 0, 11);
+        e.delete_word_back();
+        assert_eq!(e.lines[0], "héllo ");
+        e.kill_to_start();
+        assert_eq!(e.lines[0], "");
+    }
+
+    #[test]
+    fn alt_d_deletes_the_next_word() {
+        let mut e = ed(vec!["foo bar".into()], 0, 0);
+        let to = e.word_right_target();
+        e.delete_to(to);
+        assert_eq!(e.lines[0], " bar");
+    }
+
+    #[test]
+    fn set_text_puts_the_caret_at_the_end() {
+        let mut e = Editor::default();
+        e.set_text("a\nbc");
+        assert_eq!((e.lines.len(), e.row, e.col), (2, 1, 2));
+        assert_eq!(e.text(), "a\nbc");
+        assert!(!e.is_empty());
+        e.set_text("");
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn last_visual_row_counts_wrapped_rows() {
+        let e = ed(vec!["aaaa bbbb cccc".into(), "x".into()], 0, 0);
+        assert_eq!(e.last_visual_row(0), 1);
+        assert_eq!(e.last_visual_row(9), 2);
     }
 
     #[test]

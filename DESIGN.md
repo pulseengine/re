@@ -215,7 +215,7 @@ stateDiagram-v2
   Main --> DiffViewer : ctrl+d (cycles diffs)
   Main --> Models : ctrl+l
   Main --> Sessions : ctrl+o
-  Main --> Help : ctrl+h
+  Main --> Help : F1 or /help
   Main --> Generating : Enter (non-empty input)
   Generating --> Main : Finished / Esc cancel
   Settings --> PromptEditor : Enter on prompt field

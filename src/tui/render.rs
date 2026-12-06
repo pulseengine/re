@@ -120,6 +120,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         }
     }
     let offset = if app.at_bottom { max_off } else { app.scroll };
+    app.view_top = offset;
 
     f.render_widget(
         Paragraph::new(all)
@@ -179,7 +180,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        "enter send · ctrl+t thinking · ctrl+o sessions · ctrl+s settings · ctrl+l models · ctrl+d diff · ctrl+h help"
+        "enter send · ↑ history · tab complete · ctrl+l models · ctrl+o sessions · ctrl+s settings · F1 help"
             .to_string()
     };
     let (right, right_style) = match &app.status_msg {
@@ -1185,9 +1186,16 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 21] = [
+    let rows: &[(&str, &str)] = &[
         ("enter", "send message"),
         ("/clear", "clear the screen (conversation stays in context)"),
+        ("/help /models /sessions", "also /settings /diff /thinking /quit — same as the ctrl keys"),
+        ("↑ / ↓", "prompt history: ↑ on the first row recalls, ↓ walks back to your draft"),
+        ("ctrl+c", "cancel a turn · clear the draft (↑ recalls it) · twice on empty quits"),
+        ("ctrl+a/e · ctrl+u/k", "line start/end · delete to start/end"),
+        ("ctrl+w · alt+d", "delete word back / forward"),
+        ("alt+b/f · ctrl+←/→", "move by word"),
+        ("alt+pgup / alt+pgdn", "previous / next prompt in the transcript (ctrl+home/end: top/bottom, ctrl+↑/↓: line)"),
         ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
         ("@path", "mention a workspace file: type @ then a name (fuzzy), tab inserts the path"),
         ("ctrl+j", "newline in input (long lines wrap by themselves)"),
@@ -1206,8 +1214,7 @@ fn draw_help(f: &mut Frame, app: &App) {
             "model picker — pin a model or switch to auto-detect",
         ),
         ("ctrl+o", "sessions: resume / new / delete"),
-        ("ctrl+h", "this help"),
-        ("/clear", "clear the screen (conversation stays in context)"),
+        ("F1", "this help (ctrl+h is backspace)"),
         ("ctrl+q", "quit"),
         (
             "pgup / pgdn",
@@ -1236,7 +1243,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     for (k, v) in rows {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{k:<24}"),
+                format!("{k:<26}"),
                 theme.accent_style().add_modifier(Modifier::BOLD),
             ),
             Span::styled(v.to_string(), theme.base()),
