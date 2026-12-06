@@ -171,25 +171,22 @@ async fn probe(config_override: Option<PathBuf>) -> Result<()> {
 
 /// `re probe` with `[copilot] enabled`: resolve the token, discover the endpoint, list models.
 async fn probe_copilot(cfg: &config::Config) -> Result<()> {
-    let domain = copilot::normalize_domain(&cfg.copilot.enterprise_domain);
-    let token = match copilot::resolve_token(&cfg.copilot.token, domain.as_deref()).await {
-        Ok(t) => t,
+    let conn = match copilot::connect(
+        &cfg.copilot.token,
+        Some(&cfg.copilot.enterprise_domain),
+        cfg.copilot.api_endpoint.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("copilot: {e:#}");
             return Ok(()); // diagnostics, not an exit-code error
         }
     };
-    let api_base = match &cfg.copilot.api_endpoint {
-        Some(ep) => ep.clone(),
-        None => {
-            println!("discovering endpoint via copilot_internal/user …");
-            copilot::detect_api_endpoint(&token, &copilot::github_api_base(domain.as_deref()))
-                .await
-                .unwrap_or_else(|| copilot::copilot_base_url(domain.as_deref()))
-        }
-    };
+    let api_base = conn.api_base;
     println!("copilot endpoint: {api_base}");
-    match copilot::list_models(&api_base, &token).await {
+    match copilot::list_models(&api_base, &conn.token).await {
         Ok(models) => {
             if models.is_empty() {
                 println!("endpoint reachable; no models listed");

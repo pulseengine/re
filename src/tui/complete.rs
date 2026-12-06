@@ -762,7 +762,7 @@ mod tests {
         assert!(c.key(KeyCode::Enter, &mut e));
         assert_eq!(e.text(), "/clear");
         // A fully typed command closes the popup, so Enter sends it instead.
-        let mut e = ed("/clear");
+        let e = ed("/clear");
         c.refresh(&e, false);
         assert!(c.popup.is_none());
         assert!(!c.enter_accepts());

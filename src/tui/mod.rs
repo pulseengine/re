@@ -610,18 +610,18 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     // Copilot: resolve token + endpoint and merge its model list into the picker.
     let mut llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
     if cfg.copilot.enabled {
-        let domain = copilot::normalize_domain(&cfg.copilot.enterprise_domain);
-        match copilot::resolve_token(&cfg.copilot.token, domain.as_deref()).await {
-            Ok(token) => {
-                // Endpoint: explicit config > discovered via copilot_internal/user > derived.
-                let api_base = match &cfg.copilot.api_endpoint {
-                    Some(ep) => ep.clone(),
-                    None => {
-                        copilot::detect_api_endpoint(&token, &copilot::github_api_base(domain.as_deref()))
-                            .await
-                            .unwrap_or_else(|| copilot::copilot_base_url(domain.as_deref()))
-                    }
-                };
+        // Token + endpoint resolve together (host matters to both): the saved `re auth login`
+        // host is used when [copilot] enterprise_domain is empty — a GHE login must not fall
+        // back to github.com just because the config key was never set.
+        match copilot::connect(
+            &cfg.copilot.token,
+            Some(&cfg.copilot.enterprise_domain),
+            cfg.copilot.api_endpoint.as_deref(),
+        )
+        .await
+        {
+            Ok(conn) => {
+                let (api_base, token) = (conn.api_base.clone(), conn.token);
                 match copilot::list_models(&api_base, &token).await {
                     Ok(list) => {
                         let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();

@@ -263,6 +263,17 @@ pub fn save_auth(path: &std::path::Path, auth: &StoredAuth) -> Result<()> {
 // Token resolution (config → saved auth → `gh` CLI → $GITHUB_TOKEN)
 // ---------------------------------------------------------------------------
 
+/// True when the requested `domain` and a saved credential's host refer to the same GitHub
+/// instance: no domain matches anything (including github.com), an explicit public domain
+/// matches only "no enterprise host", otherwise the hosts must be equal.
+pub fn same_host(domain: Option<&str>, saved_domain: Option<&str>) -> bool {
+    match (domain.map(str::trim).filter(|d| !d.is_empty()), saved_domain) {
+        (None, None) | (Some(_), None) => true,
+        (Some(d), Some(h)) => normalize_domain(d).as_deref() == Some(h),
+        (None, Some(_)) => false,
+    }
+}
+
 /// Resolve a GitHub token for the configured host. Order: explicit config token,
 /// saved `re auth login` credentials, the `gh` CLI's token, `$GITHUB_TOKEN`.
 pub async fn resolve_token(cfg_token: &str, domain: Option<&str>) -> Result<String> {
@@ -273,12 +284,7 @@ pub async fn resolve_token(cfg_token: &str, domain: Option<&str>) -> Result<Stri
     if let Some(p) = auth_path() {
         if let Ok(Some(a)) = load_auth(&p) {
             // Only reuse saved creds when they match the configured host.
-            let same_host = match (domain, a.enterprise_domain.as_deref()) {
-                (None, None) | (Some(_), None) => true,
-                (Some(d), Some(h)) => normalize_domain(d).as_deref() == Some(h),
-                _ => false,
-            };
-            if same_host && !a.token.is_empty() {
+            if same_host(domain, a.enterprise_domain.as_deref()) && !a.token.is_empty() {
                 return Ok(a.token);
             }
         }
@@ -303,6 +309,61 @@ pub async fn resolve_token(cfg_token: &str, domain: Option<&str>) -> Result<Stri
         }
     }
     bail!("no GitHub token found — run `re auth login` (or set [copilot] token / $GITHUB_TOKEN)")
+}
+
+/// Everything re needs to talk to Copilot for one host: an access token and the API base that
+/// belongs to it.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    pub token: String,
+    pub api_base: String,
+}
+
+/// Resolve the token **and** endpoint together — the host matters to both, so they cannot be
+/// resolved independently. Host: `[copilot] enterprise_domain`, else the saved `re auth login`
+/// credential's host (without this fallback a GHE login would be ignored whenever the config key
+/// is empty and models would silently come from github.com instead). Token: explicit config →
+/// saved creds (host-checked) → `gh` CLI → `$GITHUB_TOKEN`. Endpoint: config override → the
+/// saved login's discovered endpoint → probe via `copilot_internal/user` → derived from the host.
+pub async fn connect(
+    cfg_token: &str,
+    cfg_domain: Option<&str>,
+    cfg_api_endpoint: Option<&str>,
+) -> Result<Connection> {
+    let saved = auth_path().and_then(|p| load_auth(&p).ok()).flatten();
+    let domain = normalize_domain(cfg_domain.unwrap_or("")).or_else(|| {
+        saved.as_ref().and_then(|a| a.enterprise_domain.clone())
+    });
+    // Token, tracking whether it came from the saved login: only then is its discovered
+    // endpoint (if any) guaranteed to belong to the same account.
+    let cfg_tok = cfg_token.trim();
+    let saved_usable = cfg_tok.is_empty()
+        && saved.as_ref().is_some_and(|a| {
+            !a.token.is_empty() && same_host(domain.as_deref(), a.enterprise_domain.as_deref())
+        });
+    let (token, saved_used) = if !cfg_tok.is_empty() {
+        (cfg_tok.to_string(), false)
+    } else if saved_usable {
+        let a = saved.as_ref().unwrap(); // checked above
+        (a.token.clone(), true)
+    } else {
+        (resolve_token(cfg_token, domain.as_deref()).await?, false)
+    };
+    let api_base = match cfg_api_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => ep.to_string(),
+        None => {
+            let from_login = saved_used
+                .then(|| saved.as_ref().and_then(|a| a.api_endpoint.clone()))
+                .flatten();
+            match from_login {
+                Some(ep) => ep,
+                None => detect_api_endpoint(&token, &github_api_base(domain.as_deref()))
+                    .await
+                    .unwrap_or_else(|| copilot_base_url(domain.as_deref())),
+            }
+        }
+    };
+    Ok(Connection { token, api_base })
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +628,25 @@ mod tests {
         );
         assert_eq!(github_api_base(None), "https://api.github.com");
         assert_eq!(github_api_base(Some("ghe.corp.io")), "https://ghe.corp.io/api/v3");
+    }
+
+    #[test]
+    fn saved_credentials_match_the_requested_host() {
+        // No host requested: anything matches (including a GHE-saved login).
+        assert!(same_host(None, None));
+        assert!(same_host(Some("github.com"), None));
+        // A GHE-saved login never matches a github.com (or unspecified-host) request: the token
+        // must not leak to a different instance. connect() resolves the host from the saved
+        // login first, so this only guards direct resolve_token callers.
+        assert!(!same_host(Some(""), Some("ghe.corp.io")));
+        assert!(!same_host(None, Some("aptv.ghe.com")));
+        assert!(!same_host(Some("github.com"), Some("aptv.ghe.com")));
+        // … but matches its own tenant (case- and URL-insensitive).
+        assert!(same_host(Some("APTV.GHE.com"), Some("aptv.ghe.com")));
+        assert!(same_host(
+            Some("https://aptv.ghe.com/"),
+            Some("aptv.ghe.com")
+        ));
     }
 
     #[test]
