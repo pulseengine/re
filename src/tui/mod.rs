@@ -1,5 +1,6 @@
 //! The interactive terminal UI: app state, startup, event loop and key handling.
 
+mod complete;
 mod format;
 mod render;
 pub mod theme;
@@ -345,6 +346,8 @@ pub struct App {
     pub fold_width: usize,
     pub history: Vec<Value>,
     pub input: Editor,
+    /// Tab-completion popup + workspace index for the input box.
+    pub completion: complete::Completion,
     pub generating: bool,
     pub cancel: Arc<AtomicBool>,
     pub agent_tx: UnboundedSender<AgentEvent>,
@@ -540,6 +543,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     };
     let mut app = App {
         cfg_path: cfg_path.clone(),
+        completion: complete::Completion::new(root.clone()),
         root,
         models,
         active_model,
@@ -807,6 +811,11 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             _ => {}
         }
     }
+    // Completion popup keys come first (see `Completion::key`): Esc closes it before it can
+    // cancel a turn, Up/Down move the highlight, Enter accepts only after the highlight moved.
+    if !ctrl && app.completion.key(k.code, &mut app.input) {
+        return Ok(Action::Continue);
+    }
     if k.code == KeyCode::Esc {
         if app.generating {
             app.cancel.store(true, Ordering::Relaxed);
@@ -825,9 +834,16 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         return Ok(Action::Continue);
     }
 
+    // Tab: accept the highlighted completion, or open one (completing at once when unambiguous).
+    if k.code == KeyCode::Tab && !ctrl {
+        app.completion.tab(&mut app.input);
+        return Ok(Action::Continue);
+    }
+
     // Ctrl+J: newline in the input.
     if ctrl && matches!(k.code, KeyCode::Char('j')) {
         app.input.insert_char('\n');
+        app.completion.refresh(&app.input, false);
         return Ok(Action::Continue);
     }
 
@@ -856,6 +872,11 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
 
     if let Some(c) = is_printable(&k) {
         app.input.insert_char(c);
+    }
+    // Any edit or caret move can open, update or close the popup. Up/Down are excluded: with no
+    // popup open they only move the caret across wrapped rows.
+    if !matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+        app.completion.refresh(&app.input, false);
     }
     Ok(Action::Continue)
 }
@@ -1251,6 +1272,7 @@ async fn send_turn(app: &mut App) {
             format!("screen cleared · {kept} messages still in context"),
         ));
         app.input = Editor::default();
+        app.completion.close();
         app.scroll = 0;
         app.at_bottom = true;
         app.status_msg = None;
@@ -1304,6 +1326,7 @@ async fn send_turn(app: &mut App) {
 
     app.transcript.push(Block::User(text.clone()));
     app.input = Editor::default();
+    app.completion.close();
     app.generating = true;
     app.cancel.store(false, Ordering::Relaxed);
     app.at_bottom = true;

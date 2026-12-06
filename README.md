@@ -52,6 +52,12 @@ the short id of the session being written to. A second `re` in the same director
 starts fresh rather than double-writing an open session; crashed instances are
 detected via pid locks and reclaimed automatically.
 
+Type `@` followed by part of a file name to mention a workspace file: a popup ranks matches
+(basename prefix, then substring, then fuzzy; `.gitignore` honoured) and `tab` inserts the
+path. `@src/` drills into a directory one level at a time. The mention stays plain text in
+your message — the model reads the file with its `read` tool. Paths containing spaces are not
+offered.
+
 The input box uses the full terminal width and word-wraps (long words hard-break), growing
 up to a third of the screen — the text you send is never modified, and `↑`/`↓` move by
 visual row, keeping their column, so the caret stays reachable on wrapped lines.
@@ -62,6 +68,7 @@ visual row, keeping their column, so the caret stays reachable on wrapped lines.
 | --- | --- |
 | `enter` | send message |
 | `/clear` | clear the screen (the conversation stays in context, like Linux's `clear`) |
+| `tab` | complete under the caret: `/command`, `@file` (opens as you type) or a `src/pa` path (press Tab). Tab accepts, `↑`/`↓`/`shift+tab` select, `esc` closes, `enter` accepts only after you moved the selection |
 | `ctrl+j` | insert a newline (long lines already wrap by themselves; use this for separate paragraphs / lists) |
 | `esc` | cancel generation while it is running |
 | `ctrl+d` | open the next file-edit diff (cycles through them) |

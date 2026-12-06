@@ -230,7 +230,7 @@ terminal width — long words hard-break, wide glyphs count their cells — and 
 `ui.sidebar`) lists models (⚡ = loaded/active) and tools (built-in + per-MCP-server
 counts). During generation the title bar shows a spinner; input is locked; `Esc` cancels.
 
-Keys: `Enter` send · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
+Keys: `Enter` send · `Tab` complete (`/cmd`, `@file`, bare `src/pa` paths) · `Ctrl+J` newline · arrows/`Home`/`End` caret · `d` diff viewer ·
 `s` settings · `m` models (Enter pins model, `a` back to auto) · `t` thinking level cycle
 (off → minimal → low → medium → high → xhigh; shown next to the active model in the
 sidebar, sent as top-level `reasoning_effort`) · `o` sessions picker ·
@@ -259,7 +259,12 @@ base64url decode, DDG `uddg` percent-decode, entity decoding, snippet ownership)
 enum (wire values match the server-supported set; ctrl+t cycle covers every level), session
 store (append vs. rewrite sync, torn-line tolerance, per-cwd listing order, lock
 reclamation of dead pids, id uniqueness) and transcript replay from persisted history
-(tool status/summary derivation, dangling-call marking). Input wrapping is a pure module
+(tool status/summary derivation, dangling-call marking). Tab completion is `tui/complete.rs`: context detection (slash at line start, `@token`,
+explicit-Tab path tokens), a capped/timed `ignore` walk of the workspace refreshed at most
+every 10 s when a session starts, ranking (drill-down for `a/b/c`, tiered fuzzy otherwise) and
+the popup state machine, all unit-tested without a terminal; `Completion::key` owns the
+popup's key routing so Esc/Up/Down/Enter fall through unchanged when no popup is open.
+Input wrapping is a pure module
 (`tui/wrap.rs`: row breaking, caret row, cell math) unit-tested directly, plus editor-level
 visual-row navigation and `TestBackend` render tests (word boundaries, caret in the spare
 column, wide glyphs, height caps).
