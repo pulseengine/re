@@ -2063,7 +2063,7 @@ mod tests {
     #[test]
     #[test]
     fn url_host_extracts_display_hosts() {
-        assert_eq!(url_host("https://aptv.ghe.com").as_deref(), Some("aptv.ghe.com"));
+        assert_eq!(url_host("https://acme.ghe.com").as_deref(), Some("acme.ghe.com"));
         assert_eq!(url_host("https://ghe.corp.io/some/path").as_deref(), Some("ghe.corp.io"));
         assert_eq!(url_host("http://localhost:1234/v1").as_deref(), Some("localhost"));
         assert_eq!(url_host(""), None);

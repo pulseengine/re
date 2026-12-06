@@ -901,7 +901,7 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
     )));
 
     // Border title names the provider so a GHE login is distinguishable from github.com:
-    // " models — aptv.ghe.com (GHE copilot) ", " models — github.com (copilot) ", or the
+    // " models — acme.ghe.com (GHE copilot) ", " models — github.com (copilot) ", or the
     // local server URL.
     f.render_widget(
         WBlock::default()
