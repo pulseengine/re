@@ -507,6 +507,10 @@ fn block_lines(b: &Block, theme: &Theme, collapse_thinking: bool) -> Vec<Line<'s
                 }
             }
         }
+        Block::Footer(text) => out.push(Line::from(Span::styled(
+            format!("  {text}"),
+            theme.muted_style().add_modifier(Modifier::DIM),
+        ))),
         Block::Note(kind, msg) => {
             let color = match kind {
                 NoteKind::Info => theme.info,
@@ -1561,6 +1565,14 @@ mod tests {
         let b = Block::Thinking { text: "one\ntwo\nthree".into() };
         assert_eq!(block_lines(&b, &t, true).len(), 1);
         assert_eq!(block_lines(&b, &t, false).len(), 4, "header + 3 lines");
+    }
+
+    #[test]
+    fn footer_renders_as_one_dim_left_aligned_line() {
+        let t = Theme::by_name("dark");
+        let lines = block_lines(&Block::Footer("1.8k in · 220 out".into()), &t, true);
+        assert_eq!(plain(&lines), ["  1.8k in · 220 out"]);
+        assert!(lines[0].alignment.is_none());
     }
 
     #[test]

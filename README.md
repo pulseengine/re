@@ -63,7 +63,8 @@ up to a third of the screen — the text you send is never modified, and `↑`/`
 visual row, keeping their column, so the caret stays reachable on wrapped lines.
 
 Tool calls render as a checklist row — `✓ read src/main.rs:10-40`, `✓ edit Cargo.toml  +3 −1`,
-`✗ bash cargo test` — instead of raw JSON. The sidebar hides below 90 columns (the title bar then
+`✗ bash cargo test` — instead of raw JSON. Each finished turn ends with a dim footer — `1.8k in · 220 out · 41 tok/s · 3.2s` — that stays
+in the transcript (the figures the server didn't report are left out). The sidebar hides below 90 columns (the title bar then
 shows `ctx N%`), and the status bar drops its lowest-priority hints instead of clipping.
 
 ## Keymap

@@ -345,6 +345,8 @@ pub enum Block {
         diff_stats: Option<(usize, usize)>,
     },
     Note(NoteKind, String),
+    /// Dim per-turn stats line under a finished reply (`1.8k in · 220 out · 41 tok/s · 3.2s`).
+    Footer(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -461,6 +463,8 @@ pub struct App {
     pub last_ctrl_c: Option<Instant>,
     /// alt+t: show every thinking block in full instead of a one-line summary.
     pub thinking_expanded: bool,
+    /// `turn_start` carried to the Finished handler so the footer can show wall time.
+    pub turn_start_for_footer: Option<Instant>,
     /// Transcript row at the top of the viewport, as last drawn.
     pub view_top: usize,
     /// Tab-completion popup + workspace index for the input box.
@@ -685,6 +689,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         prompt_history: history::History::load(history::History::default_path()),
         last_ctrl_c: None,
         thinking_expanded: false,
+        turn_start_for_footer: None,
         view_top: 0,
         generating: false,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -1689,6 +1694,35 @@ async fn send_turn(app: &mut App) {
 // Agent events → transcript
 // ---------------------------------------------------------------------------
 
+/// Below this much streaming time a tokens/sec figure is noise (batched or cached replies).
+const MIN_RATE_SECS: f64 = 0.05;
+
+/// Compact token count: `950`, `3.2k`, `16k`.
+fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.0}k", n as f64 / 1_000.0),
+    }
+}
+
+/// Text of the per-turn footer, or `None` when there is nothing worth showing (a failed or
+/// cancelled turn with no usage). Parts appear only when known.
+fn turn_footer(usage: Option<(u64, u64)>, rate: Option<u64>, secs: Option<f64>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((prompt, completion)) = usage {
+        parts.push(format!("{} in", short_count(prompt)));
+        parts.push(format!("{} out", short_count(completion)));
+    }
+    if let Some(r) = rate {
+        parts.push(format!("{r} tok/s"));
+    }
+    if let Some(s) = secs.filter(|s| *s >= 0.1 && !parts.is_empty()) {
+        parts.push(if s < 10.0 { format!("{s:.1}s") } else { format!("{s:.0}s") });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn diff_counts(diff_text: &str) -> (usize, usize) {
     let mut add = 0;
     let mut del = 0;
@@ -1791,26 +1825,20 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
             // badly underreported generation speed (thinking + tools in the denominator)
             // and remains only as a fallback when no timing came back.
             let rate = timing.and_then(|(tokens, secs)| {
-                (secs > 0.0 && tokens > 0).then(|| (tokens as f64 / secs).round() as u64)
+                (secs >= MIN_RATE_SECS && tokens > 0).then(|| (tokens as f64 / secs).round() as u64)
             });
             let rate = rate.or_else(|| app.turn_start.and_then(|t0| {
                 let secs = t0.elapsed().as_secs_f64();
-                (secs > 0.0 && app.tokens_this_turn > 0)
+                (secs >= MIN_RATE_SECS && app.tokens_this_turn > 0)
                     .then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
             }));
             app.generating = false;
             // The last thinking block folds now that it's no longer live: heights changed.
             app.measure_width = 0;
-            app.turn_start = None;
-            let mut parts: Vec<String> = Vec::new();
-            if let Some((prompt, completion)) = usage {
-                parts.push(format!("tokens: {prompt} in / {completion} out"));
-            }
-            if let Some(r) = rate {
-                parts.push(format!("{r} tok/s"));
-            }
-            if !parts.is_empty() {
-                app.status_msg = Some((parts.join(" · "), MsgKind::Info));
+            app.turn_start_for_footer = app.turn_start.take();
+            let elapsed = app.turn_start_for_footer.take().map(|t| t.elapsed().as_secs_f64());
+            if let Some(text) = turn_footer(usage, rate, elapsed) {
+                app.transcript.push(Block::Footer(text));
             }
 
             // ---- context accounting + auto-compaction --------------------------
@@ -2336,6 +2364,19 @@ mod tests {
             false,
             &[json!({ "role": "user", "content": "hi" })]
         ));
+    }
+
+    #[test]
+    fn turn_footer_shows_only_what_is_known() {
+        assert_eq!(
+            turn_footer(Some((1800, 220)), Some(41), Some(3.24)).as_deref(),
+            Some("1.8k in · 220 out · 41 tok/s · 3.2s")
+        );
+        assert_eq!(turn_footer(Some((16_384, 5)), None, Some(42.0)).as_deref(), Some("16k in · 5 out · 42s"));
+        assert_eq!(turn_footer(None, Some(30), None).as_deref(), Some("30 tok/s"));
+        assert_eq!(turn_footer(None, None, Some(5.0)), None, "time alone is noise");
+        assert_eq!(turn_footer(None, None, None), None);
+        assert_eq!(turn_footer(Some((9, 1)), None, Some(0.02)).as_deref(), Some("9 in · 1 out"));
     }
 
     #[test]
