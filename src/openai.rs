@@ -174,6 +174,21 @@ impl AssistantTurn {
                 if let Some(n) = name.as_deref().filter(|n| !n.is_empty()) {
                     t.name.push_str(n);
                 }
+                // Some providers (GitHub Copilot, several models) stream tool calls with no
+                // `id` field at all. Once the part is known to be a real call (it has a name)
+                // but still carries no id — after this delta's own id was applied — give it a
+                // synthetic one, so every consumer (execution, history echo, persistence)
+                // sees stable, pairable ids. Providers that send ids never hit this branch.
+                if t.id.is_empty() && !t.name.is_empty() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static SEQ: AtomicU64 = AtomicU64::new(0);
+                    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    t.id = format!("call_{nanos:x}{n:x}");
+                }
                 t.arguments.push_str(arguments);
             }
             ChunkEvent::Done {
@@ -190,28 +205,15 @@ impl AssistantTurn {
 
     /// Tool calls with a name — the ones worth executing and echoing back. Placeholder
     /// parts (finish_reason said `tool_calls` but no delta ever arrived) are excluded so we
-    /// never send an empty call or show a phantom failed tool row. Parts the provider
-    /// streamed without an id (GitHub Copilot omits it on some models) get a synthetic one
-    /// here, once, so the echoed assistant message and the `tool_call_id` results pair up —
-    /// strict servers reject unmatched ids and every tool in the turn would fail.
-    pub fn real_tool_calls(&mut self) -> Vec<&ToolCallPart> {
-        for t in &mut self.tool_calls {
-            if !t.name.is_empty() && t.id.is_empty() {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static SEQ: AtomicU64 = AtomicU64::new(0);
-                let n = SEQ.fetch_add(1, Ordering::Relaxed);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                t.id = format!("call_{nanos:x}{n:x}");
-            }
-        }
+    /// never send an empty call or show a phantom failed tool row. Ids are guaranteed by
+    /// `apply()` (synthetic when the provider omits them), so echoed calls and `tool_call_id`
+    /// results always pair up — strict servers reject unmatched ids.
+    pub fn real_tool_calls(&self) -> Vec<&ToolCallPart> {
         self.tool_calls.iter().filter(|t| !t.name.is_empty()).collect()
     }
 
     /// `true` when the server asked us to run tools.
-    pub fn wants_tools(&mut self) -> bool {
+    pub fn wants_tools(&self) -> bool {
         !self.real_tool_calls().is_empty()
             || self.finish_reason.as_deref() == Some("tool_calls")
     }
@@ -600,7 +602,6 @@ mod tests {
         ]);
         assert_eq!(turn.content, "Hello");
         assert_eq!(turn.finish_reason.as_deref(), Some("stop"));
-        let mut turn = turn;
         assert!(!turn.wants_tools());
     }
 
@@ -632,7 +633,6 @@ mod tests {
         assert_eq!(args["path"], "a.rs");
         assert_eq!(turn.tool_calls[1].id, "call_b");
         assert_eq!(turn.tool_calls[1].name, "edit");
-        let mut turn = turn;
         assert!(turn.wants_tools());
         assert_eq!(turn.usage, Some((10, 5)));
     }
@@ -648,23 +648,38 @@ mod tests {
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
         ]);
         assert!(turn.wants_tools());
-        let first_id = {
-            let calls = turn.real_tool_calls();
-            assert_eq!(calls.len(), 1);
-            assert!(!calls[0].id.is_empty(), "synthetic id assigned");
-            assert!(calls[0].id.starts_with("call_"));
-            calls[0].id.clone()
-        };
-        // A second call through real_tool_calls keeps the same id (assignment is once).
+        // Synthetic id assigned during apply() itself — stable across any number of reads.
+        let calls = turn.real_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].id.is_empty(), "synthetic id assigned");
+        assert!(calls[0].id.starts_with("call_"));
+        let first_id = calls[0].id.clone();
         let again = turn.real_tool_calls();
         assert_eq!(again[0].id, first_id);
 
-        // Providers that DO send ids keep them untouched.
-        let mut t2 = feed(&[
+        // Providers that DO send ids keep them untouched (first delta carries the id).
+        let t2 = feed(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"name":"read","arguments":""}}]},"index":0}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
         ]);
         assert_eq!(t2.real_tool_calls()[0].id, "call_real");
+
+        // Same-delta id+name (Copilot sends these together on some models): the real id wins,
+        // no synthetic prefix.
+        let t5 = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_together","function":{"name":"read","arguments":""}}]},"index":0}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        assert_eq!(t5.real_tool_calls()[0].id, "call_together");
+
+        // A part whose id arrives AFTER the name got a synthetic one; a late real id appends
+        // (documented: non-empty and stable either way).
+        let mut t4 = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]},"index":0}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late_id"}]}}]}"#,
+        ]);
+        let id4 = t4.real_tool_calls()[0].id.clone();
+        assert!(id4.ends_with("late_id"), "late real id appended: {id4}");
 
         // Placeholder parts (no name) are never executed or echoed.
         let mut t3 = AssistantTurn::default();

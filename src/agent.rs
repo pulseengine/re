@@ -206,7 +206,7 @@ impl Agent {
                 // model can finish what it started; in-flight tool-call fragments are
                 // dropped (their JSON may be incomplete).
                 if !turn.content.is_empty() || !turn.reasoning.is_empty() {
-                    history.push(assistant_msg(&mut turn, false));
+                    history.push(assistant_msg(&turn, false));
                 }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                 return Ok((history, last_usage, None));
@@ -215,7 +215,7 @@ impl Agent {
             last_usage = turn.usage.or(last_usage);
 
             // ---- branch: tools or final text ----------------------------------
-            if turn.wants_tools() { // mutates: fills synthetic ids on id-less providers
+            if turn.wants_tools() {
                 // Record the assistant message with its tool calls; reasoning is attached
                 // and carried forward for the next step (DeepSeek requires it back). Only
                 // named calls are echoed — placeholder parts would break strict servers.
@@ -286,7 +286,7 @@ impl Agent {
             }
 
             // ---- final text ----------------------------------------------------
-            history.push(assistant_msg(&mut turn, false));
+            history.push(assistant_msg(&turn, false));
             let timing = (decode_ns > 0 && gen_tokens > 0)
                 .then(|| (gen_tokens, decode_ns as f64 / 1e9));
             return Ok((history, last_usage, timing));
@@ -449,7 +449,7 @@ pub fn estimate_history_tokens(history: &[Value]) -> u64 {
 /// Build an assistant history entry, attaching `reasoning_content` when the model streamed
 /// reasoning (required back by DeepSeek-style servers on tool-carrying requests; harmless —
 /// ignored — for others). `with_tools` adds the accumulated tool calls.
-fn assistant_msg(turn: &mut AssistantTurn, with_tools: bool) -> Value {
+fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
     if with_tools {
         let calls_json: Vec<Value> = {
             let calls = turn.real_tool_calls();
