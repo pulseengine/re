@@ -61,6 +61,7 @@ visual row so the caret stays reachable on wrapped lines.
 | key | action |
 | --- | --- |
 | `enter` | send message |
+| `/clear` | clear the screen (the conversation stays in context, like Linux's `clear`) |
 | `ctrl+j` | newline in the input (multi-line messages) |
 | `esc` | cancel generation while it is running |
 | `ctrl+d` | open the next file-edit diff (cycles through them) |

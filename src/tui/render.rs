@@ -976,8 +976,9 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 17] = [
+    let rows: [(&str, &str); 18] = [
         ("enter", "send message"),
+        ("/clear", "clear the screen (conversation stays in context)"),
         ("ctrl+j", "newline in input"),
         ("esc", "cancel generation (while running)"),
         ("ctrl+d", "open next file-edit diff"),

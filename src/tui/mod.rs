@@ -1106,6 +1106,23 @@ async fn send_turn(app: &mut App) {
     if text.is_empty() || app.generating {
         return;
     }
+
+    // Slash commands (like Linux's `clear`): /clear wipes the visible transcript.
+    // The conversation itself stays intact — history and the session file are untouched,
+    // so the model still sees everything from previous turns.
+    if text == "/clear" {
+        let kept = app.history.len();
+        app.transcript.clear();
+        app.transcript.push(Block::Note(
+            NoteKind::Info,
+            format!("screen cleared · {kept} messages still in context"),
+        ));
+        app.input = Editor::default();
+        app.scroll = 0;
+        app.at_bottom = true;
+        app.status_msg = None;
+        return;
+    }
     if app.compact_pending {
         app.status_msg = Some((
             "auto-compacting context — one moment…".into(),
