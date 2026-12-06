@@ -284,28 +284,21 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         let short: String = s.meta.id.chars().take(8).collect();
         spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
-    // Context meter (top-right): full bar when there is room, percent-only otherwise.
-    let meter = ctx_meter(app, theme, width as usize);
-    let meter_w: usize = meter.iter().map(|s| s.content.chars().count()).sum();
-
+    // Right edge: the spinner while a turn runs. (The context meter lives in the
+    // sidebar's CONTEXT section — one bar, not two.)
     let right = if app.generating {
         format!("{} ", SPINNER[app.frame_count % SPINNER.len()])
     } else {
         String::new()
     };
     let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let used = left_w + meter_w + right.chars().count();
-    let pad = (width as usize).saturating_sub(used);
+    let pad = (width as usize).saturating_sub(left_w + right.chars().count());
     spans.push(Span::raw(" ".repeat(pad)));
-    spans.extend(meter);
     if !right.is_empty() {
         spans.push(Span::styled(right, theme.base().fg(theme.warning)));
     }
     spans
 }
-
-/// Width of the block bar in the ctx meter (cells).
-pub const CTX_BAR_W: usize = 16;
 
 /// Current context occupancy estimate for display: the last turn boundary's figure plus a
 /// live approximation (streamed tokens) while a turn runs, so the marker moves.
@@ -346,67 +339,6 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// `ctx [████████░░░░│░░░░] 52%` — fill color tracks proximity to the compaction
-/// threshold (accent → warning as it approaches, error past 100%); the `│` marker is
-/// bold warning so it stays visible under the fill. Degraded to a bare percent on narrow
-/// terminals; empty when there is no budget.
-fn ctx_meter(app: &App, theme: &Theme, width: usize) -> Vec<Span<'static>> {
-    let budget = super::context_budget(app);
-    if budget == 0 {
-        return vec![];
-    }
-    let thr = app.cfg.context.threshold.clamp(0.05, 1.0) as f64;
-    let used = ctx_used(app);
-    let frac = used as f64 / budget as f64;
-    let pct = (frac * 100.0).round() as u64;
-
-    // Narrow terminals: percent only, and nothing at all when even that does not fit.
-    if width < left_title_width(app) + 12 {
-        return vec![];
-    }
-    if width < left_title_width(app) + CTX_BAR_W + 12 {
-        let color = ctx_zone_color(frac, thr, theme);
-        return vec![Span::styled(format!("ctx {pct}%"), theme.base().fg(color))];
-    }
-
-    let fill_color = ctx_zone_color(frac, thr, theme);
-    let cells: Vec<char> = ctx_bar_cells(frac, thr, CTX_BAR_W).chars().collect();
-    let mut spans = vec![Span::styled("ctx [", theme.muted_style())];
-    // Group runs of identical cells so the marker keeps its own style.
-    let mut run: Vec<char> = Vec::new();
-    let flush = |run: &mut Vec<char>, spans: &mut Vec<Span<'static>>| {
-        if run.is_empty() {
-            return;
-        }
-        let s: String = run.drain(..).collect();
-        let style = match s.chars().next().unwrap_or(' ') {
-            '█' => theme.base().fg(fill_color),
-            _ => theme.muted_style(), // '░'
-        };
-        spans.push(Span::styled(s, style));
-    };
-    for ch in cells {
-        if ch == '│' {
-            flush(&mut run, &mut spans);
-            spans.push(Span::styled(
-                "│".to_string(),
-                theme.base().fg(theme.warning).add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            run.push(ch);
-        }
-    }
-    flush(&mut run, &mut spans);
-    let pct_style = if pct >= 100 {
-        theme.base().fg(theme.error).add_modifier(Modifier::BOLD)
-    } else {
-        theme.base().fg(fill_color)
-    };
-    spans.push(Span::styled("]", theme.muted_style()));
-    spans.push(Span::styled(format!(" {pct}%"), pct_style));
-    spans
-}
-
 /// Color zone for the fill: error past 100%, warning within 15 points of the threshold,
 /// accent otherwise.
 fn ctx_zone_color(frac: f64, thr: f64, theme: &Theme) -> ratatui::style::Color {
@@ -417,19 +349,6 @@ fn ctx_zone_color(frac: f64, thr: f64, theme: &Theme) -> ratatui::style::Color {
     } else {
         theme.accent
     }
-}
-
-/// Character width of the title's left-hand content (used for narrow-terminal guards).
-fn left_title_width(app: &App) -> usize {
-    let mut w = " re".chars().count() + 2;
-    match &app.active_model {
-        Some(m) => w += m.chars().count(),
-        None => w += "no model".chars().count(),
-    }
-    if app.session.is_some() {
-        w += 2 + 8; // "  s:" + short id
-    }
-    w
 }
 
 /// Extracts the file path from a tool args preview (`{"path": "...", ...}`,
@@ -642,7 +561,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             Span::styled(dot, style),
         ]));
     }
-    // Context occupancy: the same meter as the title bar plus exact token counts.
+    // Context occupancy: block bar with threshold marker plus exact token counts.
     let budget = super::context_budget(app);
     if budget > 0 {
         out.push(Line::default());
@@ -1097,7 +1016,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ),
         (
             "context meter",
-            "top-right bar: tokens vs model.max_tokens; │ = auto-compact threshold ([context] in config.toml)",
+            "sidebar CONTEXT section: tokens vs model.max_tokens; │ = auto-compact threshold ([context] in config.toml)",
         ),
     ];
     let mut lines = vec![Line::default()];

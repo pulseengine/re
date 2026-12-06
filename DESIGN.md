@@ -188,10 +188,10 @@ the next start resumes the most recent session for that cwd (unless `--new` or
 
 ## Context meter & auto-compaction
 
-The title bar carries a context meter (`ctx [████████░░░░│░░░░] 52%`): fill = estimated
-session token usage vs `[model].max_tokens`, `│` = the `[context].threshold` marker, color
-zones accent → warning (approaching) → error (>100%). The sidebar repeats it with exact
-token counts; during a turn the estimate moves live with streamed tokens.
+The sidebar's CONTEXT section carries the context meter (block bar + exact counts, e.g.
+`8.2k / 131k tok · auto@75%`): fill = estimated session token usage vs `[model].max_tokens`,
+`│` = the `[context].threshold` marker, color zones accent → warning (approaching) →
+error (>100%). During a turn the estimate moves live with streamed tokens.
 
 Occupancy is the server-reported `usage.prompt_tokens + completion_tokens` at the last
 turn boundary when available, otherwise a chars/4 estimator (`agent::estimate_history_tokens`)

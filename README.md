@@ -165,7 +165,7 @@ auto_resume = true   # resume this directory's most recent session on start
 auto_compact = true  # summarize older history automatically when the estimated
                      # context reaches threshold × model.max_tokens at a turn boundary
 threshold = 0.75     # fraction (0..1] that triggers compaction; shown as the │
-                     # marker on the ctx meter in the title bar and sidebar
+                     # marker on the ctx meter in the sidebar's CONTEXT section
 
 [ui]
 theme = "dark"     # dark | light
@@ -174,11 +174,11 @@ sidebar = true     # models + tools sidebar in the main view
 
 ### Context meter & auto-compaction
 
-The title bar shows a context meter — `ctx [████████░░░░│░░░░] 52%` — where the fill is
-the estimated session token usage against `model.max_tokens`, the `│` marks the
-compaction threshold, and the color warms from accent → warning as the threshold
-approaches (error past 100%). The sidebar's CONTEXT section repeats the bar with exact
-token counts. During a turn the meter moves live with the streamed tokens.
+The sidebar's CONTEXT section shows a context meter — `░░░░░░░│░░░░` with exact token
+counts (`8.2k / 131k tok · auto@75%`) — where the fill is the estimated session token
+usage against `model.max_tokens`, the `│` marks the compaction threshold, and the color
+warms from accent → warning as the threshold approaches (error past 100%). During a turn
+the meter moves live with the streamed tokens.
 
 When usage reaches `threshold × model.max_tokens` at the end of a turn, `re`
 automatically asks the model to summarize the older conversation and keeps a compact
