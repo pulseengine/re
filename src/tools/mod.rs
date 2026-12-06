@@ -298,6 +298,12 @@ impl Registry {
     /// fingerprint matches real browsers more closely than an embedded client; SERP providers
     /// challenge non-browser fingerprints (some answer 202 with a JS page instead of results).
     async fn run_web_fetch(&self, args: &Value) -> ToolOutcome {
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            if args.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
+                return ToolOutcome::err("give exactly one of `url` or `query`, not both");
+            }
+            return self.fetch_page(url.trim()).await;
+        }
         let query = match arg_str(args, "query") {
             Ok(q) => q.to_string(),
             Err(e) => return ToolOutcome::err(format!("{e:#}")),
@@ -359,6 +365,74 @@ impl Registry {
             "web search unavailable ({}) — retry later",
             blocked.join("; ")
         ))
+    }
+
+    /// Fetch one page and return readable text. Guards: http(s) only; every hop (including
+    /// redirects, followed manually, max 5) must resolve to public addresses only, and curl is
+    /// pinned to the vetted IP with `--resolve` so DNS can't change between check and use.
+    async fn fetch_page(&self, start: &str) -> ToolOutcome {
+        let mut url = start.to_string();
+        for _hop in 0..=5 {
+            let (host, port) = match split_http_url(&url) {
+                Ok(hp) => hp,
+                Err(e) => return ToolOutcome::err(e),
+            };
+            let addrs: Vec<std::net::IpAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
+                Ok(it) => it.map(|a| a.ip()).collect(),
+                Err(e) => return ToolOutcome::err(format!("cannot resolve {host}: {e}")),
+            };
+            if addrs.is_empty() {
+                return ToolOutcome::err(format!("cannot resolve {host}"));
+            }
+            if let Some(bad) = addrs.iter().find(|ip| !is_public_ip(ip)) {
+                return ToolOutcome::err(format!(
+                    "refusing to fetch {host}: resolves to non-public address {bad}"
+                ));
+            }
+            let pin = format!("{host}:{port}:{}", addrs[0]);
+            let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
+            let fut = tokio::process::Command::new("curl")
+                .args([
+                    "-sS", "--max-time", &max_time, "--max-filesize", "5000000",
+                    "--proto", "=http,https", "--resolve", &pin, "-A", WEB_FETCH_UA,
+                    "-w", "\n%{http_code}\n%{redirect_url}\n%{content_type}", &url,
+                ])
+                .kill_on_drop(true)
+                .output();
+            let out = match tokio::time::timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS), fut).await {
+                Err(_) => return ToolOutcome::err(format!("fetch timed out after {max_time}s")),
+                Ok(Err(e)) => return ToolOutcome::err(format!("failed to run curl: {e}")),
+                Ok(Ok(o)) => o,
+            };
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return ToolOutcome::err(format!("curl exit {}: {}", out.status.code().unwrap_or(-1), collapse_ws(stderr.trim())));
+            }
+            let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut tail = raw.rsplitn(4, '\n');
+            let ctype = tail.next().unwrap_or("").to_string();
+            let redirect = tail.next().unwrap_or("").to_string();
+            let code: u32 = tail.next().unwrap_or("").trim().parse().unwrap_or(0);
+            let body = tail.next().unwrap_or("").to_string();
+            if (300..400).contains(&code) && !redirect.is_empty() {
+                url = redirect;
+                continue;
+            }
+            if !(200..=299).contains(&code) {
+                return ToolOutcome::err(format!("HTTP {code} fetching {url}"));
+            }
+            let is_html = ctype.to_ascii_lowercase().contains("html")
+                || body.trim_start().get(..15).is_some_and(|h| h.to_ascii_lowercase().starts_with("<!doctype html") || h.to_ascii_lowercase().starts_with("<html"));
+            let text = if is_html { html_to_text(&body) } else { body };
+            return ToolOutcome {
+                ok: true,
+                output: cap(&format!("{url}\n\n{text}")),
+                diff: None,
+                summary: format!("web_fetch: {url}"),
+                lsp_before: None,
+            };
+        }
+        ToolOutcome::err("too many redirects (max 5)")
     }
 
     /// GET a URL with curl and return the body. `-w` appends the status code as the last line;
@@ -646,14 +720,14 @@ fn builtin_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Search the web (Bing/DuckDuckGo via curl, no API key) and return top results as numbered title/url/snippet lines. Use for current events, library docs, or anything not in the workspace. Snippets only — use bash curl to fetch a full page when needed.".into(),
+            description: "Fetch a web page or search the web. Pass `url` (http/https) to download a page and get its readable text (HTML stripped; local/private addresses refused). Pass `query` instead to search (Bing/DuckDuckGo, no API key) and get numbered title/url/snippet lines. Give exactly one of the two.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query."},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_FETCH_MAX_RESULTS_CAP}
+                    "url": {"type": "string", "description": "Page to fetch (http:// or https://). Use this to read a specific page."},
+                    "query": {"type": "string", "description": "Search query (use instead of url)."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_FETCH_MAX_RESULTS_CAP, "description": "Search only: number of results."}
                 },
-                "required": ["query"],
                 "additionalProperties": false
             }),
         },
@@ -1167,6 +1241,97 @@ fn strip_tags(s: &str) -> String {
 }
 
 /// Collapse runs of whitespace (newlines/indentation from the HTML source).
+/// Parse `http(s)://host[:port]/...` → (host, port). Rejects other schemes and userinfo.
+fn split_http_url(url: &str) -> Result<(String, u16), String> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err("only http:// and https:// URLs are supported".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid URL (empty host or userinfo not allowed)".into());
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6.split_once(']').ok_or("invalid IPv6 host")?;
+        (h.to_string(), after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port))
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p.parse().map_err(|_| "invalid port".to_string())?)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    Ok((host, port))
+}
+
+/// True only for globally routable addresses (no loopback/private/link-local/CGNAT/ULA).
+fn is_public_ip(ip: &std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified()
+                || v.is_broadcast() || v.is_multicast() || (o[0] == 100 && (64..128).contains(&o[1])) || o[0] == 0)
+        }
+        IpAddr::V6(v) => {
+            if let Some(m) = v.to_ipv4_mapped() {
+                return is_public_ip(&IpAddr::V4(m));
+            }
+            let seg0 = v.segments()[0];
+            !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Crude HTML → text: drop script/style/noscript blocks and tags, decode entities, keep line
+/// breaks at block boundaries, collapse whitespace. Title (if any) is put first.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let title = lower.find("<title").and_then(|a| {
+        let gt = lower[a..].find('>')? + a + 1;
+        let end = lower[gt..].find("</title")? + gt;
+        Some(collapse_ws(&decode_entities(&html[gt..end])))
+    });
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    let b = html.as_bytes();
+    while i < b.len() {
+        if b[i] == b'<' {
+            let rest = &lower[i..];
+            let skip_to = ["script", "style", "noscript", "svg"].iter().find_map(|t| {
+                rest.strip_prefix('<').filter(|r| r.starts_with(t)).and_then(|_| rest.find(&format!("</{t}")))
+            });
+            if let Some(e) = skip_to {
+                i += e;
+            }
+            let Some(close) = html[i..].find('>') else { break };
+            let tag = &lower[i + 1..i + close];
+            if ["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "/p", "/div", "/li", "/tr", "/h1", "/h2", "/h3", "section", "article"]
+                .iter().any(|t| tag.split([' ', '/']).find(|x| !x.is_empty()).is_some_and(|n| *t == n || *t == tag.trim_end_matches('/')))
+            {
+                out.push('\n');
+            }
+            i += close + 1;
+        } else {
+            let next = html[i..].find('<').map_or(html.len(), |n| i + n);
+            out.push_str(&html[i..next]);
+            i = next;
+        }
+    }
+    let body: String = decode_entities(&out)
+        .lines()
+        .map(collapse_ws)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    match title {
+        Some(t) if !t.is_empty() => format!("Title: {t}\n\n{body}"),
+        _ => body,
+    }
+}
+
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1491,6 +1656,44 @@ mod tests {
         let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
         let o = reg.run("web_fetch", &json!({"query":"  "})).await;
         assert!(!o.ok && o.output.contains("empty"), "{}", o.output);
+    }
+
+    #[test]
+    fn url_split_and_public_ip_rules() {
+        assert_eq!(split_http_url("https://example.com/a?b").unwrap(), ("example.com".into(), 443));
+        assert_eq!(split_http_url("http://h:8080/x").unwrap(), ("h".into(), 8080));
+        assert_eq!(split_http_url("http://[::1]:9/x").unwrap(), ("::1".into(), 9));
+        assert!(split_http_url("file:///etc/passwd").is_err());
+        assert!(split_http_url("http://user@host/").is_err());
+        for bad in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"] {
+            assert!(!is_public_ip(&bad.parse().unwrap()), "{bad} must be refused");
+        }
+        for ok in ["93.184.216.34", "8.8.8.8", "2606:4700::1111"] {
+            assert!(is_public_ip(&ok.parse().unwrap()), "{ok} is public");
+        }
+    }
+
+    #[test]
+    fn html_to_text_strips_markup() {
+        let h = "<html><head><title>Hi &amp; bye</title><style>p{x:y}</style></head><body><h1>Head</h1><script>var a=1<2;</script><p>one <b>two</b></p><p>three</p></body></html>";
+        let t = html_to_text(h);
+        assert!(t.starts_with("Title: Hi & bye"), "{t}");
+        assert!(t.contains("Head\none two\nthree"), "{t}");
+        assert!(!t.contains("var a") && !t.contains("p{x"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_url_refuses_local_and_both_args() {
+        let dir = tmpdir("wsu");
+        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
+        let o = reg.run("web_fetch", &json!({"url":"http://127.0.0.1:1/"})).await;
+        assert!(!o.ok && o.output.contains("non-public"), "{}", o.output);
+        let o = reg.run("web_fetch", &json!({"url":"http://localhost/"})).await;
+        assert!(!o.ok && o.output.contains("non-public"), "{}", o.output);
+        let o = reg.run("web_fetch", &json!({"url":"ftp://x/"})).await;
+        assert!(!o.ok && o.output.contains("only http"), "{}", o.output);
+        let o = reg.run("web_fetch", &json!({"url":"https://a.com","query":"x"})).await;
+        assert!(!o.ok && o.output.contains("exactly one"), "{}", o.output);
     }
 
     #[test]
