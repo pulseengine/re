@@ -139,6 +139,8 @@ Servers only start when a matching file actually changes — an unrelated worksp
 pays the startup cost. v1 is diagnostics-only (no hover/definition yet); LSP failures are
 logged and never affect tool calls.
 
+![LSP section in the sidebar](assets/lsp-sidebar.png)
+
 ## MCP servers
 
 Configured MCP servers become model-callable tools named
