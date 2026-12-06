@@ -301,6 +301,14 @@ pub struct DiffState {
 #[derive(Debug, Default)]
 pub struct ModelState {
     pub sel: usize,
+    /// Provider header shown at the top of the overlay: "github.com" or the GHE host.
+    pub provider: String,
+}
+
+impl ModelState {
+    fn new(provider: impl Into<String>) -> Self {
+        Self { sel: 0, provider: provider.into() }
+    }
 }
 
 /// Session picker state; `list` is a snapshot taken when the view opened.
@@ -774,7 +782,26 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     if ctrl {
         match k.code {
             KeyCode::Char('s') => open_settings(app),
-            KeyCode::Char('l') => app.view = View::Models(ModelState::default()),
+            KeyCode::Char('l') => {
+                // Label the overlay with where these models come from: GHE tenant when a
+                // Copilot context is active (its domain if known, else the API endpoint host),
+                // github.com for plain Copilot, otherwise the local server URL.
+                let provider = match &app.copilot_ctx {
+                    Some((api_base, _)) => {
+                        let host = copilot::normalize_domain(&app.cfg.copilot.enterprise_domain)
+                            .or_else(|| url_host(api_base));
+                        match host {
+                            Some(h) if h.ends_with("github.com") || h == "github.com" => {
+                                "github.com (copilot)".to_string()
+                            }
+                            Some(h) => format!("{h} (GHE copilot)"),
+                            None => "copilot".to_string(),
+                        }
+                    }
+                    None => app.cfg.server.url.clone(),
+                };
+                app.view = View::Models(ModelState::new(provider));
+            }
             KeyCode::Char('o') => open_sessions(app),
             KeyCode::Char('d') => open_next_diff(app),
             KeyCode::Char('h') => app.view = View::Help,
@@ -1790,6 +1817,13 @@ fn diff_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
 // Models view keys
 // ---------------------------------------------------------------------------
 
+/// Best-effort host extraction for display labels ("https://ghe.corp.io/x" → "ghe.corp.io").
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', ':']).next()?.trim();
+    if host.is_empty() { None } else { Some(host.to_string()) }
+}
+
 async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
     let no_ctrl = !k.modifiers.contains(KeyModifiers::CONTROL);
     match k.code {
@@ -2027,6 +2061,14 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn url_host_extracts_display_hosts() {
+        assert_eq!(url_host("https://aptv.ghe.com").as_deref(), Some("aptv.ghe.com"));
+        assert_eq!(url_host("https://ghe.corp.io/some/path").as_deref(), Some("ghe.corp.io"));
+        assert_eq!(url_host("http://localhost:1234/v1").as_deref(), Some("localhost"));
+        assert_eq!(url_host(""), None);
+    }
+
     fn replay_ignores_unknown_roles() {
         let h = vec![json!({ "role": "system", "content": "x" })];
         assert!(replay_history(&h).is_empty());

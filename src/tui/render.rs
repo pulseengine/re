@@ -900,11 +900,14 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
         theme.muted_style(),
     )));
 
+    // Border title names the provider so a GHE login is distinguishable from github.com:
+    // " models — aptv.ghe.com (GHE copilot) ", " models — github.com (copilot) ", or the
+    // local server URL.
     f.render_widget(
         WBlock::default()
             .borders(Borders::ALL)
             .border_style(theme.border_style())
-            .title(" models ")
+            .title(format!(" models — {} ", st.provider))
             .style(theme.base()),
         area,
     );
