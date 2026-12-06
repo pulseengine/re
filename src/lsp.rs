@@ -25,6 +25,10 @@ use crate::config::LspConfig;
 /// How long to wait for a server's `initialize` response.
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long to wait for one `textDocument/diagnostic` pull (analysis can be slow on first
+/// pass over a large crate; the UI keeps its previous counts until this resolves).
+const PULL_TIMEOUT: Duration = Duration::from_secs(30);
+
 // ---------------------------------------------------------------------------
 // Built-in language → command table (first match wins)
 // ---------------------------------------------------------------------------
@@ -123,6 +127,10 @@ struct Inner {
     /// the sidebar shows changed — diagnostics published, server died — so the TUI refreshes
     /// immediately instead of waiting for its poll tick.
     ui_subs: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<()>>>>,
+    /// Server capabilities from the `initialize` result. rust-analyzer (and most real
+    /// servers) only push `publishDiagnostics` when the client declares support — without
+    /// it the server stays silent and the sidebar shows no diagnostics at all.
+    server_caps: Mutex<Value>,
 }
 
 pub struct LspClient {
@@ -131,6 +139,9 @@ pub struct LspClient {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     /// Files this client has opened (URI strings). Used to avoid duplicate didOpen.
     opened: Mutex<HashSet<String>>,
+    /// Per-URI document version, bumped on every didChange. Servers use it to order
+    /// updates; a constant version can make them drop or mis-order republishes.
+    versions: Mutex<HashMap<String, i64>>,
 }
 
 impl LspClient {
@@ -195,6 +206,13 @@ impl LspClient {
             }
         };
 
+        // Monotonic per-URI version: didOpen starts at 1, every didChange increments.
+        let mut versions = self.versions.lock().await;
+        let version = versions.entry(uri.clone()).or_insert(0);
+        *version += 1;
+        let version = *version;
+        drop(versions);
+
         if is_new {
             // Guess language_id from extension (good enough for v1 diagnostics).
             let lang = path
@@ -208,7 +226,7 @@ impl LspClient {
                     "textDocument": {
                         "uri": uri,
                         "languageId": lang,
-                        "version": 1,
+                        "version": version,
                         "text": text,
                     }
                 }),
@@ -217,12 +235,59 @@ impl LspClient {
             self.notify(
                 "textDocument/didChange",
                 json!({
-                    "textDocument": { "uri": uri, "version": 2 },
+                    "textDocument": { "uri": uri, "version": version },
                     "contentChanges": [{ "text": text }]
                 }),
             );
         }
+
+        // Pull-based diagnostics: when the server advertises `diagnosticProvider`, ask for
+        // this document's problems right after syncing. Results arrive as a response and are
+        // folded into the same per-URI counts publishDiagnostics uses, so the sidebar updates
+        // even for servers that never push on their own (rust-analyzer included).
+        self.pull_diagnostics(&uri).await;
         Ok(())
+    }
+
+    /// `textDocument/diagnostic` pull, best effort. Servers without support are skipped
+    /// silently; failures only log (push-based diagnostics still work).
+    async fn pull_diagnostics(&self, uri: &str) {
+        let supports = {
+            let caps = self.inner.server_caps.lock().await;
+            caps.get("diagnosticProvider").is_some()
+        };
+        if !supports {
+            return;
+        }
+        match self
+            .request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri }, "identifier": "re" }),
+                PULL_TIMEOUT,
+            )
+            .await
+        {
+            Ok(result) => {
+                let items = result
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let mut diags = self.inner.diags.lock().await;
+                if items == 0 {
+                    diags.remove(uri);
+                } else {
+                    diags.insert(uri.to_string(), items);
+                }
+                drop(diags);
+                if let Ok(subs) = self.inner.ui_subs.lock() {
+                    for tx in subs.iter() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            Err(e) => tracing::debug!(server = %self.name, uri, "diagnostic pull failed: {e:#}"),
+        }
     }
 }
 
@@ -391,6 +456,7 @@ async fn start_server(
         alive: AtomicBool::new(true),
         diags: Mutex::new(HashMap::new()),
         ui_subs,
+        server_caps: Mutex::new(Value::Null),
     });
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -460,6 +526,7 @@ async fn start_server(
         inner: inner.clone(),
         tx: tx.clone(),
         opened: Mutex::new(HashSet::new()),
+        versions: Mutex::new(HashMap::new()),
     });
 
     // Handshake: initialize → initialized notification.
@@ -470,11 +537,30 @@ async fn start_server(
         "rootUri": path_to_uri(root),
         "capabilities": {
             "textDocument": {
-                "publishDiagnostics": { "relatedInformation": true }
-            }
+                // Diagnostic pull support: servers that answer `textDocument/diagnostic`
+                // are polled after each sync (rust-analyzer needs this when it does not
+                // push on its own). Push support keeps publish-driven updates working.
+                "diagnostic": {
+                    "dynamicRegistration": false,
+                    "relatedDocumentSupport": false,
+                },
+                "publishDiagnostics": {
+                    "relatedInformation": true,
+                    "versionSupport": false,
+                    "tagSupport": { "valueSet": [1, 2] },
+                },
+            },
+            // rust-analyzer gates its analysis on these; harmless for servers that ignore them.
+            "workspace": {
+                "advanced": { "parentProcess": {} },
+            },
         }
     });
-    client.request("initialize", init_params, INIT_TIMEOUT).await?;
+    let init_result = client.request("initialize", init_params, INIT_TIMEOUT).await?;
+    *inner.server_caps.lock().await = init_result
+        .get("capabilities")
+        .cloned()
+        .unwrap_or(Value::Null);
     client.notify("initialized", json!({}));
 
     Ok(client)

@@ -139,7 +139,10 @@ Servers only start when a matching file actually changes — an unrelated worksp
 pays the startup cost. Candidates are tried in order: for `.py` that means `pyright-langserver`
 first, then `pylsp` — having only one of them installed is enough. When **no** candidate binary
 is on `$PATH`, nothing starts silently: the sidebar shows an actionable hint instead
-(`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. v1 is
+(`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. Diagnostics are
+collected both ways servers deliver them — pushed (`textDocument/publishDiagnostics`) and
+pulled (`textDocument/diagnostic`, for servers that advertise a `diagnosticProvider` like
+rust-analyzer) — so the counts stay accurate regardless of server style. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
 Sidebar icons in the **LSP** section:

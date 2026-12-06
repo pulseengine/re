@@ -34,7 +34,13 @@ while True:
         break
     method = m.get("method")
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {"diagnosticProvider": {"identifier": "fake"}}}})
+    elif method == "textDocument/diagnostic":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"kind": "full", "items": [
+            {"message": "pulled diagnostic", "severity": 1,
+             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}}
+        ]}})
     elif method == "textDocument/didOpen":
         uri = m["params"]["textDocument"]["uri"]
         send({
@@ -50,6 +56,46 @@ while True:
                 }],
             },
         })
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#;
+
+
+/// Fake LSP server #2: advertises `diagnosticProvider`, answers `textDocument/diagnostic`
+/// pulls, and never pushes on its own — the shape real servers like rust-analyzer have when
+/// the client fails to declare diagnostic support. Regression test for the empty-sidebar bug.
+const FAKE_PULL_ONLY_SERVER: &str = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode().partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {"diagnosticProvider": {"identifier": "fake"}}}})
+    elif method == "textDocument/diagnostic":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"kind": "full", "items": [
+            {"message": "pulled only", "severity": 2,
+             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}}
+        ]}})
     elif "id" in m:
         send({"jsonrpc": "2.0", "id": m["id"], "result": None})
 "#;
@@ -141,15 +187,82 @@ fn hello_lsp() {
         }
         assert!(wakeups >= 2, "expected start+diagnostics wakeups, got {wakeups}");
 
-        // A second change must not duplicate the document or the diagnostic count.
+        // A second change must not duplicate the document or the diagnostic count (the fake
+        // server both pushes on didOpen/didChange and answers pulls; per-URI counts must not
+        // double-count the two sources).
         re::lsp::file_changed(&mgr, &source).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let st = mgr.status().await;
         assert_eq!(st.len(), 1, "still exactly one server");
-        assert_eq!(st[0].2, 1, "diagnostic count stays at 1 after didChange");
+        assert_eq!(st[0].2, 1, "diagnostic count stays at 1 after didChange + pull");
     });
 
     println!("hello_lsp: ok — server started, document synced, diagnostic counted");
+}
+
+/// Regression for the empty-sidebar bug with rust-analyzer-shaped servers: one that never
+/// pushes `publishDiagnostics` on its own and only answers `textDocument/diagnostic` pulls.
+/// Before the fix re declared no diagnostic support in `initialize`, so such servers stayed
+/// silent forever and the sidebar showed "(no servers yet)" despite an active server.
+#[test]
+fn pull_only_server_reports_diagnostics() {
+    let Some(py) = python() else {
+        eprintln!("skipping pull_only_server: no python3 on PATH");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join("re-test-lsp-pull-only");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("pull_ls.py");
+    std::fs::write(&script, FAKE_PULL_ONLY_SERVER).unwrap();
+    let source = dir.join("sample.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig { enabled: true, commands: cmds };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        let mut ui = mgr.subscribe();
+
+        re::lsp::file_changed(&mgr, &source).await;
+
+        // The server never pushes: the only way a diagnostic appears is via our pull.
+        let mut seen = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let st = mgr.status().await;
+            if st.iter().any(|(_name, alive, diags)| *alive && *diags == 1) {
+                seen = true;
+                break;
+            }
+        }
+        assert!(
+            seen,
+            "pull-only server: diagnostics never arrived (the empty-sidebar bug); last status: {:?}",
+            mgr.status().await
+        );
+
+        // The pull result must also wake the UI immediately.
+        let mut woke = false;
+        while ui.try_recv().is_ok() {
+            woke = true;
+        }
+        assert!(woke, "pull diagnostics must notify subscribers");
+    });
+
+    println!("pull_only_server: ok — pulled diagnostics surfaced without any push");
 }
 
 /// Disabled config never starts anything, even for a matching file.
