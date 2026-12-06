@@ -891,6 +891,11 @@ fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
             ),
             Span::styled(format!("{mark} "), style),
             Span::styled(m.id.clone(), style),
+            // Provider tag: Copilot-sourced models are marked so the merged list is readable.
+            Span::styled(
+                if m.via_copilot { " [gh]" } else { "" },
+                theme.muted_style(),
+            ),
             Span::styled(format!(" {}{ctx}", m.display_name), theme.muted_style()),
         ]));
     }

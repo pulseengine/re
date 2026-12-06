@@ -15,6 +15,9 @@ pub struct ModelInfo {
     /// Has at least one running instance on the server.
     pub loaded: bool,
     pub context_length: Option<u64>,
+    /// True when this model comes from GitHub Copilot rather than the local server; drives
+    /// per-model routing in [`crate::openai::LlmClient`] and a tag in the picker.
+    pub via_copilot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +134,7 @@ impl ServerClient {
                             .loaded_instances
                             .first()
                             .and_then(|i| i.config.context_length),
+                        via_copilot: false,
                     })
                     .collect())
             }
@@ -146,6 +150,7 @@ impl ServerClient {
                         display_name: m.display_name.unwrap_or_else(|| m.id.clone()),
                         loaded: false,
                         context_length: None,
+                        via_copilot: false,
                     })
                     .collect())
             }
@@ -223,6 +228,7 @@ mod tests {
                     .loaded_instances
                     .first()
                     .and_then(|i| i.config.context_length),
+                via_copilot: false,
             })
             .collect();
         assert_eq!(mapped.len(), 2);

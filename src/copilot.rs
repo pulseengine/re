@@ -189,6 +189,7 @@ pub fn parse_models(json: &Value) -> Vec<ModelInfo> {
                         // meaning for the local-server path only.
                         loaded: true,
                         context_length,
+                        via_copilot: true,
                     })
                 })
                 .collect()

@@ -272,6 +272,18 @@ pub struct LlmClient {
     extra_headers: Vec<(String, String)>,
     /// Skip non-standard fields (`top_k`, `reasoning_effort`) the Copilot surface rejects.
     minimal_params: bool,
+    /// Optional GitHub Copilot backend for models that only exist there (merged model
+    /// picker). When set and the requested model id is in `models`, the request goes to
+    /// this base with Copilot identity headers instead of the local server.
+    copilot_backend: Option<CopilotBackend>,
+}
+
+/// Copilot endpoint details kept alongside a local-server client so one LlmClient can serve
+/// both providers; routing is by model id (see `route_for`).
+struct CopilotBackend {
+    base_url: String,
+    token: String,
+    models: std::collections::HashSet<String>,
 }
 
 impl LlmClient {
@@ -308,7 +320,37 @@ impl LlmClient {
             chat_path: String::new(),
             extra_headers: Vec::new(),
             minimal_params: false,
+            copilot_backend: None,
         }
+    }
+
+    /// Attach a GitHub Copilot backend so model ids listed here route to `api_base` with
+    /// Copilot identity headers while everything else keeps using the local server. Used by
+    /// the merged model picker (local + Copilot models in one list).
+    pub fn add_copilot_backend(mut self, api_base: &str, token: &str, model_ids: &[String]) -> Self {
+        self.copilot_backend = Some(CopilotBackend {
+            base_url: api_base.trim().trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            models: model_ids.iter().cloned().collect(),
+        });
+        self
+    }
+
+    /// Effective request target for a model id: Copilot endpoint when the merged backend
+    /// knows the id, otherwise this client's own (local server) configuration.
+    fn route_for(&self, model: &str) -> (&str, &str, Option<&str>, bool) {
+        if let Some(cp) = &self.copilot_backend {
+            if cp.models.contains(model) {
+                return (
+                    &cp.base_url,
+                    "/chat/completions",
+                    Some(&cp.token),
+                    true, // minimal params: Copilot rejects top_k/reasoning_effort
+                );
+            }
+        }
+        let token = self.token.as_deref();
+        (&self.base_url, &self.chat_path, token, self.minimal_params)
     }
 
     /// POST a streaming chat completion. Resolves once response headers arrive; consume
@@ -333,16 +375,18 @@ impl LlmClient {
             "top_p": params.top_p,
             "max_tokens": params.max_tokens,
         });
+        let (base, path, token, minimal) = self.route_for(model);
+
         if let Some(k) = params.top_k {
             // Copilot's OpenAI-compatible surface rejects non-standard fields.
-            if !self.minimal_params {
+            if !minimal {
                 body["top_k"] = serde_json::json!(k);
             }
         }
         // Qwen4 thinking control: top-level field, validated server-side (llmster 400s on an
         // unknown value listing the supported set). chat_template_kwargs variants are ignored.
         if let Some(e) = effort {
-            if !self.minimal_params {
+            if !minimal {
                 body["reasoning_effort"] = serde_json::json!(e.as_str());
             }
         }
@@ -350,19 +394,24 @@ impl LlmClient {
             body["tools"] = Value::Array(tools.to_vec());
         }
 
-        let mut req = self
-            .http
-            .post(format!("{}{}", self.base_url, self.chat_path));
-        for (k, v) in &self.extra_headers {
-            req = req.header(k.as_str(), v.as_str());
+        let mut req = self.http.post(format!("{}{}", base, path));
+        if minimal {
+            // Copilot identity headers on routed requests.
+            for (k, v) in crate::copilot::identity_headers("copilot-chat") {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        } else {
+            for (k, v) in &self.extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
         }
-        if let Some(t) = &self.token {
+        if let Some(t) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
         }
         let resp = req.json(&body).send().await.with_context(|| {
             format!(
                 "cannot reach server at {} (is llmster running? try `re probe`)",
-                self.base_url
+                base
             )
         })?;
 
@@ -732,5 +781,35 @@ mod tests {
 
         let (r_on, _) = drain(&client, Some(ReasoningEffort::High)).await;
         assert!(r_on > 0, "effort=high must stream reasoning");
+    }
+
+    #[test]
+    fn copilot_backend_routes_only_its_models() {
+        // Merged-picker routing: ids in the Copilot set go to the Copilot endpoint with
+        // minimal params; everything else keeps the local server's base/path/params.
+        let client = LlmClient::new("http://local.test:1234", "loc-token")
+            .add_copilot_backend(
+                "https://api.enterprise.copilot.github.com/",
+                "cp-token",
+                &["gpt-4o".to_string(), "claude-sonnet-4.5".to_string()],
+            );
+
+        let (base, path, token, minimal) = client.route_for("gpt-4o");
+        assert_eq!(base, "https://api.enterprise.copilot.github.com", "trailing slash trimmed");
+        assert_eq!(path, "/chat/completions");
+        assert_eq!(token, Some("cp-token"));
+        assert!(minimal, "copilot requests drop top_k/reasoning_effort");
+
+        let (base, path, token, minimal) = client.route_for("strix/hallo-30b");
+        assert_eq!(base, "http://local.test:1234");
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(token, Some("loc-token"));
+        assert!(!minimal);
+
+        // Without a backend everything stays local.
+        let plain = LlmClient::new("http://local.test:1234", "");
+        let (base, _, token, _) = plain.route_for("gpt-4o");
+        assert_eq!(base, "http://local.test:1234");
+        assert_eq!(token, None);
     }
 }

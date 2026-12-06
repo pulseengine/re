@@ -470,13 +470,25 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     };
     registry.set_lsp(lsp.clone());
 
-    // Model discovery + LLM client (best effort). Provider: GitHub Copilot when
-    // `[copilot] enabled`, else the local llmster server.
+    // Model discovery + LLM client (best effort). The picker merges BOTH providers when
+    // `[copilot] enabled`: local llmster server models first, then GitHub Copilot models.
+    // Requests route per model id (LlmClient::add_copilot_backend), so one pinned choice can
+    // come from either provider without restarting re.
     let mut models: Vec<ModelInfo> = Vec::new();
     let mut active_model: Option<String> = None;
     let mut copilot_ctx: Option<(String, String)> = None;
     let mut copilot_warn: Option<String> = None;
-    let llm;
+
+    // Local server list (always attempted; its absence is not fatal when Copilot works).
+    let server = ServerClient::new(&cfg.server.url, &cfg.server.api_token);
+    if let Ok(list) = server.list_models().await {
+        models = list;
+    } else {
+        tracing::warn!("model listing failed for {}", cfg.server.url);
+    }
+
+    // Copilot: resolve token + endpoint and merge its model list into the picker.
+    let mut llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
     if cfg.copilot.enabled {
         let domain = copilot::normalize_domain(&cfg.copilot.enterprise_domain);
         match copilot::resolve_token(&cfg.copilot.token, domain.as_deref()).await {
@@ -491,38 +503,43 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
                     }
                 };
                 match copilot::list_models(&api_base, &token).await {
-                    Ok(list) => models = list,
+                    Ok(list) => {
+                        let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
+                        // Dedupe by id (local server wins; a same-named local model is the
+                        // user's own and should not be shadowed by the cloud one).
+                        for m in list {
+                            if !models.iter().any(|x| x.id == m.id) {
+                                models.push(m);
+                            }
+                        }
+                        llm = llm.add_copilot_backend(&api_base, &token, &ids);
+                        copilot_ctx = Some((api_base, token));
+                    }
                     Err(e) => tracing::warn!("copilot model listing failed: {e:#}"),
                 }
-                active_model = if cfg.model.name.is_empty() {
-                    models.first().map(|m| m.id.clone()) // auto-detect: first listed model
-                } else {
-                    Some(cfg.model.name.clone())
-                };
-                llm = LlmClient::with_copilot(&api_base, &token);
-                copilot_ctx = Some((api_base, token));
             }
             Err(e) => {
                 tracing::warn!("copilot: {e:#}");
                 copilot_warn = Some(format!("github copilot: {e:#} — run `re auth login`"));
-                llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
             }
         }
-    } else {
-        let server = ServerClient::new(&cfg.server.url, &cfg.server.api_token);
-        if let Ok(list) = server.list_models().await {
-            models = list;
-        } else {
-            tracing::warn!("model listing failed for {}", cfg.server.url);
-        }
+    }
+
+    // Active model: pinned name wins (resolved against the local server when possible);
+    // auto-detect prefers a loaded local instance, else the first listed model.
+    if !cfg.model.name.is_empty() {
         active_model = match server.resolve_model(&cfg.model.name).await {
             Ok((id, _)) => Some(id),
-            Err(e) => {
-                tracing::warn!("model resolve failed: {e:#}");
-                None
-            }
+            Err(_) => Some(cfg.model.name.clone()), // Copilot-pinned or unknown id: trust it
         };
-        llm = LlmClient::new(&cfg.server.url, &cfg.server.api_token);
+    } else if active_model.is_none() {
+        // Auto-detect: loaded local instance > any local model > first Copilot model.
+        active_model = models
+            .iter()
+            .find(|m| m.loaded && !m.via_copilot)
+            .or_else(|| models.iter().find(|m| !m.via_copilot))
+            .or_else(|| models.first())
+            .map(|m| m.id.clone());
     }
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
@@ -597,10 +614,12 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         app.transcript.push(Block::Note(NoteKind::Error, w));
     }
     if let Some(id) = &app.active_model {
-        let provider = if app.copilot_ctx.is_some() {
-            "github copilot"
-        } else {
-            "llmster"
+        // Name the provider that actually serves this model in the merged list.
+        let via_cp = app.models.iter().any(|m| &m.id == id && m.via_copilot);
+        let provider = match (via_cp, app.copilot_ctx.is_some()) {
+            (true, _) => "github copilot",
+            (false, true) => "llmster + github copilot available",
+            (false, false) => "llmster",
         };
         app.transcript.push(Block::Note(
             NoteKind::Info,
@@ -786,7 +805,7 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
                 // Label the overlay with where these models come from: GHE tenant when a
                 // Copilot context is active (its domain if known, else the API endpoint host),
                 // github.com for plain Copilot, otherwise the local server URL.
-                let provider = match &app.copilot_ctx {
+                let cp_label = match &app.copilot_ctx {
                     Some((api_base, _)) => {
                         let host = copilot::normalize_domain(&app.cfg.copilot.enterprise_domain)
                             .or_else(|| url_host(api_base));
@@ -798,7 +817,14 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
                             None => "copilot".to_string(),
                         }
                     }
-                    None => app.cfg.server.url.clone(),
+                    None => String::new(),
+                };
+                // Merged list: name both sources; Copilot-only when the local server is dark.
+                let has_local = app.models.iter().any(|m| !m.via_copilot);
+                let provider = match (has_local, cp_label.is_empty()) {
+                    (true, false) => format!("{} + {}", app.cfg.server.url, cp_label),
+                    (false, false) => cp_label,
+                    _ => app.cfg.server.url.clone(),
                 };
                 app.view = View::Models(ModelState::new(provider));
             }
@@ -1266,10 +1292,15 @@ async fn send_turn(app: &mut App) {
         return;
     }
 
-    // Resolve the model for this request (settings may have changed the server).
+    // Resolve the model for this request (settings may have changed the server). A pinned
+    // Copilot id must survive a dark local server: trust the configured name in that case.
     let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
     let (model_id, resolved_info) = match server.resolve_model(&app.cfg.model.name).await {
         Ok(pair) => pair,
+        Err(e) if app.copilot_ctx.is_some() || !app.cfg.model.name.is_empty() => {
+            tracing::warn!("model resolve failed ({e:#}); trusting configured name");
+            (app.cfg.model.name.clone(), None)
+        }
         Err(e) => {
             app.status_msg = Some((format!("model resolve failed: {e:#}"), MsgKind::Error));
             return;
@@ -1864,26 +1895,41 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
             }
         }
         KeyCode::Char('r') if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-            // Provider-aware refresh: Copilot `/models` or the local server.
-            match &app.copilot_ctx {
-                Some((api_base, token)) => match copilot::list_models(api_base, token).await {
-                    Ok(list) => app.models = list,
-                    Err(e) => {
-                        app.status_msg = Some((format!("refresh failed: {e:#}"), MsgKind::Error));
-                    }
-                },
-                None => {
-                    let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
-                    match server.list_models().await {
-                        Ok(list) => app.models = list,
-                        Err(e) => {
-                            app.status_msg = Some((format!("refresh failed: {e:#}"), MsgKind::Error));
+            // Refresh merges BOTH providers (same order as startup): local server first,
+            // then Copilot when configured. A total failure keeps the old list and warns.
+            let mut fresh: Vec<ModelInfo> = Vec::new();
+            let mut failed = false;
+            let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
+            match server.list_models().await {
+                Ok(list) => fresh = list,
+                Err(e) => {
+                    tracing::warn!("refresh: local listing failed: {e:#}");
+                    failed = true;
+                }
+            }
+            if let Some((api_base, token)) = &app.copilot_ctx {
+                match copilot::list_models(api_base, token).await {
+                    Ok(list) => {
+                        for m in list {
+                            if !fresh.iter().any(|x| x.id == m.id) {
+                                fresh.push(m);
+                            }
                         }
                     }
-                    if let Ok((id, _)) = server.resolve_model(&app.cfg.model.name).await {
-                        app.active_model = Some(id);
+                    Err(e) => {
+                        tracing::warn!("refresh: copilot listing failed: {e:#}");
+                        failed = true;
                     }
                 }
+            }
+            if !fresh.is_empty() {
+                app.models = fresh;
+                app.status_msg = Some(("model list refreshed".into(), MsgKind::Info));
+            } else if failed {
+                app.status_msg = Some((
+                    ("refresh failed — could not reach any provider").to_string(),
+                    MsgKind::Error,
+                ));
             }
         }
         _ => {}
