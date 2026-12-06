@@ -43,6 +43,19 @@ pub fn render(md: &str, theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
+/// One-line stand-in for a finished thinking block: `⚡ thinking · ~142 tokens · alt+t to expand`.
+/// The count is the usual chars/4 estimate — a size cue, not a billing figure.
+pub fn render_thinking_collapsed(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let tokens = text.trim().chars().count().div_ceil(4);
+    vec![Line::from(vec![
+        Span::styled("⚡ ", theme.accent_style()),
+        Span::styled(
+            format!("thinking · ~{tokens} tokens · alt+t expands"),
+            theme.thinking_style(),
+        ),
+    ])]
+}
+
 /// Render a chain-of-thought block: dimmed italic body with a `⚡ thinking` header and a
 /// left rail on every content line (the convention used by Claude Code / Crush for
 /// reasoning). Markdown is not parsed — raw text, verbatim.
@@ -370,6 +383,14 @@ mod tests {
         assert_eq!(text(&lines[1]), "│ step one");
         let body = &lines[1].spans[1];
         assert!(body.style.has_modifier(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn collapsed_thinking_is_one_line_with_a_token_estimate() {
+        let lines = render_thinking_collapsed(&"x".repeat(400), &dark());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(text(&lines[0]), "⚡ thinking · ~100 tokens · alt+t expands");
+        assert!(text(&render_thinking_collapsed("abc", &dark())[0]).contains("~1 tokens"));
     }
 
     #[test]

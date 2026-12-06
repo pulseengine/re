@@ -61,6 +61,14 @@ fn measure_lines(lines: &[Line<'static>], width: u16) -> usize {
 // Main view
 // ---------------------------------------------------------------------------
 
+/// Below this width the sidebar would leave the transcript too narrow to read, so it hides
+/// itself (the title bar then carries the essentials: model, thinking level, context).
+const SIDEBAR_MIN_WIDTH: u16 = 90;
+
+fn sidebar_visible(enabled: bool, width: u16) -> bool {
+    enabled && width >= SIDEBAR_MIN_WIDTH
+}
+
 fn draw_main(f: &mut Frame, app: &mut App) {
     let theme = Theme::by_name(&app.cfg.ui.theme);
     if theme.bg != Color::Reset {
@@ -81,7 +89,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     f.render_widget(Line::from(title_spans(app, &theme, title_a.width)), title_a);
 
     // ---- body: transcript (+ optional sidebar) -----------------------------
-    let body_chunks = if app.cfg.ui.sidebar {
+    let body_chunks = if sidebar_visible(app.cfg.ui.sidebar, area.width) {
         vec![Constraint::Min(10), Constraint::Length(if area.width >= 110 { 36 } else { 30 })]
     } else {
         vec![Constraint::Min(10)]
@@ -95,7 +103,10 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         app.block_heights.resize(app.transcript.len(), 0);
     }
     for (i, b) in app.transcript.iter().enumerate() {
-        let bl = block_lines(b, &theme);
+        // Thinking stays open while it streams (last block of a running turn) or when the
+        // user expanded all of it (alt+t); finished blocks fold to one line.
+        let live = app.generating && i + 1 == app.transcript.len();
+        let bl = block_lines(b, &theme, !app.thinking_expanded && !live);
         // Re-measure everything while generating (blocks mutate), otherwise only on resize.
         if app.measure_width != transcript_area.width || app.generating {
             app.block_heights[i] = measure_lines(&bl, transcript_area.width);
@@ -130,7 +141,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     );
     app.measure_width = transcript_area.width;
 
-    if app.cfg.ui.sidebar && body_areas.len() > 1 {
+    if body_areas.len() > 1 {
         draw_sidebar(f, body_areas[1], sidebar_lines(app, &theme));
     }
 
@@ -167,7 +178,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             } => Some((name.as_str(), args_preview.as_str())),
             _ => None,
         }) {
-            Some((name, preview)) => format!("{} {} …", name, tool_file(preview)),
+            Some((name, preview)) => format!("{} {} …", name, super::toollabel::label(name, preview, 30)),
             None => {
                 let prompt = app.transcript.iter().rev().find_map(|b| match b {
                     Block::User(text) => Some(text.as_str()),
@@ -180,8 +191,21 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        "enter send · ↑ history · tab complete · ctrl+l models · ctrl+o sessions · ctrl+s settings · F1 help"
-            .to_string()
+        String::new() // idle hints are fitted once the right side is known (`idle_hints`)
+    };
+    // Idle hints, most important first; higher number = dropped earlier on a narrow bar.
+    let idle_hints: &[(&str, u8)] = if app.completion.is_open() {
+        &[("tab accept", 0), ("↑↓ select", 1), ("esc close", 2)]
+    } else {
+        &[
+            ("enter send", 0),
+            ("F1 help", 1),
+            ("↑ history", 4),
+            ("tab complete", 3),
+            ("ctrl+l models", 5),
+            ("ctrl+o sessions", 6),
+            ("ctrl+s settings", 7),
+        ]
     };
     let (right, right_style) = match &app.status_msg {
         Some((msg, kind)) => {
@@ -241,6 +265,15 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             )
         }
     };
+    let w = status_a.width as usize;
+    let (left, right) = if app.generating {
+        // The activity echo is the left side; it yields to the right (esc/tok/s) when tight.
+        let right = ellipsize(&right, w.saturating_sub(1));
+        let room = w.saturating_sub(right.chars().count() + 2);
+        (ellipsize(&left, room), right)
+    } else {
+        fit_status(idle_hints, &right, w)
+    };
     f.render_widget(
         Line::from(status_spans(&left, &right, right_style, status_a.width)),
         status_a,
@@ -263,6 +296,9 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         }
         None => spans.push(Span::styled("no model", theme.muted_style())),
     }
+    if let Some(e) = app.reasoning_effort {
+        spans.push(Span::styled(format!(" ({})", e.short()), theme.muted_style()));
+    }
     // Which session is being written to (short id; full ids in the ctrl+o picker).
     if let Some(s) = &app.session {
         let short: String = s.meta.id.chars().take(8).collect();
@@ -270,11 +306,15 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
     }
     // Right edge: the spinner while a turn runs. (The context meter lives in the
     // sidebar's CONTEXT section — one bar, not two.)
-    let right = if app.generating {
-        format!("{} ", SPINNER[app.frame_count % SPINNER.len()])
-    } else {
-        String::new()
-    };
+    let mut right = String::new();
+    // Sidebar hidden → its CONTEXT meter is gone; keep the number here.
+    let budget = super::context_budget(app);
+    if !sidebar_visible(app.cfg.ui.sidebar, width) && budget > 0 {
+        right = format!("ctx {}% ", (ctx_used(app) * 100 / budget).min(999));
+    }
+    if app.generating {
+        right.push_str(&format!("{} ", SPINNER[app.frame_count % SPINNER.len()]));
+    }
     let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let pad = (width as usize).saturating_sub(left_w + right.chars().count());
     spans.push(Span::raw(" ".repeat(pad)));
@@ -335,25 +375,6 @@ fn ctx_zone_color(frac: f64, thr: f64, theme: &Theme) -> ratatui::style::Color {
     }
 }
 
-/// Extracts the file path from a tool args preview (`{"path": "...", ...}`,
-/// possibly truncated mid-JSON). Falls back to the raw preview.
-fn tool_file(args_preview: &str) -> String {
-    const KEY: &str = "\"path\"";
-    if let Some(i) = args_preview.find(KEY) {
-        let rest = args_preview[i + KEY.len()..].trim_start();
-        if let Some(stripped) = rest
-            .strip_prefix(':')
-            .map(str::trim_start)
-            .and_then(|s| s.strip_prefix('"'))
-        {
-            if let Some(end) = stripped.find('"') {
-                return stripped[..end].to_string();
-            }
-        }
-    }
-    args_preview.chars().take(30).collect()
-}
-
 /// Truncates to `max` chars, appending an ellipsis when cut.
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut out = s.chars().take(max).collect::<String>();
@@ -361,6 +382,43 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Cut `s` to at most `max` chars, ending with `…` when shortened.
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    if max > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Join hint segments `(text, priority)` with ` · ` so they fit in `max` cells: the segment with
+/// the numerically highest priority is dropped first (ties: the later one), order is preserved.
+fn fit_hints(segs: &[(&str, u8)], max: usize) -> String {
+    let mut keep: Vec<usize> = (0..segs.len()).collect();
+    let width = |k: &[usize]| {
+        k.iter().map(|&i| segs[i].0.chars().count()).sum::<usize>() + 3 * k.len().saturating_sub(1)
+    };
+    while width(&keep) > max && !keep.is_empty() {
+        let worst = (0..keep.len())
+            .max_by_key(|&j| (segs[keep[j]].1, j))
+            .unwrap_or(0);
+        keep.remove(worst);
+    }
+    keep.iter().map(|&i| segs[i].0).collect::<Vec<_>>().join(" · ")
+}
+
+/// Status line text for a `width`-cell bar: the right-hand message wins space (it is the live
+/// feedback), the hints on the left get what remains, each degrading instead of clipping.
+fn fit_status(hints: &[(&str, u8)], right: &str, width: usize) -> (String, String) {
+    let right = ellipsize(right, width.saturating_sub(1));
+    let room = width.saturating_sub(right.chars().count() + 2);
+    (fit_hints(hints, room), right)
 }
 
 fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<Span<'static>> {
@@ -374,7 +432,8 @@ fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<
     spans
 }
 
-fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
+/// `collapse_thinking`: render a thinking block as its one-line summary.
+fn block_lines(b: &Block, theme: &Theme, collapse_thinking: bool) -> Vec<Line<'static>> {
     let mut out = vec![];
     match b {
         Block::User(t) => {
@@ -396,6 +455,9 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
             }
         }
         // Chain-of-thought: dimmed italic with a left rail (see format::render_thinking).
+        Block::Thinking { text } if collapse_thinking => {
+            out.extend(super::format::render_thinking_collapsed(text, theme))
+        }
         Block::Thinking { text } => out.extend(super::format::render_thinking(text, theme)),
         // Assistant output follows the OUTPUT_FORMAT contract; render it as styled lines.
         Block::Assistant { text } => out.extend(super::format::render(text, theme)),
@@ -407,27 +469,32 @@ fn block_lines(b: &Block, theme: &Theme) -> Vec<Line<'static>> {
             diff_stats,
             ..
         } => {
-            let mut head = vec![Span::styled(
-                format!("[tool] {name} "),
-                theme.accent_style().add_modifier(Modifier::BOLD),
-            )];
+            // Status glyph first so a column of tool calls scans like a checklist.
+            let (glyph, glyph_color) = match status {
+                ToolStatus::Running => ("…", theme.warning),
+                ToolStatus::Success => ("✓", theme.success),
+                ToolStatus::Failed => ("✗", theme.error),
+            };
+            let mut head = vec![
+                Span::styled(format!("{glyph} "), theme.base().fg(glyph_color)),
+                Span::styled(
+                    format!("{name} "),
+                    theme.accent_style().add_modifier(Modifier::BOLD),
+                ),
+            ];
             if !args_preview.is_empty() {
-                head.push(Span::styled(args_preview.clone(), theme.muted_style()));
+                head.push(Span::styled(
+                    super::toollabel::label(name, args_preview, 80),
+                    theme.muted_style(),
+                ));
             }
-            match status {
-                ToolStatus::Running => {
-                    head.push(Span::styled(" …", theme.base().fg(theme.warning)))
+            if *status == ToolStatus::Success {
+                if let Some((a, d)) = diff_stats {
+                    head.push(Span::styled(
+                        format!("  +{a} −{d}"),
+                        theme.base().fg(theme.info),
+                    ));
                 }
-                ToolStatus::Success => {
-                    head.push(Span::styled(" ✓", theme.base().fg(theme.success)));
-                    if let Some((a, d)) = diff_stats {
-                        head.push(Span::styled(
-                            format!(" (+{a} −{d})"),
-                            theme.base().fg(theme.info),
-                        ));
-                    }
-                }
-                ToolStatus::Failed => head.push(Span::styled(" ✗", theme.base().fg(theme.error))),
             }
             out.push(Line::from(head));
             if !summary.is_empty() && *status != ToolStatus::Running {
@@ -748,7 +815,9 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             )));
         }
     }
-    // Context occupancy: block bar with threshold marker plus exact token counts.
+    // Context occupancy: block bar with threshold marker plus exact token counts. Built last
+    // but shown first — it is the figure that changes every turn.
+    let ctx_start = out.len();
     let budget = super::context_budget(app);
     if budget > 0 {
         out.push(Line::default());
@@ -785,6 +854,13 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             ),
             theme.muted_style(),
         )));
+    }
+    let mut ctx_part = out.split_off(ctx_start);
+    if !ctx_part.is_empty() {
+        ctx_part.remove(0); // the blank separator that preceded it
+        ctx_part.push(Line::default());
+        ctx_part.extend(out);
+        return ctx_part;
     }
     out
 }
@@ -1196,6 +1272,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         ("ctrl+w · alt+d", "delete word back / forward"),
         ("alt+b/f · ctrl+←/→", "move by word"),
         ("alt+pgup / alt+pgdn", "previous / next prompt in the transcript (ctrl+home/end: top/bottom, ctrl+↑/↓: line)"),
+        ("alt+t", "show / fold all thinking blocks (finished ones fold to a one-line summary)"),
         ("tab", "complete /commands, @files and src/paths; tab accepts, ↑↓ select, esc closes"),
         ("@path", "mention a workspace file: type @ then a name (fuzzy), tab inserts the path"),
         ("ctrl+j", "newline in input (long lines wrap by themselves)"),
@@ -1450,31 +1527,79 @@ mod tests {
         assert!(tool_rows(&[], &[], &theme).is_empty());
     }
 
-    #[test]
-    fn tool_file_extracts_path_from_json_preview() {
-        assert_eq!(
-            tool_file(r#"{"path": "hello.txt", "old_string": "foo"}"#),
-            "hello.txt"
-        );
+    fn plain(lines: &[Line<'static>]) -> Vec<String> {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    fn tool(name: &str, args: &str, status: ToolStatus, stats: Option<(usize, usize)>) -> Block {
+        Block::Tool {
+            name: name.into(),
+            args_preview: args.into(),
+            summary: "42 lines".into(),
+            status,
+            diff: None,
+            diff_stats: stats,
+        }
     }
 
     #[test]
-    fn tool_file_handles_truncated_preview() {
-        // args_preview is cut at 140 chars mid-JSON; the path still comes first.
-        let preview = r##"{"path": "src/tui/render.rs", "old_string": "#[cfg(test)] mod tests {"##;
-        assert_eq!(tool_file(&preview[..60]), "src/tui/render.rs");
+    fn tool_rows_lead_with_status_and_a_compact_target() {
+        let t = Theme::by_name("dark");
+        let ok = tool("read", r#"{"path": "Cargo.toml", "start_line": 1, "end_line": 3}"#, ToolStatus::Success, None);
+        assert_eq!(plain(&block_lines(&ok, &t, true)), ["✓ read Cargo.toml:1-3", "  42 lines"]);
+        let run = tool("bash", r#"{"command": "cargo test"}"#, ToolStatus::Running, None);
+        assert_eq!(plain(&block_lines(&run, &t, true)), ["… bash cargo test"], "no summary while running");
+        let bad = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Failed, Some((1, 1)));
+        assert_eq!(plain(&block_lines(&bad, &t, true))[0], "✗ edit a.rs", "no diff stats on failure");
+        let edit = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Success, Some((3, 1)));
+        assert_eq!(plain(&block_lines(&edit, &t, true))[0], "✓ edit a.rs  +3 −1");
     }
 
     #[test]
-    fn tool_file_falls_back_to_raw_preview() {
-        let preview = r#"{"pattern": "foo", "path_glob": "**/*.rs"}"#;
-        assert_eq!(tool_file(preview), &preview[..30]);
+    fn finished_thinking_folds_and_live_thinking_stays_open() {
+        let t = Theme::by_name("dark");
+        let b = Block::Thinking { text: "one\ntwo\nthree".into() };
+        assert_eq!(block_lines(&b, &t, true).len(), 1);
+        assert_eq!(block_lines(&b, &t, false).len(), 4, "header + 3 lines");
     }
 
     #[test]
-    fn tool_file_falls_back_when_value_is_cut() {
-        // No closing quote: the partial value is not shown as if complete.
-        assert_eq!(tool_file(r#"{"path": "abc"#), r#"{"path": "abc"#);
+    fn sidebar_hides_below_the_minimum_width_or_when_disabled() {
+        assert!(sidebar_visible(true, 90));
+        assert!(!sidebar_visible(true, 89));
+        assert!(!sidebar_visible(false, 200));
+    }
+
+    #[test]
+    fn fit_hints_drops_lowest_priority_first_and_keeps_order() {
+        let segs = [("enter send", 0), ("F1 help", 1), ("tab complete", 3), ("ctrl+l models", 5)];
+        assert_eq!(fit_hints(&segs, 200), "enter send · F1 help · tab complete · ctrl+l models");
+        assert_eq!(fit_hints(&segs, 40), "enter send · F1 help · tab complete");
+        assert_eq!(fit_hints(&segs, 20), "enter send · F1 help");
+        assert_eq!(fit_hints(&segs, 10), "enter send");
+        assert_eq!(fit_hints(&segs, 3), "", "nothing fits: show nothing rather than clip");
+    }
+
+    #[test]
+    fn fit_status_gives_the_right_message_priority_and_never_overflows() {
+        let hints = [("enter send", 0), ("F1 help", 1)];
+        for w in [10usize, 20, 33, 60, 100] {
+            let (l, r) = fit_status(&hints, "draft cleared — ↑ recalls it", w);
+            assert!(l.chars().count() + r.chars().count() <= w, "width {w}: {l:?} {r:?}");
+        }
+        let (l, r) = fit_status(&hints, "ok", 60);
+        assert_eq!((l.as_str(), r.as_str()), ("enter send · F1 help", "ok"));
+        let (_, r) = fit_status(&hints, &"y".repeat(80), 30);
+        assert_eq!(r.chars().count(), 29);
+        assert!(r.ends_with('…'));
+    }
+
+    #[test]
+    fn ellipsize_handles_edges() {
+        assert_eq!(ellipsize("abc", 3), "abc");
+        assert_eq!(ellipsize("abcd", 3), "ab…");
+        assert_eq!(ellipsize("abcd", 0), "");
+        assert_eq!(ellipsize("éééé", 2), "é…");
     }
 
     #[test]

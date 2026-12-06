@@ -62,6 +62,10 @@ The input box uses the full terminal width and word-wraps (long words hard-break
 up to a third of the screen — the text you send is never modified, and `↑`/`↓` move by
 visual row, keeping their column, so the caret stays reachable on wrapped lines.
 
+Tool calls render as a checklist row — `✓ read src/main.rs:10-40`, `✓ edit Cargo.toml  +3 −1`,
+`✗ bash cargo test` — instead of raw JSON. The sidebar hides below 90 columns (the title bar then
+shows `ctx N%`), and the status bar drops its lowest-priority hints instead of clipping.
+
 ## Keymap
 
 | key | action |
@@ -83,6 +87,7 @@ visual row, keeping their column, so the caret stays reachable on wrapped lines.
 | `ctrl+a` `ctrl+e` · `ctrl+u` `ctrl+k` · `ctrl+w` `alt+d` | line start/end · delete to start/end · delete word back/forward |
 | `alt+b` `alt+f` · `ctrl+←` `ctrl+→` | move by word |
 | `alt+pgup` `alt+pgdn` · `ctrl+home` `ctrl+end` · `ctrl+↑` `ctrl+↓` | transcript: previous/next prompt · top/bottom · one line |
+| `alt+t` | expand / fold every thinking block (finished ones show as `⚡ thinking · ~142 tokens`; the live one stays open while it streams) |
 | `shift+tab` | cycle thinking level (same as `ctrl+t`; selects upward when the completion popup is open) |
 | `pgup` / `pgdn` | scroll the transcript (auto-repins at the bottom) |
 | arrows · `home` · `end` · `backspace` · `delete` | edit the input (`↑`/`↓` follow wrapped lines) |

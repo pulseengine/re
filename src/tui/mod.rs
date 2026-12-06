@@ -5,6 +5,7 @@ mod format;
 mod history;
 mod render;
 mod scroll;
+mod toollabel;
 pub mod theme;
 mod wrap;
 
@@ -458,6 +459,8 @@ pub struct App {
     pub prompt_history: history::History,
     /// When ctrl+c last pressed on an empty idle input (a second press within 2s quits).
     pub last_ctrl_c: Option<Instant>,
+    /// alt+t: show every thinking block in full instead of a one-line summary.
+    pub thinking_expanded: bool,
     /// Transcript row at the top of the viewport, as last drawn.
     pub view_top: usize,
     /// Tab-completion popup + workspace index for the input box.
@@ -681,6 +684,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         input: Editor::default(),
         prompt_history: history::History::load(history::History::default_path()),
         last_ctrl_c: None,
+        thinking_expanded: false,
         view_top: 0,
         generating: false,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -936,6 +940,17 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             KeyCode::Char('f') | KeyCode::Right => {
                 app.input.word_right();
                 true
+            }
+            KeyCode::Char('t') => {
+                app.thinking_expanded = !app.thinking_expanded;
+                // Heights change; force a re-measure on the next draw.
+                app.measure_width = 0;
+                app.status_msg = Some((
+                    if app.thinking_expanded { "thinking: expanded" } else { "thinking: collapsed" }
+                        .into(),
+                    MsgKind::Info,
+                ));
+                return Ok(Action::Continue);
             }
             KeyCode::Char('d') => {
                 let to = app.input.word_right_target();
@@ -1784,6 +1799,8 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                     .then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
             }));
             app.generating = false;
+            // The last thinking block folds now that it's no longer live: heights changed.
+            app.measure_width = 0;
             app.turn_start = None;
             let mut parts: Vec<String> = Vec::new();
             if let Some((prompt, completion)) = usage {
