@@ -198,7 +198,8 @@ turn boundary when available, otherwise a chars/4 estimator (`agent::estimate_hi
 — used before the first report, after compaction (the summarizer's own usage describes the
 summary call, not the new conversation), and on resume.
 
-At every turn boundary over `threshold × max_tokens` ([context], default 0.75),
+At every turn boundary over `threshold × max_tokens` ([context], default 0.75) — and once
+at startup/resume, since a restored session's estimate is known before any request ships —
 `Agent::compact` runs: everything older than a recent tail (`COMPACT_KEEP_TAIL`, advanced
 forward to a user-message boundary so no tool result is orphaned) is rendered to plain text
 (capped, reasoning excluded) and summarized in one tools-less chat request; the new history

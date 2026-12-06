@@ -555,6 +555,11 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         app.transcript.extend(replay_history(msgs));
     }
 
+    // A resumed session can already sit over the compaction threshold (the estimate is
+    // known before any request is sent). Check now, not just at turn boundaries —
+    // otherwise the first message would ship an over-budget prompt to the server.
+    maybe_auto_compact(&mut app);
+
     let mut term = ratatui::init();
     let res = run_loop(&mut term, &mut app).await;
     ratatui::restore();
@@ -921,6 +926,9 @@ fn resume_session(app: &mut App, info: session::SessionInfo) {
             app.scroll = 0;
             app.status_msg = None;
             app.view = View::Main;
+            // Same as at startup: the resumed conversation may already be over the
+            // compaction threshold — compact before the next request ships it.
+            maybe_auto_compact(app);
         }
         Err(e) => {
             app.status_msg = Some((format!("resume failed: {e:#}"), MsgKind::Error));
@@ -1369,17 +1377,34 @@ pub(crate) fn compact_threshold(app: &App) -> u64 {
     ((budget as f64) * f64::from(app.cfg.context.threshold.clamp(0.05, 1.0))) as u64
 }
 
-/// Called at every turn boundary: when the estimated context occupancy reaches the
-/// configured threshold, summarize the older conversation automatically. The history is
-/// moved into a task (like `send_turn`) and comes back via a `Finished` event flagged by
-/// `compact_pending`; new turns are blocked while it runs.
+/// Pure trigger decision, shared by the turn boundary and the startup/resume paths:
+/// compact when occupancy reached the threshold, nothing is already in flight, and the
+/// history is long enough to have a summarizable prefix.
+fn compaction_due(
+    context_tokens: u64,
+    threshold: u64,
+    compact_pending: bool,
+    history: &[Value],
+) -> bool {
+    threshold > 0
+        && !compact_pending
+        && context_tokens >= threshold
+        && crate::agent::compaction_split(history, crate::agent::COMPACT_KEEP_TAIL).is_some()
+}
+
+/// Called at every turn boundary (and once at startup/resume): when the estimated context
+/// occupancy reaches the configured threshold, summarize the older conversation
+/// automatically. The history is moved into a task (like `send_turn`) and comes back via
+/// a `Finished` event flagged by `compact_pending`; new turns are blocked while it runs.
 fn maybe_auto_compact(app: &mut App) {
     let threshold = compact_threshold(app);
-    if threshold == 0 || app.compact_pending || app.context_tokens < threshold {
+    if !compaction_due(
+        app.context_tokens,
+        threshold,
+        app.compact_pending,
+        &app.history,
+    ) {
         return;
-    }
-    if crate::agent::compaction_split(&app.history, crate::agent::COMPACT_KEEP_TAIL).is_none() {
-        return; // history too short to compact — the meter may sit high on a fresh session
     }
 
     app.compact_pending = true;
@@ -1689,6 +1714,29 @@ mod tests {
 
     fn ed(lines: Vec<String>, row: usize, col: usize) -> Editor {
         Editor { lines, row, col }
+    }
+
+    #[test]
+    fn compaction_due_triggers_on_threshold_with_compactable_history() {
+        // A long enough history with a user boundary in the prefix → due at/over threshold.
+        let mut hist = Vec::new();
+        for i in 0..20 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            hist.push(json!({ "role": role, "content": format!("msg {i}") }));
+        }
+        assert!(compaction_due(100_000, 98_305, false, &hist));
+        assert!(compaction_due(98_305, 98_305, false, &hist)); // exactly at threshold
+        // Below threshold / already in flight / disabled (threshold 0) → not due.
+        assert!(!compaction_due(98_304, 98_305, false, &hist));
+        assert!(!compaction_due(200_000, 98_305, true, &hist));
+        assert!(!compaction_due(200_000, 0, false, &hist));
+        // History too short to have a summarizable prefix → never due, however high the meter.
+        assert!(!compaction_due(
+            200_000,
+            98_305,
+            false,
+            &[json!({ "role": "user", "content": "hi" })]
+        ));
     }
 
     #[test]

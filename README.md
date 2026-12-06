@@ -180,7 +180,8 @@ usage against `model.max_tokens`, the `│` marks the compaction threshold, and 
 warms from accent → warning as the threshold approaches (error past 100%). During a turn
 the meter moves live with the streamed tokens.
 
-When usage reaches `threshold × model.max_tokens` at the end of a turn, `re`
+When usage reaches `threshold × model.max_tokens` at the end of a turn — or immediately
+on startup/resume if a restored session already sits over the threshold — `re`
 automatically asks the model to summarize the older conversation and keeps a compact
 summary plus the recent messages (never splitting a tool call from its result). The
 compacted history is what gets persisted; a failed compaction leaves the conversation
