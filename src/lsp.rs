@@ -119,6 +119,10 @@ struct Inner {
     alive: AtomicBool,
     /// Latest diagnostics keyed by URI string; value is the count of problems.
     diags: Mutex<HashMap<String, usize>>,
+    /// Shared UI subscriber list (see [`LspManager::subscribe`]): poked whenever something
+    /// the sidebar shows changed — diagnostics published, server died — so the TUI refreshes
+    /// immediately instead of waiting for its poll tick.
+    ui_subs: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<()>>>>,
 }
 
 pub struct LspClient {
@@ -234,6 +238,9 @@ pub struct LspManager {
     /// Extensions whose candidates are all missing from `$PATH` → sidebar hint
     /// ("py: install pyright-langserver/pylsp"). Logged once per extension.
     missing: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// UI subscribers woken on any sidebar-visible change (see [`LspManager::subscribe`]);
+    /// shared with every running client's reader/dispatch tasks.
+    subs: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<()>>>>,
 }
 
 impl LspManager {
@@ -243,6 +250,24 @@ impl LspManager {
             root,
             clients: Mutex::new(HashMap::new()),
             missing: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            subs: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Subscribe to LSP state changes: fires when a server starts or dies, diagnostics are
+    /// published/cleared, or a missing-binary hint is recorded. The TUI selects on the
+    /// receiver so the sidebar updates immediately; the 2 s poll remains only as a backstop.
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subs.lock().unwrap_or_else(|p| p.into_inner()).push(tx);
+        rx
+    }
+
+    fn notify_subs(&self) {
+        if let Ok(subs) = self.subs.lock() {
+            for tx in subs.iter() {
+                let _ = tx.send(());
+            }
         }
     }
 
@@ -287,10 +312,11 @@ impl LspManager {
             if let Some(c) = map.get(&spec.name) {
                 c.clone()
             } else {
-                match start_server(&spec, &self.root).await {
+                match start_server(&spec, &self.root, self.subs.clone()).await {
                     Ok(c) => {
                         map.insert(spec.name.clone(), c.clone());
                         tracing::info!(server = %spec.name, "lsp started");
+                        self.notify_subs(); // new row appears in the sidebar now
                         c
                     }
                     Err(e) => {
@@ -319,6 +345,8 @@ impl LspManager {
         let hint = format!("{}: install {}", ext, cmds.join("/"));
         tracing::info!(ext = %ext, "no language server on PATH — {hint}");
         map.insert(ext.to_string(), hint);
+        drop(map);
+        self.notify_subs(); // hint row appears in the sidebar now
     }
 }
 
@@ -326,7 +354,11 @@ impl LspManager {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
-async fn start_server(spec: &LangSpec, root: &Path) -> Result<Arc<LspClient>> {
+async fn start_server(
+    spec: &LangSpec,
+    root: &Path,
+    ui_subs: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<()>>>>,
+) -> Result<Arc<LspClient>> {
     let mut cmd = Command::new(&spec.command);
     cmd.args(&spec.args)
         .current_dir(root)
@@ -358,6 +390,7 @@ async fn start_server(spec: &LangSpec, root: &Path) -> Result<Arc<LspClient>> {
         next_id: AtomicU64::new(0),
         alive: AtomicBool::new(true),
         diags: Mutex::new(HashMap::new()),
+        ui_subs,
     });
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -405,12 +438,20 @@ async fn start_server(spec: &LangSpec, root: &Path) -> Result<Arc<LspClient>> {
         });
     }
 
-    // Status task: mark down when the child exits.
+    // Status task: mark down when the child exits (and tell the UI right away).
     {
         let inner = inner.clone();
         tokio::spawn(async move {
             let _ = child.wait().await;
             inner.alive.store(false, Ordering::Relaxed);
+            // A dead server reports nothing: drop its stale diagnostic counts so the
+            // sidebar never shows "⚠5" from a process that is no longer running.
+            inner.diags.lock().await.clear();
+            if let Ok(subs) = inner.ui_subs.lock() {
+                for tx in subs.iter() {
+                    let _ = tx.send(());
+                }
+            }
         });
     }
 
@@ -464,11 +505,20 @@ async fn dispatch(inner: Arc<Inner>, server_name: String, msg: Value) {
                 .map(|a| a.len())
                 .unwrap_or(0);
             if !uri.is_empty() {
-                let mut diags = inner.diags.lock().await;
-                if count == 0 {
-                    diags.remove(uri);
-                } else {
-                    diags.insert(uri.to_string(), count);
+                {
+                    let mut diags = inner.diags.lock().await;
+                    if count == 0 {
+                        diags.remove(uri);
+                    } else {
+                        diags.insert(uri.to_string(), count);
+                    }
+                }
+                // Sidebar refreshes without waiting for the poll tick (diags lock released
+                // first so a concurrent status() poll never contends).
+                if let Ok(subs) = inner.ui_subs.lock() {
+                    for tx in subs.iter() {
+                        let _ = tx.send(());
+                    }
                 }
                 tracing::debug!(server = %server_name, uri, count, "lsp diagnostics updated");
             }
@@ -532,6 +582,7 @@ mod tests {
             },
         );
         let mgr = LspManager::new(cfg, PathBuf::from("/tmp"));
+        let mut ui = mgr.subscribe();
         let dir = std::env::temp_dir().join("re-lsp-missing-test");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("sample.zz");
@@ -539,6 +590,8 @@ mod tests {
 
         mgr.file_changed(&f).await;
         assert!(mgr.status().await.is_empty(), "nothing may start");
+        // The hint must wake the UI immediately, not wait for the poll tick.
+        assert!(ui.try_recv().is_ok(), "missing-binary hint must notify subscribers");
         let hints = mgr.missing_hints();
         assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("zz"), "{:?}", hints[0]);

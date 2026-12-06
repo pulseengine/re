@@ -111,6 +111,10 @@ fn hello_lsp() {
         // Nothing running yet.
         assert!(mgr.status().await.is_empty(), "no servers before any edit");
 
+        // Push-based UI updates: subscribing before the first start must yield wakeups for
+        // server-start and every diagnostics publish (the TUI selects on this channel).
+        let mut ui = mgr.subscribe();
+
         // The agent's write/edit path: notify the manager about the changed file.
         re::lsp::file_changed(&mgr, &source).await;
 
@@ -129,6 +133,13 @@ fn hello_lsp() {
             "hello_lsp: fake server never reported its diagnostic; last status: {:?}",
             mgr.status().await
         );
+
+        // At least the start + diagnostics-publish events must have arrived.
+        let mut wakeups = 0;
+        while ui.try_recv().is_ok() {
+            wakeups += 1;
+        }
+        assert!(wakeups >= 2, "expected start+diagnostics wakeups, got {wakeups}");
 
         // A second change must not duplicate the document or the diagnostic count.
         re::lsp::file_changed(&mgr, &source).await;

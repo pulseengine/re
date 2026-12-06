@@ -354,6 +354,9 @@ pub struct App {
     /// Sidebar hints for languages whose server binary is not on `$PATH`
     /// (e.g. "py: install pyright-langserver/pylsp").
     pub lsp_missing: Vec<String>,
+    /// Woken by the LSP manager whenever sidebar-visible state changes (diagnostics
+    /// published, server died, hint recorded) — refreshes immediately, no 2 s wait.
+    pub lsp_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     /// Session store; None when no state dir exists (persistence disabled).
     pub sessions_store: Option<session::Store>,
     /// The session being written to; created lazily on the first completed turn.
@@ -551,6 +554,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         mcp_status,
         lsp_status: Vec::new(),
         lsp_missing: Vec::new(),
+        lsp_rx: None,
         sessions_store,
         session: resumed_session,
         session_warned: false,
@@ -662,6 +666,12 @@ enum Action {
 
 async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     let mut events = EventStream::new();
+    // Push-based LSP sidebar updates (diagnostics/server state changes wake this loop).
+    if app.lsp.is_some() && app.lsp_rx.is_none() {
+        if let Some(mgr) = &app.lsp {
+            app.lsp_rx = Some(mgr.subscribe());
+        }
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     // Replace the startup placeholder sender with this long-lived pair.
     app.agent_tx = tx;
@@ -674,6 +684,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         // LSP status poll: every 2 s, refresh the sidebar's server list + diagnostic counts.
         // The interval is created once and re-armed after each fire (a fired sleep cannot be
         // re-polled, but resetting the deadline in place keeps a single timer alive).
+        // 2 s poll kept as a backstop; the event branch below is the fast path.
         let mut lsp_tick = if app.lsp.is_some() {
             Some(tokio::time::interval(std::time::Duration::from_secs(2)))
         } else {
@@ -703,6 +714,19 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                if let Some(mgr) = &app.lsp {
+                    app.lsp_status = mgr.status().await;
+                    app.lsp_missing = mgr.missing_hints();
+                }
+            }
+            // LSP state changed (diagnostics published/cleared, server died, missing-binary
+            // hint recorded): refresh the sidebar immediately instead of on the next tick.
+            _ = async {
+                match app.lsp_rx.as_mut() {
+                    Some(rx) => { rx.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if app.lsp.is_some() => {
                 if let Some(mgr) = &app.lsp {
                     app.lsp_status = mgr.status().await;
                     app.lsp_missing = mgr.missing_hints();
