@@ -49,6 +49,7 @@ pub struct Config {
     pub mcp: Vec<McpServer>,
     pub ui: UiConfig,
     pub session: SessionConfig,
+    pub context: ContextConfig,
 }
 
 impl Default for Config {
@@ -61,6 +62,28 @@ impl Default for Config {
             mcp: Vec::new(),
             ui: UiConfig::default(),
             session: SessionConfig::default(),
+            context: ContextConfig::default(),
+        }
+    }
+}
+
+/// Automatic context compaction: when the estimated session token count reaches
+/// `threshold × model.max_tokens`, the older conversation is summarized by the model and
+/// replaced with a compact summary plus the recent tail.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Run compaction automatically at turn boundaries (false = only show the meter).
+    pub auto_compact: bool,
+    /// Fraction (0..1] of `model.max_tokens` that triggers compaction. Default 0.75.
+    pub threshold: f32,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: true,
+            threshold: 0.75,
         }
     }
 }
@@ -302,6 +325,24 @@ mod tests {
         // Old configs without a [session] table must still parse.
         let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
         assert!(c.session.auto_resume);
+    }
+
+    #[test]
+    fn context_defaults_and_partial_override() {
+        // Old configs without a [context] table must still parse, with defaults.
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
+        assert!(c.context.auto_compact);
+        assert!((c.context.threshold - 0.75).abs() < f32::EPSILON);
+
+        // A partial [context] table fills the other field from its default.
+        let c: Config = toml::from_str("[context]\nauto_compact = false\n").unwrap();
+        assert!(!c.context.auto_compact);
+        assert!((c.context.threshold - 0.75).abs() < f32::EPSILON);
+
+        // Round-trips through save/load serialization.
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.context.auto_compact);
     }
 
     #[test]

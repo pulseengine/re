@@ -161,10 +161,35 @@ allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
 auto_resume = true   # resume this directory's most recent session on start
                      # (re --new always starts fresh, regardless)
 
+[context]
+auto_compact = true  # summarize older history automatically when the estimated
+                     # context reaches threshold × model.max_tokens at a turn boundary
+threshold = 0.75     # fraction (0..1] that triggers compaction; shown as the │
+                     # marker on the ctx meter in the title bar and sidebar
+
 [ui]
 theme = "dark"     # dark | light
 sidebar = true     # models + tools sidebar in the main view
 ```
+
+### Context meter & auto-compaction
+
+The title bar shows a context meter — `ctx [████████░░░░│░░░░] 52%` — where the fill is
+the estimated session token usage against `model.max_tokens`, the `│` marks the
+compaction threshold, and the color warms from accent → warning as the threshold
+approaches (error past 100%). The sidebar's CONTEXT section repeats the bar with exact
+token counts. During a turn the meter moves live with the streamed tokens.
+
+When usage reaches `threshold × model.max_tokens` at the end of a turn, `re`
+automatically asks the model to summarize the older conversation and keeps a compact
+summary plus the recent messages (never splitting a tool call from its result). The
+compacted history is what gets persisted; a failed compaction leaves the conversation
+untouched and retries at the next turn boundary. Set `auto_compact = false` to keep
+only the meter.
+
+Note: `model.max_tokens` also caps the model's per-response length, so treat it as your
+declared working window for both purposes — raise it (e.g. `16384`) if compaction fires
+before a response can finish.
 
 ## Troubleshooting
 

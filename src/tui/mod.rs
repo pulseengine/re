@@ -374,6 +374,12 @@ pub struct App {
     pub turn_start: Option<Instant>,
     /// Content tokens streamed so far in the current turn.
     pub tokens_this_turn: u64,
+    /// Estimated context occupancy of the conversation (tokens): server-reported usage at
+    /// the last turn boundary, or a chars/4 estimate before the first report / after
+    /// compaction. Drives the ctx meter and the auto-compaction trigger.
+    pub context_tokens: u64,
+    /// True while an automatic compaction request is in flight (blocks new turns).
+    pub compact_pending: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +510,10 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         frame_count: 0,
         turn_start: None,
         tokens_this_turn: 0,
+        // A resumed conversation starts with an estimated occupancy until the server
+        // reports real usage at the next turn boundary.
+        context_tokens: crate::agent::estimate_history_tokens(&resumed_msgs.clone().unwrap_or_default()),
+        compact_pending: false,
         cfg,
     };
 
@@ -896,6 +906,8 @@ fn resume_session(app: &mut App, info: session::SessionInfo) {
             app.transcript.clear();
             app.block_heights.clear();
             app.history = msgs.clone();
+            app.context_tokens = crate::agent::estimate_history_tokens(&msgs);
+            app.compact_pending = false;
             app.transcript.push(Block::Note(
                 NoteKind::Info,
                 format!("resumed session {} · {} messages", s.meta.id, msgs.len()),
@@ -922,6 +934,8 @@ fn start_new_session(app: &mut App) {
     app.transcript.clear();
     app.block_heights.clear();
     app.history.clear();
+    app.context_tokens = 0;
+    app.compact_pending = false;
     app.at_bottom = true;
     app.scroll = 0;
     app.status_msg = None;
@@ -1073,6 +1087,13 @@ fn replay_history(history: &[Value]) -> Vec<Block> {
 async fn send_turn(app: &mut App) {
     let text = app.input.text().trim().to_string();
     if text.is_empty() || app.generating {
+        return;
+    }
+    if app.compact_pending {
+        app.status_msg = Some((
+            "auto-compacting context — one moment…".into(),
+            MsgKind::Info,
+        ));
         return;
     }
 
@@ -1257,8 +1278,133 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
             if !parts.is_empty() {
                 app.status_msg = Some((parts.join(" · "), MsgKind::Info));
             }
+
+            // ---- context accounting + auto-compaction --------------------------
+            if app.compact_pending {
+                // The compaction request's own usage describes the *summary* call, not
+                // the new conversation size — re-estimate from the compacted history.
+                app.compact_pending = false;
+                app.context_tokens = crate::agent::estimate_history_tokens(&app.history);
+                app.transcript.push(Block::Note(
+                    NoteKind::Info,
+                    format!(
+                        "context compacted · {} messages kept · ~{} tokens",
+                        app.history.len(),
+                        app.context_tokens
+                    ),
+                ));
+            } else if let Some((prompt, completion)) = usage {
+                // The server's prompt count is the exact context size of the last
+                // request; +completion approximates what the next request will carry.
+                app.context_tokens = prompt.saturating_add(completion);
+            } else {
+                app.context_tokens = crate::agent::estimate_history_tokens(&app.history);
+            }
+            maybe_auto_compact(app);
+        }
+        AgentEvent::Compacted { history, error } => {
+            app.compact_pending = false;
+            match error {
+                Some(e) => {
+                    // The conversation is untouched; the meter stays hot and the next
+                    // turn boundary will retry.
+                    tracing::warn!("auto-compaction failed: {e}");
+                    app.transcript.push(Block::Note(
+                        NoteKind::Error,
+                        format!("auto-compaction failed (continuing uncompacted): {e}"),
+                    ));
+                }
+                None => {
+                    let kept = history.len();
+                    persist_session(app, &history);
+                    app.history = history;
+                    // The summarizer's usage describes the summary call, not the new
+                    // conversation — re-estimate from the compacted history.
+                    app.context_tokens = crate::agent::estimate_history_tokens(&app.history);
+                    app.transcript.push(Block::Note(
+                        NoteKind::Info,
+                        format!(
+                            "context compacted · {kept} messages kept · ~{} tokens",
+                            app.context_tokens
+                        ),
+                    ));
+                }
+            }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-compaction
+// ---------------------------------------------------------------------------
+
+/// Context budget in tokens: `model.max_tokens` from the config is the deployment's
+/// declared working window (see README — the compaction threshold is a fraction of it).
+pub(crate) fn context_budget(app: &App) -> u64 {
+    app.cfg.model.max_tokens as u64
+}
+
+/// Threshold in tokens for auto-compaction (0 when disabled or no budget).
+pub(crate) fn compact_threshold(app: &App) -> u64 {
+    let budget = context_budget(app);
+    if budget == 0 || !app.cfg.context.auto_compact {
+        return 0;
+    }
+    ((budget as f64) * f64::from(app.cfg.context.threshold.clamp(0.05, 1.0))) as u64
+}
+
+/// Called at every turn boundary: when the estimated context occupancy reaches the
+/// configured threshold, summarize the older conversation automatically. The history is
+/// moved into a task (like `send_turn`) and comes back via a `Finished` event flagged by
+/// `compact_pending`; new turns are blocked while it runs.
+fn maybe_auto_compact(app: &mut App) {
+    let threshold = compact_threshold(app);
+    if threshold == 0 || app.compact_pending || app.context_tokens < threshold {
+        return;
+    }
+    if crate::agent::compaction_split(&app.history, crate::agent::COMPACT_KEEP_TAIL).is_none() {
+        return; // history too short to compact — the meter may sit high on a fresh session
+    }
+
+    app.compact_pending = true;
+    let pct = app.cfg.context.threshold * 100.0;
+    app.transcript.push(Block::Note(
+        NoteKind::Info,
+        format!(
+            "auto-compacting context (~{} of ~{threshold} tokens, {pct:.0}% of budget)…",
+            app.context_tokens
+        ),
+    ));
+
+    // The live history stays in `app.history` until compaction succeeds — a failed
+    // attempt must never lose the conversation.
+    let hist_for_task = app.history.clone();
+    let tx = app.agent_tx.clone();
+    let agent = app.agent.clone();
+    let cfg_snapshot = TurnConfig {
+        model: app.active_model.clone().unwrap_or_default(),
+        params: SamplingParams {
+            temperature: app.cfg.model.temperature,
+            top_p: app.cfg.model.top_p,
+            top_k: app.cfg.model.top_k,
+            max_tokens: app.cfg.model.max_tokens,
+        },
+        reasoning_effort: None, // summaries don't need thinking tokens
+        system_prompt: String::new(),
+    };
+    tokio::spawn(async move {
+        let ev = match agent.compact(hist_for_task, &cfg_snapshot).await {
+            Ok((hist, _usage)) => AgentEvent::Compacted {
+                history: hist,
+                error: None,
+            },
+            Err(e) => AgentEvent::Compacted {
+                history: Vec::new(),
+                error: Some(format!("{e:#}")),
+            },
+        };
+        let _ = tx.send(ev);
+    });
 }
 
 // ---------------------------------------------------------------------------

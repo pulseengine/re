@@ -44,7 +44,7 @@ flowchart LR
 ```
 
 One runtime, two cooperating async tasks. The agent task never touches the terminal; it
-emits an `AgentEvent` stream (`Token`, `ToolStart/Done`, `Note`, `Finished`). Cancellation
+emits an `AgentEvent` stream (`Token`, `ToolStart/Done`, `Note`, `Finished`, `Compacted`). Cancellation
 is a shared `AtomicBool`; Ctrl+C flips it and drops the SSE body mid-stream. File tools run
 via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60 s, cap
 300 s) plus `kill_on_drop`, so neither can stall rendering. Dispatch enforces
@@ -58,7 +58,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `config.rs` | TOML schema, defaults, load/save (atomic tmp+rename), path precedence `--config > $RE_CONFIG > ~/.config/re/config.toml` |
 | `llmster.rs` | model discovery + active-model detection; server health probe |
 | `openai.rs` | `/v1/chat/completions` streaming client: SSE line parser, tool-call delta accumulation by index |
-| `agent.rs` | the loop: system+history → stream → execute tool calls → append results → repeat until the model stops calling tools (esc cancels) |
+| `agent.rs` | the loop: system+history → stream → execute tool calls → append results → repeat until the model stops calling tools (esc cancels); auto-compaction (`compact`: summarize everything older than a user-boundary tail, protocol-safe) and the chars/4 history token estimator |
 | `tools/mod.rs` | registry + built-ins; output contracts (truncation caps, binary detection) |
 | `diff.rs` | `similar`-based unified diff (+context 3) and `+N −M` stats |
 | `mcp.rs` | stdio JSON-RPC 2.0 client: Content-Length framing, id-correlated requests, initialize handshake, `tools/list`, `tools/call`; dead-process detection |
@@ -96,6 +96,11 @@ cwd = ""           # optional working directory for the server process
 
 [session]
 auto_resume = true   # resume the most recent session for this cwd on start
+
+[context]
+auto_compact = true  # summarize older history at a turn boundary when estimated
+                     # context reaches threshold × model.max_tokens
+threshold = 0.75     # trigger fraction; drawn as the │ marker on the ctx meter
 
 [ui]
 theme = "dark"     # dark | light
@@ -180,6 +185,26 @@ the next start resumes the most recent session for that cwd (unless `--new` or
   via the `error:` prefix convention, never stored), and takes its lock. The title bar
   shows a short session id; `ctrl+o` opens the picker (resume / new / delete-with-confirmation
   / refresh). `re sessions [--rm <id>]` does the same from the shell.
+
+## Context meter & auto-compaction
+
+The title bar carries a context meter (`ctx [████████░░░░│░░░░] 52%`): fill = estimated
+session token usage vs `[model].max_tokens`, `│` = the `[context].threshold` marker, color
+zones accent → warning (approaching) → error (>100%). The sidebar repeats it with exact
+token counts; during a turn the estimate moves live with streamed tokens.
+
+Occupancy is the server-reported `usage.prompt_tokens + completion_tokens` at the last
+turn boundary when available, otherwise a chars/4 estimator (`agent::estimate_history_tokens`)
+— used before the first report, after compaction (the summarizer's own usage describes the
+summary call, not the new conversation), and on resume.
+
+At every turn boundary over `threshold × max_tokens` ([context], default 0.75),
+`Agent::compact` runs: everything older than a recent tail (`COMPACT_KEEP_TAIL`, advanced
+forward to a user-message boundary so no tool result is orphaned) is rendered to plain text
+(capped, reasoning excluded) and summarized in one tools-less chat request; the new history
+is `[summary-user, ack-assistant] ++ tail`. Success replaces `app.history` and persists via
+the normal shrink-rewrite sync; failure keeps the conversation untouched, notes the error,
+and retries at the next boundary. New turns are blocked while a compaction is in flight.
 
 ## TUI state machine
 

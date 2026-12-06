@@ -271,18 +271,152 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         let short: String = s.meta.id.chars().take(8).collect();
         spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
+    // Context meter (top-right): full bar when there is room, percent-only otherwise.
+    let meter = ctx_meter(app, theme, width as usize);
+    let meter_w: usize = meter.iter().map(|s| s.content.chars().count()).sum();
+
     let right = if app.generating {
-        format!("{} thinking…", SPINNER[app.frame_count % SPINNER.len()])
+        format!("{} ", SPINNER[app.frame_count % SPINNER.len()])
     } else {
         String::new()
     };
     let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let pad = (width as usize).saturating_sub(left_w + right.chars().count());
+    let used = left_w + meter_w + right.chars().count();
+    let pad = (width as usize).saturating_sub(used);
     spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(meter);
     if !right.is_empty() {
         spans.push(Span::styled(right, theme.base().fg(theme.warning)));
     }
     spans
+}
+
+/// Width of the block bar in the ctx meter (cells).
+pub const CTX_BAR_W: usize = 16;
+
+/// Current context occupancy estimate for display: the last turn boundary's figure plus a
+/// live approximation (streamed tokens) while a turn runs, so the marker moves.
+fn ctx_used(app: &App) -> u64 {
+    if app.generating {
+        app.context_tokens.saturating_add(app.tokens_this_turn)
+    } else {
+        app.context_tokens
+    }
+}
+
+/// The meter cells: `bar_w` wide, `█` filled up to `frac`, `░` beyond, and a `│` threshold
+/// marker at the `thr` column (clamped inside the bar). Pure — unit-tested.
+fn ctx_bar_cells(frac: f64, thr: f64, bar_w: usize) -> String {
+    let filled = (frac.clamp(0.0, 1.0) * bar_w as f64).round() as usize;
+    let marker = ((thr * bar_w as f64).round() as usize).clamp(1, bar_w.saturating_sub(1));
+    (0..bar_w)
+        .map(|i| {
+            if i == marker {
+                '│'
+            } else if i < filled {
+                '█'
+            } else {
+                '░'
+            }
+        })
+        .collect()
+}
+
+/// Token counts for display: `950`, `3.2k`, `16k`.
+fn fmt_tokens(n: u64) -> String {
+    if n < 1_000 {
+        format!("{n}")
+    } else if n < 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{:.0}k", n as f64 / 1_000.0)
+    }
+}
+
+/// `ctx [████████░░░░│░░░░] 52%` — fill color tracks proximity to the compaction
+/// threshold (accent → warning as it approaches, error past 100%); the `│` marker is
+/// bold warning so it stays visible under the fill. Degraded to a bare percent on narrow
+/// terminals; empty when there is no budget.
+fn ctx_meter(app: &App, theme: &Theme, width: usize) -> Vec<Span<'static>> {
+    let budget = super::context_budget(app);
+    if budget == 0 {
+        return vec![];
+    }
+    let thr = app.cfg.context.threshold.clamp(0.05, 1.0) as f64;
+    let used = ctx_used(app);
+    let frac = used as f64 / budget as f64;
+    let pct = (frac * 100.0).round() as u64;
+
+    // Narrow terminals: percent only, and nothing at all when even that does not fit.
+    if width < left_title_width(app) + 12 {
+        return vec![];
+    }
+    if width < left_title_width(app) + CTX_BAR_W + 12 {
+        let color = ctx_zone_color(frac, thr, theme);
+        return vec![Span::styled(format!("ctx {pct}%"), theme.base().fg(color))];
+    }
+
+    let fill_color = ctx_zone_color(frac, thr, theme);
+    let cells: Vec<char> = ctx_bar_cells(frac, thr, CTX_BAR_W).chars().collect();
+    let mut spans = vec![Span::styled("ctx [", theme.muted_style())];
+    // Group runs of identical cells so the marker keeps its own style.
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &mut Vec<char>, spans: &mut Vec<Span<'static>>| {
+        if run.is_empty() {
+            return;
+        }
+        let s: String = run.drain(..).collect();
+        let style = match s.chars().next().unwrap_or(' ') {
+            '█' => theme.base().fg(fill_color),
+            _ => theme.muted_style(), // '░'
+        };
+        spans.push(Span::styled(s, style));
+    };
+    for ch in cells {
+        if ch == '│' {
+            flush(&mut run, &mut spans);
+            spans.push(Span::styled(
+                "│".to_string(),
+                theme.base().fg(theme.warning).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            run.push(ch);
+        }
+    }
+    flush(&mut run, &mut spans);
+    let pct_style = if pct >= 100 {
+        theme.base().fg(theme.error).add_modifier(Modifier::BOLD)
+    } else {
+        theme.base().fg(fill_color)
+    };
+    spans.push(Span::styled("]", theme.muted_style()));
+    spans.push(Span::styled(format!(" {pct}%"), pct_style));
+    spans
+}
+
+/// Color zone for the fill: error past 100%, warning within 15 points of the threshold,
+/// accent otherwise.
+fn ctx_zone_color(frac: f64, thr: f64, theme: &Theme) -> ratatui::style::Color {
+    if frac >= 1.0 {
+        theme.error
+    } else if frac >= thr - 0.15 {
+        theme.warning
+    } else {
+        theme.accent
+    }
+}
+
+/// Character width of the title's left-hand content (used for narrow-terminal guards).
+fn left_title_width(app: &App) -> usize {
+    let mut w = " re".chars().count() + 2;
+    match &app.active_model {
+        Some(m) => w += m.chars().count(),
+        None => w += "no model".chars().count(),
+    }
+    if app.session.is_some() {
+        w += 2 + 8; // "  s:" + short id
+    }
+    w
 }
 
 /// Extracts the file path from a tool args preview (`{"path": "...", ...}`,
@@ -494,6 +628,38 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             Span::styled(format!("  mcp {name} "), theme.muted_style()),
             Span::styled(dot, style),
         ]));
+    }
+    // Context occupancy: the same meter as the title bar plus exact token counts.
+    let budget = super::context_budget(app);
+    if budget > 0 {
+        out.push(Line::default());
+        out.push(Line::from(Span::styled(
+            "CONTEXT",
+            theme.accent_style().add_modifier(Modifier::BOLD),
+        )));
+        // The sidebar is 30 wide; render a slightly narrower bar than the title's.
+        let used = ctx_used(app);
+        let thr = app.cfg.context.threshold.clamp(0.05, 1.0) as f64;
+        let frac = used as f64 / budget as f64;
+        let cells: Vec<char> = ctx_bar_cells(frac, thr, 20).chars().collect();
+        let fill_color = ctx_zone_color(frac, thr, theme);
+        out.push(Line::from(Span::styled(
+            cells.into_iter().collect::<String>(),
+            theme.base().fg(fill_color),
+        )));
+        let auto = if app.cfg.context.auto_compact {
+            format!("auto@{:.0}%", app.cfg.context.threshold * 100.0)
+        } else {
+            "auto off".into()
+        };
+        out.push(Line::from(Span::styled(
+            format!(
+                "  {} / {} tok · {auto}",
+                fmt_tokens(used),
+                fmt_tokens(budget)
+            ),
+            theme.muted_style(),
+        )));
     }
     out
 }
@@ -878,7 +1044,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let rows: [(&str, &str); 16] = [
+    let rows: [(&str, &str); 17] = [
         ("enter", "send message"),
         ("ctrl+j", "newline in input"),
         ("esc", "cancel generation (while running)"),
@@ -915,6 +1081,10 @@ fn draw_help(f: &mut Frame, app: &App) {
         (
             "diff viewer: esc or q",
             "close; arrows/pgup/pgdn/space scroll",
+        ),
+        (
+            "context meter",
+            "top-right bar: tokens vs model.max_tokens; │ = auto-compact threshold ([context] in config.toml)",
         ),
     ];
     let mut lines = vec![Line::default()];
@@ -986,5 +1156,50 @@ mod tests {
         assert_eq!(truncate_chars("short", 10), "short");
         assert_eq!(truncate_chars("abcdef", 6), "abcdef");
         assert_eq!(truncate_chars("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn ctx_bar_cells_fill_and_marker() {
+        // Char-position helper ('│' is multi-byte; str::find would give byte offsets).
+        let col = |s: &str, ch: char| s.chars().position(|c| c == ch);
+        // 75% threshold on a 16-cell bar → marker at column 12.
+        let cells = ctx_bar_cells(0.5, 0.75, 16);
+        assert_eq!(cells.chars().count(), 16);
+        assert_eq!(cells.matches('█').count(), 8); // 0.5 * 16
+        assert_eq!(col(&cells, '│'), Some(12));
+        let chars: Vec<char> = cells.chars().collect();
+        assert_eq!(&chars[..8], &['█'; 8]);
+        assert!(cells.contains('░'));
+
+        // Empty and full extremes; >100% clamps to a full bar (marker still visible).
+        let empty = ctx_bar_cells(0.0, 0.75, 16);
+        assert_eq!(empty.matches('█').count(), 0);
+        assert_eq!(col(&empty, '│'), Some(12));
+        let full = ctx_bar_cells(1.4, 0.75, 16);
+        assert_eq!(full.matches('█').count(), 15); // every cell but the marker
+        assert_eq!(col(&full, '│'), Some(12));
+
+        // Rounding: 0.53 * 16 = 8.48 → 8 filled; threshold markers stay inside the bar.
+        assert_eq!(ctx_bar_cells(0.53, 0.75, 16).matches('█').count(), 8);
+        assert_eq!(col(&ctx_bar_cells(0.5, 0.0, 16), '│'), Some(1)); // clamped low
+        assert_eq!(col(&ctx_bar_cells(0.5, 1.0, 16), '│'), Some(15)); // clamped high
+    }
+
+    #[test]
+    fn fmt_tokens_buckets() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(950), "950");
+        assert_eq!(fmt_tokens(3_200), "3.2k");
+        assert_eq!(fmt_tokens(16_384), "16k");
+    }
+
+    #[test]
+    fn ctx_zone_color_tracks_proximity() {
+        let theme = Theme::by_name("dark");
+        // 15 points below the threshold is still calm; within 15 points it warms up.
+        assert_eq!(ctx_zone_color(0.50, 0.75, &theme), theme.accent);
+        assert_eq!(ctx_zone_color(0.61, 0.75, &theme), theme.warning);
+        assert_eq!(ctx_zone_color(0.80, 0.75, &theme), theme.warning);
+        assert_eq!(ctx_zone_color(1.0, 0.75, &theme), theme.error);
     }
 }
