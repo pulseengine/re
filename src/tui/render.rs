@@ -220,7 +220,11 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             (msg.clone(), style)
         }
         None if app.generating => {
-            let mut r = "esc cancel · ctrl+q quit".to_string();
+            let queued = match app.queue.len() {
+                0 => String::new(),
+                n => format!("queued {n}/{} · ", super::queue::PromptQueue::CAP),
+            };
+            let mut r = format!("{queued}esc cancel · ctrl+q quit");
             // Live decode throughput; hidden until at least one token has streamed.
             // Uses first-token timing (decode-only) when available, falling back to
             // wall-clock-per-turn for the first second before any tokens arrive.
@@ -1394,7 +1398,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     }
     let area = f.area();
     let rows: &[(&str, &str)] = &[
-        ("enter", "send message"),
+        ("enter", "send message — while a turn runs it queues up to 3; alt+↑ pulls the newest back"),
         ("/clear", "clear the screen (conversation stays in context)"),
         ("/help /models /sessions", "also /settings /diff /thinking /quit — same as the ctrl keys"),
         ("ctrl+r", "search past prompts: type words, ↑↓ / ctrl+r select, enter uses it, del removes it"),

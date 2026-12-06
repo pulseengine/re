@@ -5,6 +5,7 @@ mod format;
 mod histsearch;
 mod history;
 mod mention;
+mod queue;
 mod render;
 mod scroll;
 mod toollabel;
@@ -481,6 +482,12 @@ pub struct App {
     pub thinking_expanded: bool,
     /// alt+e: show tool output in full (capped) instead of its one-line summary.
     pub tools_expanded: bool,
+    /// Prompts typed while a turn runs (at most `PromptQueue::CAP`); sent in order afterwards.
+    pub queue: queue::PromptQueue,
+    /// The visible error is the queue-full rejection (cleared once the queue moves on).
+    pub queue_full_shown: bool,
+    /// The running turn reported an error (queued prompts are not sent after a failure).
+    pub turn_errored: bool,
     /// `turn_start` carried to the Finished handler so the footer can show wall time.
     pub turn_start_for_footer: Option<Instant>,
     /// Transcript row at the top of the viewport, as last drawn.
@@ -708,6 +715,9 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         last_ctrl_c: None,
         thinking_expanded: false,
         tools_expanded: false,
+        queue: queue::PromptQueue::default(),
+        queue_full_shown: false,
+        turn_errored: false,
         turn_start_for_footer: None,
         view_top: 0,
         generating: false,
@@ -847,7 +857,10 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 _ => {}
             },
             a = rx.recv() => match a {
-                Some(ev) => apply_agent_event(app, ev),
+                Some(ev) => {
+                    apply_agent_event(app, ev);
+                    drain_queue(app).await;
+                }
                 None => break, // all senders dropped — should not happen (app holds one)
             },
             // 10 Hz redraw while a turn runs: keeps the spinner and the tok/s
@@ -993,6 +1006,10 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
                 app.input.delete_to(to);
                 true
             }
+            KeyCode::Up => {
+                dequeue_last(app);
+                return Ok(Action::Continue);
+            }
             KeyCode::PageUp | KeyCode::PageDown => {
                 jump_prompt(app, k.code == KeyCode::PageDown);
                 return Ok(Action::Continue);
@@ -1021,7 +1038,8 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     if k.code == KeyCode::Esc {
         if app.generating {
             app.cancel.store(true, Ordering::Relaxed);
-            app.status_msg = Some(("cancelling…".into(), MsgKind::Info));
+            let n = discard_queue(app);
+            app.status_msg = Some((cancelling_message(n), MsgKind::Info));
         }
         return Ok(Action::Continue);
     }
@@ -1157,7 +1175,8 @@ fn history_next(app: &mut App) -> bool {
 fn ctrl_c(app: &mut App) -> Action {
     if app.generating {
         app.cancel.store(true, Ordering::Relaxed);
-        app.status_msg = Some(("cancelling…".into(), MsgKind::Info));
+        let n = discard_queue(app);
+        app.status_msg = Some((cancelling_message(n), MsgKind::Info));
     } else if !app.input.is_empty() {
         let t = app.input.text();
         app.prompt_history.push_session(&t);
@@ -1664,12 +1683,98 @@ fn replay_history(history: &[Value]) -> Vec<Block> {
 // Sending a turn
 // ---------------------------------------------------------------------------
 
+/// Enter on the input: send now when idle, otherwise queue (see `enqueue_prompt`).
 async fn send_turn(app: &mut App) {
     let text = app.input.text().trim().to_string();
-    if text.is_empty() || app.generating {
+    if text.is_empty() {
         return;
     }
+    if app.generating || app.compact_pending {
+        enqueue_prompt(app, text);
+        return;
+    }
+    start_turn(app, text, true).await;
+}
 
+/// Queue `text` behind the running turn, or refuse when `PromptQueue::CAP` prompts already wait
+/// (the draft stays in the input so nothing is lost).
+fn enqueue_prompt(app: &mut App, text: String) {
+    match app.queue.push(text) {
+        Ok(_) => {
+            app.input = Editor::default();
+            app.completion.close();
+            if app.queue_full_shown {
+                app.status_msg = None;
+                app.queue_full_shown = false;
+            }
+        }
+        Err(queue::Full) => {
+            app.status_msg = Some((queue_full_message(), MsgKind::Error));
+            app.queue_full_shown = true;
+        }
+    }
+}
+
+fn queue_full_message() -> String {
+    format!(
+        "queue full ({cap}/{cap}): wait until the queued prompts are processed before sending more",
+        cap = queue::PromptQueue::CAP
+    )
+}
+
+/// Drop every waiting prompt (cancel / failed turn). They go to the session history so `↑`
+/// still recalls them. Returns how many were dropped.
+fn discard_queue(app: &mut App) -> usize {
+    let dropped = app.queue.take_all();
+    for t in &dropped {
+        app.prompt_history.push_session(t);
+    }
+    dropped.len()
+}
+
+/// "cancelling…" plus a note about prompts that were waiting.
+fn cancelling_message(dropped: usize) -> String {
+    match dropped {
+        0 => "cancelling…".to_string(),
+        n => format!("cancelling… {n} queued prompt{} discarded (↑ recalls)", if n == 1 { "" } else { "s" }),
+    }
+}
+
+/// alt+↑: pull the newest queued prompt back into the (empty) input to edit it.
+fn dequeue_last(app: &mut App) {
+    if !app.input.is_empty() {
+        app.status_msg = Some(("clear the input first (ctrl+c), then alt+↑ pulls a queued prompt back".into(), MsgKind::Info));
+        return;
+    }
+    if let Some(t) = app.queue.pop_last() {
+        app.input.set_text(&t);
+        app.completion.close();
+    }
+}
+
+/// Start queued prompts, oldest first, while nothing is running. Stops (and discards the rest)
+/// if one cannot be started, since the next would fail the same way.
+async fn drain_queue(app: &mut App) {
+    while !app.generating && !app.compact_pending {
+        let Some(text) = app.queue.pop() else { break };
+        if !start_turn(app, text.clone(), false).await {
+            app.prompt_history.push_session(&text);
+            let n = discard_queue(app);
+            if n > 0 {
+                app.status_msg = Some((
+                    format!("{n} more queued prompt{} discarded (↑ recalls)", if n == 1 { "" } else { "s" }),
+                    MsgKind::Error,
+                ));
+            }
+            break;
+        }
+    }
+}
+
+/// Run `text` as the next turn (or a local slash command). `from_input`: the text came from the
+/// input box, which is cleared once the turn starts. Returns false when nothing could start
+/// (the draft is then left in the input).
+async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
     // Slash commands (like Linux's `clear`): /clear wipes the visible transcript.
     // The conversation itself stays intact — history and the session file are untouched,
     // so the model still sees everything from previous turns.
@@ -1681,19 +1786,14 @@ async fn send_turn(app: &mut App) {
             NoteKind::Info,
             format!("screen cleared · {kept} messages still in context"),
         ));
-        app.input = Editor::default();
-        app.completion.close();
+        if from_input {
+            app.input = Editor::default();
+            app.completion.close();
+        }
         app.scroll = 0;
         app.at_bottom = true;
         app.status_msg = None;
-        return;
-    }
-    if app.compact_pending {
-        app.status_msg = Some((
-            "auto-compacting context — one moment…".into(),
-            MsgKind::Info,
-        ));
-        return;
+        return true;
     }
 
     // Resolve the model for this request (settings may have changed the server). A pinned
@@ -1707,15 +1807,13 @@ async fn send_turn(app: &mut App) {
         }
         Err(e) => {
             app.status_msg = Some((format!("model resolve failed: {e:#}"), MsgKind::Error));
-            return;
+            return false;
         }
     };
     // Fail fast on a pinned Copilot model that can't serve /chat/completions (the API would
     // 400 mid-turn with "not accessible via the /chat/completions endpoint").
     if let Some(m) = app.models.iter().find(|m| m.id == model_id) {
         if m.via_copilot && !m.chat_completions {
-            app.generating = false;
-            app.transcript.pop(); // remove the user message we just pushed
             app.status_msg = Some((
                 format!(
                     "{} does not support /chat/completions yet — press ctrl+l and pick another model",
@@ -1723,7 +1821,7 @@ async fn send_turn(app: &mut App) {
                 ),
                 MsgKind::Error,
             ));
-            return;
+            return false;
         }
     }
     app.active_model = Some(model_id.clone());
@@ -1741,8 +1839,11 @@ async fn send_turn(app: &mut App) {
     if let Some(line) = mention::summary(&attached) {
         app.transcript.push(Block::Footer(line));
     }
-    app.input = Editor::default();
-    app.completion.close();
+    if from_input {
+        app.input = Editor::default();
+        app.completion.close();
+    }
+    app.turn_errored = false;
     app.generating = true;
     app.cancel.store(false, Ordering::Relaxed);
     app.at_bottom = true;
@@ -1797,6 +1898,7 @@ async fn send_turn(app: &mut App) {
             }
         }
     });
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1924,6 +2026,7 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         AgentEvent::Note(kind, msg) => {
             app.transcript.push(Block::Note(kind, msg.clone()));
             if kind == NoteKind::Error {
+                app.turn_errored = true;
                 app.status_msg = Some((msg, MsgKind::Error));
             }
         }
@@ -1948,6 +2051,19 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
             // The last thinking block folds now that it's no longer live: heights changed.
             app.measure_width = 0;
             app.turn_start_for_footer = app.turn_start.take();
+            if app.queue_full_shown {
+                app.status_msg = None;
+                app.queue_full_shown = false;
+            }
+            if app.turn_errored {
+                let n = discard_queue(app);
+                if n > 0 {
+                    app.transcript.push(Block::Note(
+                        NoteKind::Error,
+                        format!("{n} queued prompt{} not sent because the turn failed (↑ recalls)", if n == 1 { "" } else { "s" }),
+                    ));
+                }
+            }
             let elapsed = app.turn_start_for_footer.take().map(|t| t.elapsed().as_secs_f64());
             if let Some(text) = turn_footer(usage, rate, elapsed) {
                 app.transcript.push(Block::Footer(text));
@@ -2489,6 +2605,19 @@ mod tests {
         assert_eq!(turn_footer(None, None, Some(5.0)), None, "time alone is noise");
         assert_eq!(turn_footer(None, None, None), None);
         assert_eq!(turn_footer(Some((9, 1)), None, Some(0.02)).as_deref(), Some("9 in · 1 out"));
+    }
+
+    #[test]
+    fn queue_full_message_names_the_cap_and_the_rule() {
+        let m = queue_full_message();
+        assert!(m.contains("3/3") && m.contains("queued prompts are processed"), "{m}");
+    }
+
+    #[test]
+    fn cancelling_message_reports_discarded_prompts() {
+        assert_eq!(cancelling_message(0), "cancelling…");
+        assert_eq!(cancelling_message(1), "cancelling… 1 queued prompt discarded (↑ recalls)");
+        assert_eq!(cancelling_message(3), "cancelling… 3 queued prompts discarded (↑ recalls)");
     }
 
     #[test]

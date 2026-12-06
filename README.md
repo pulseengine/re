@@ -87,6 +87,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
 | `ctrl+r` · `/history` | search past prompts: type words (all must appear, any order, any case; hits are underlined), `↑`/`↓`/`ctrl+r` select, `enter` puts it in the input, `del` removes it from history, `esc` closes. Cleared drafts are not searchable |
+| `enter` while a turn runs | queues the prompt (up to 3; the status bar shows `queued n/3`); they are sent one after another when the turn ends. A 4th is refused with an error and stays in the input. `esc`/`ctrl+c` cancel the turn and discard the queue (`↑` recalls the prompts); a failed turn discards it too. `alt+↑` pulls the newest queued prompt back into an empty input |
 | `ctrl+c` | cancel a running turn · clear the draft (`↑` recalls it) · twice on an empty input quits |
 | `ctrl+a` `ctrl+e` · `ctrl+u` `ctrl+k` · `ctrl+w` `alt+d` | line start/end · delete to start/end · delete word back/forward |
 | `alt+b` `alt+f` · `ctrl+←` `ctrl+→` | move by word |
