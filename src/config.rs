@@ -123,6 +123,87 @@ pub struct LspServerCmd {
     pub args: Vec<String>,
 }
 
+/// When auto-compaction fires, as a share of the context budget: `auto` (the default) means
+/// [`CompactThreshold::AUTO_FRACTION`] of the selected model's window; a number overrides it.
+/// In the config file it is `"auto"` or a fraction such as `0.5`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompactThreshold {
+    Auto,
+    Fraction(f32),
+}
+
+impl CompactThreshold {
+    /// Share of the context window `auto` stands for.
+    pub const AUTO_FRACTION: f32 = 0.75;
+    /// Smallest custom fraction accepted from the settings page.
+    pub const MIN: f32 = 0.05;
+
+    /// The fraction of the budget that triggers compaction. Out-of-range numbers written by hand
+    /// into the config file are clamped to `MIN..=1.0` rather than rejected.
+    pub fn fraction(self) -> f32 {
+        match self {
+            Self::Auto => Self::AUTO_FRACTION,
+            Self::Fraction(f) if f.is_finite() => f.clamp(Self::MIN, 1.0),
+            Self::Fraction(_) => Self::AUTO_FRACTION,
+        }
+    }
+
+    /// Parse what the settings page accepts: `auto` (or empty), a fraction `0.05..=1`, or a
+    /// percentage like `50%`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_lowercase();
+        if s.is_empty() || s == "auto" {
+            return Ok(Self::Auto);
+        }
+        let (num, scale) = match s.strip_suffix('%') {
+            Some(p) => (p.trim(), 100.0),
+            None => (s.as_str(), 1.0),
+        };
+        let v: f32 = num.parse().map_err(|_| "`auto`, a fraction like 0.50, or a percentage like 50%".to_string())?;
+        let f = v / scale;
+        if !(Self::MIN..=1.0).contains(&f) {
+            return Err(format!("between {} and 1.0 (or 5%–100%)", Self::MIN));
+        }
+        Ok(Self::Fraction(f))
+    }
+
+    /// What the settings page shows: `auto` or the fraction to two places (`0.50`).
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Fraction(f) => format!("{f:.2}"),
+        }
+    }
+}
+
+impl serde::Serialize for CompactThreshold {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            // Via the shortest decimal text so 0.7f32 is written as 0.7, not 0.699999988….
+            Self::Fraction(f) => s.serialize_f64(f.to_string().parse().unwrap_or(0.75)),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CompactThreshold {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Num(f64),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Num(n) => Ok(Self::Fraction(n as f32)),
+            Raw::Text(t) if t.trim().eq_ignore_ascii_case("auto") => Ok(Self::Auto),
+            Raw::Text(t) => Err(serde::de::Error::custom(format!(
+                "threshold must be \"auto\" or a number, got {t:?}"
+            ))),
+        }
+    }
+}
+
 /// Automatic context compaction: when the estimated session token count reaches
 /// `threshold × context budget`, the older conversation is summarized by the model and
 /// replaced with a compact summary plus the recent tail. The budget is the server-reported
@@ -132,15 +213,16 @@ pub struct LspServerCmd {
 pub struct ContextConfig {
     /// Run compaction automatically at turn boundaries (false = only show the meter).
     pub auto_compact: bool,
-    /// Fraction (0..1] of the context budget that triggers compaction. Default 0.75.
-    pub threshold: f32,
+    /// Share of the context budget that triggers compaction: `"auto"` (default, 75% of the
+    /// selected model's window) or a fraction such as `0.5`.
+    pub threshold: CompactThreshold,
 }
 
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             auto_compact: true,
-            threshold: 0.75,
+            threshold: CompactThreshold::Auto,
         }
     }
 }
@@ -402,17 +484,60 @@ mod tests {
         // Old configs without a [context] table must still parse, with defaults.
         let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
         assert!(c.context.auto_compact);
-        assert!((c.context.threshold - 0.75).abs() < f32::EPSILON);
+        assert_eq!(c.context.threshold, CompactThreshold::Auto);
 
         // A partial [context] table fills the other field from its default.
         let c: Config = toml::from_str("[context]\nauto_compact = false\n").unwrap();
         assert!(!c.context.auto_compact);
-        assert!((c.context.threshold - 0.75).abs() < f32::EPSILON);
+        assert_eq!(c.context.threshold, CompactThreshold::Auto);
 
         // Round-trips through save/load serialization.
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert!(!back.context.auto_compact);
+    }
+
+    #[test]
+    fn compact_threshold_is_auto_or_a_fraction_in_the_file() {
+        let parse = |v: &str| -> Result<Config, _> { toml::from_str(&format!("[context]\nthreshold = {v}\n")) };
+        assert_eq!(parse("\"auto\"").unwrap().context.threshold, CompactThreshold::Auto);
+        assert_eq!(parse("\"AUTO\"").unwrap().context.threshold, CompactThreshold::Auto);
+        assert_eq!(parse("0.5").unwrap().context.threshold, CompactThreshold::Fraction(0.5));
+        // Configs written before `auto` existed carry a bare number and keep working.
+        assert_eq!(parse("0.75").unwrap().context.threshold, CompactThreshold::Fraction(0.75));
+        assert!(parse("\"half\"").is_err());
+        // Hand-edited nonsense loads and is clamped where it is used.
+        assert_eq!(parse("0.0").unwrap().context.threshold.fraction(), CompactThreshold::MIN);
+        assert_eq!(parse("7.0").unwrap().context.threshold.fraction(), 1.0);
+
+        for t in [CompactThreshold::Auto, CompactThreshold::Fraction(0.7)] {
+            let mut c = Config::default();
+            c.context.threshold = t;
+            let text = toml::to_string_pretty(&c).unwrap();
+            let back: Config = toml::from_str(&text).unwrap();
+            assert_eq!(back.context.threshold, t, "{text}");
+        }
+        let mut c = Config::default();
+        c.context.threshold = CompactThreshold::Fraction(0.7);
+        assert!(toml::to_string_pretty(&c).unwrap().contains("threshold = 0.7\n"));
+        assert!(toml::to_string_pretty(&Config::default()).unwrap().contains("threshold = \"auto\""));
+    }
+
+    #[test]
+    fn compact_threshold_settings_input() {
+        use CompactThreshold::*;
+        assert_eq!(CompactThreshold::parse("auto"), Ok(Auto));
+        assert_eq!(CompactThreshold::parse("  "), Ok(Auto));
+        assert_eq!(CompactThreshold::parse("0.50"), Ok(Fraction(0.5)));
+        assert_eq!(CompactThreshold::parse("50%"), Ok(Fraction(0.5)));
+        assert_eq!(CompactThreshold::parse("1"), Ok(Fraction(1.0)));
+        assert!(CompactThreshold::parse("0.01").is_err(), "below the minimum");
+        assert!(CompactThreshold::parse("1.5").is_err(), "above 100%");
+        assert!(CompactThreshold::parse("50").is_err(), "ambiguous: 50 what?");
+        assert!(CompactThreshold::parse("lots").is_err());
+        assert_eq!(Auto.fraction(), 0.75);
+        assert_eq!(Fraction(0.5).fraction(), 0.5);
+        assert_eq!((Auto.label(), Fraction(0.5).label()), ("auto".to_string(), "0.50".to_string()));
     }
 
     #[test]

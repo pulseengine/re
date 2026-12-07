@@ -15,7 +15,7 @@ use crate::agent::NoteKind;
 use super::theme::Theme;
 use super::{
     App, Block, DiffState, HistSearchState, LoginState, ModelState, PromptEditState, SessionState,
-    SETTINGS_FIELDS, SPINNER, SettingsState, ToolStatus, View,
+    SETTINGS_FIELDS, SETTINGS_HINTS, SETTINGS_SECTIONS, SPINNER, SettingsState, ToolStatus, View,
 };
 use crate::copilot;
 use super::wrap;
@@ -924,7 +924,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         )));
         // The sidebar is 30 wide; render a slightly narrower bar than the title's.
         let used = ctx_used(app);
-        let thr = app.cfg.context.threshold.clamp(0.05, 1.0) as f64;
+        let thr = app.cfg.context.threshold.fraction() as f64;
         let frac = used as f64 / budget as f64;
         let cells: Vec<char> = ctx_bar_cells(frac, thr, 20).chars().collect();
         let fill_color = ctx_zone_color(frac, thr, theme);
@@ -933,7 +933,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             theme.base().fg(fill_color),
         )));
         let auto = if app.cfg.context.auto_compact {
-            format!("auto@{:.0}%", app.cfg.context.threshold * 100.0)
+            format!("auto@{:.0}%", app.cfg.context.threshold.fraction() * 100.0)
         } else {
             "auto off".into()
         };
@@ -972,8 +972,44 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
         f.render_widget(Fill::new(" ").style(theme.base()), f.area());
     }
     let area = f.area();
-    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    let lines = settings_lines(st, &app.cfg.system.prompt, app.status_msg.as_ref(), &theme);
+    f.render_widget(
+        WBlock::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .title(" settings ")
+            .style(theme.base()),
+        area,
+    );
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Every line of the settings page: titled sections of `label  value` rows, the prompt row, a
+/// hint for the selected row and the save footer. Kept to 20 lines so the page, with its border,
+/// fits a 24-row terminal.
+fn settings_lines(
+    st: &SettingsState,
+    prompt: &str,
+    status: Option<&(String, super::MsgKind)>,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
     for (i, label) in SETTINGS_FIELDS.iter().enumerate() {
+        if let Some(title) = SETTINGS_SECTIONS[i] {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(Span::styled(
+                format!("  {title}"),
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            )));
+        }
         let sel = st.sel == i;
         let marker_style = if sel {
             theme.accent_style().add_modifier(Modifier::BOLD)
@@ -991,9 +1027,9 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
             Span::styled(st.edits[i].clone(), theme.base()),
         ]));
     }
-    // Prompt pseudo-row.
-    let sel = st.sel == 7;
-    let preview: String = app.cfg.system.prompt.chars().take(60).collect();
+    // Prompt pseudo-row, in the last section.
+    let sel = st.sel == super::PROMPT_ROW;
+    let preview: String = prompt.chars().take(60).collect();
     lines.push(Line::from(vec![
         Span::styled(
             format!("{} ", if sel { "→" } else { "  " }),
@@ -1013,9 +1049,12 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
         ),
     ]));
     lines.push(Line::default());
+    // What the selected row accepts.
+    let hint = SETTINGS_HINTS.get(st.sel).copied().unwrap_or("enter opens the system prompt editor");
+    lines.push(Line::from(Span::styled(format!("  {hint}"), theme.muted_style())));
     // Save/validate feedback lands in status_msg; the settings box covers the main
     // status bar, so mirror it into the footer or Ctrl+S would look like a no-op.
-    let footer = match &app.status_msg {
+    let footer = match status {
         Some((msg, kind)) => {
             let style = match kind {
                 super::MsgKind::Error => theme.base().fg(theme.error),
@@ -1032,22 +1071,7 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) {
         )),
     };
     lines.push(footer);
-
-    f.render_widget(
-        WBlock::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_style())
-            .title(" settings ")
-            .style(theme.base()),
-        area,
-    );
-    let inner = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    lines
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,6 +1757,42 @@ mod tests {
         })
         .unwrap();
         (term.backend().buffer().clone(), n)
+    }
+
+    fn settings_state(sel: usize) -> SettingsState {
+        let mut st = SettingsState { sel, ..Default::default() };
+        for (i, v) in ["http://a:1", "", "0.7", "0.8", "20", "auto", "on", "auto", "dark"].iter().enumerate() {
+            st.edits[i] = v.to_string();
+        }
+        st
+    }
+
+    fn page_text(sel: usize) -> Vec<String> {
+        let lines = settings_lines(&settings_state(sel), "be brief", None, &Theme::by_name("dark"));
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn settings_page_fits_a_24_row_terminal_and_groups_the_compaction_rows() {
+        let text = page_text(0);
+        assert!(text.len() + 2 <= 24, "{} lines + border must fit 24 rows:\n{}", text.len(), text.join("\n"));
+        let at = |needle: &str| text.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}"));
+        assert_eq!(at("context.threshold"), at("context.auto_compact") + 1, "adjacent rows");
+        assert!(text[at("context.auto_compact") - 1].contains("Context"), "under a Context heading");
+        assert!(text[at("context.threshold")].contains("auto"));
+        for h in ["Server", "Model", "Context", "UI & prompt"] {
+            assert!(text.iter().any(|l| l.trim() == h), "heading {h}");
+        }
+    }
+
+    #[test]
+    fn settings_hint_follows_the_selected_row() {
+        let hint = |sel| page_text(sel).iter().rev().nth(1).unwrap().trim().to_string();
+        assert!(hint(super::super::F_THRESHOLD).contains("75%"), "{}", hint(super::super::F_THRESHOLD));
+        assert!(hint(super::super::F_AUTO_COMPACT).contains("toggles"));
+        assert!(hint(super::super::PROMPT_ROW).contains("prompt editor"));
+        assert_eq!(super::super::SETTINGS_HINTS.len(), SETTINGS_FIELDS.len());
+        assert_eq!(super::super::SETTINGS_SECTIONS.len(), SETTINGS_FIELDS.len());
     }
 
     fn row_text(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {

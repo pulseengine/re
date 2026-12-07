@@ -343,8 +343,10 @@ auto_resume = true   # resume this directory's most recent session on start
 auto_compact = true  # summarize older history automatically when the estimated
                      # context reaches threshold × budget at a turn boundary
                      # (budget = server-reported window, or [model].max_tokens if set)
-threshold = 0.75     # fraction (0..1] that triggers compaction; shown as the │
-                     # marker on the ctx meter in the sidebar's CONTEXT section
+threshold = "auto"   # "auto" = 75% of the selected model's context window; or a fraction
+                     # (0.05–1.0) such as 0.50 to compact earlier. Shown as the │ marker
+                     # on the ctx meter in the sidebar's CONTEXT section. Both settings
+                     # are on the ctrl+s settings page, next to each other
 
 [lsp]
 enabled = true       # auto-start language servers for edited files (diagnostics in sidebar)
@@ -382,6 +384,11 @@ The budget is discovered automatically: LM Studio/llmster report the loaded inst
 `/models` capabilities (the sidebar marks those with `[gh]`). An explicit `model.max_tokens`
 overrides discovery. When no window is known, the meter shows raw token counts and
 auto-compaction stays off rather than guessing.
+
+`threshold = "auto"` (what `re init` writes) compacts at 75% of the budget. To compact earlier
+or later set a fraction instead — `threshold = 0.5` — or type `0.50` / `50%` into
+`context.threshold` on the settings page (`auto` goes back to the default). Bare numbers from
+older configs (`threshold = 0.75`) keep working.
 
 When usage reaches `threshold × budget` at the end of a turn — or immediately
 on startup/resume if a restored session already sits over the threshold — `re`

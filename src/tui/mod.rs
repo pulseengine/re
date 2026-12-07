@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
-use crate::config::{self, Config};
+use crate::config::{self, CompactThreshold, Config};
 use crate::copilot;
 use crate::llmster::{ModelInfo, ServerClient};
 use crate::lsp::LspManager;
@@ -365,8 +365,9 @@ pub enum ToolStatus {
 #[derive(Debug, Default)]
 pub struct SettingsState {
     pub sel: usize,
-    /// One text buffer per settings field (see `SETTINGS_FIELDS`), plus the prompt row.
-    pub edits: [String; 7],
+    /// One text buffer per settings field (see `SETTINGS_FIELDS`); the prompt row after them
+    /// (`PROMPT_ROW`) has none.
+    pub edits: [String; SETTINGS_FIELDS.len()],
 }
 
 #[derive(Debug, Clone)]
@@ -1468,6 +1469,10 @@ fn request_model_suggestion(app: &mut App) {
     }));
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
 fn open_settings(app: &mut App) {
     let st = SettingsState {
         sel: 0,
@@ -1484,6 +1489,8 @@ fn open_settings(app: &mut App) {
                 Some(v) => v.to_string(),
                 None => "auto".into(),
             },
+            on_off(app.cfg.context.auto_compact).into(),
+            app.cfg.context.threshold.label(),
             app.cfg.ui.theme.clone(),
         ],
     };
@@ -2667,7 +2674,7 @@ pub(crate) fn compact_threshold(app: &App) -> u64 {
     if budget == 0 || !app.cfg.context.auto_compact {
         return 0;
     }
-    ((budget as f64) * f64::from(app.cfg.context.threshold.clamp(0.05, 1.0))) as u64
+    ((budget as f64) * f64::from(app.cfg.context.threshold.fraction())) as u64
 }
 
 /// Pure trigger decision, shared by the turn boundary and the startup/resume paths:
@@ -2701,7 +2708,7 @@ fn maybe_auto_compact(app: &mut App) {
     }
 
     app.compact_pending = true;
-    let pct = app.cfg.context.threshold * 100.0;
+    let pct = app.cfg.context.threshold.fraction() * 100.0;
     app.transcript.push(Block::Note(
         NoteKind::Info,
         format!(
@@ -2745,15 +2752,50 @@ fn maybe_auto_compact(app: &mut App) {
 // Settings view keys + save
 // ---------------------------------------------------------------------------
 
-pub const SETTINGS_FIELDS: [&str; 7] = [
+pub const SETTINGS_FIELDS: [&str; 9] = [
     "server.url",
     "server.api_token",
     "model.temperature",
     "model.top_p",
     "model.top_k (off = none)",
     "model.max_tokens",
+    "context.auto_compact (←/→)",
+    "context.threshold",
     "ui.theme (←/→ toggles)",
 ];
+
+/// One line of help under the page for the selected row (same order as `SETTINGS_FIELDS`).
+pub const SETTINGS_HINTS: [&str; 9] = [
+    "base URL of the OpenAI-compatible server",
+    "bearer token sent to the server (leave empty for none)",
+    "sampling temperature, a number",
+    "nucleus sampling, a number",
+    "a number, or `off` to stop sending it",
+    "`auto` = no per-response cap, budget from the model's window; or a number of tokens",
+    "summarize older messages automatically when the context fills up (←/→ toggles)",
+    "`auto` = 75% of the model's context window; or a custom fraction like 0.50 / 50%",
+    "dark or light (←/→ toggles)",
+];
+
+/// Section heading shown above a field (`None` = same section as the row above).
+pub const SETTINGS_SECTIONS: [Option<&str>; 9] = [
+    Some("Server"),
+    None,
+    Some("Model"),
+    None,
+    None,
+    None,
+    Some("Context"),
+    None,
+    Some("UI & prompt"),
+];
+
+/// Field indices into `SETTINGS_FIELDS` / `SettingsState::edits`.
+const F_AUTO_COMPACT: usize = 6;
+const F_THRESHOLD: usize = 7;
+const F_THEME: usize = 8;
+/// The `[system] prompt` pseudo-row sits after the text fields.
+pub const PROMPT_ROW: usize = SETTINGS_FIELDS.len();
 
 fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     if ctrl && matches!(k.code, KeyCode::Char('s')) {
@@ -2766,7 +2808,7 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             app.view = View::Main;
             return Ok(Action::Continue);
         }
-        KeyCode::Enter if matches!(&app.view, View::Settings(s) if s.sel == 7) => {
+        KeyCode::Enter if matches!(&app.view, View::Settings(s) if s.sel == PROMPT_ROW) => {
             let editor = Editor {
                 lines: app
                     .cfg
@@ -2793,23 +2835,15 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
             st.sel = st.sel.saturating_sub(1);
         }
         KeyCode::Down => {
-            st.sel = (st.sel + 1).min(7); // 7 = prompt row
+            st.sel = (st.sel + 1).min(PROMPT_ROW);
         }
-        KeyCode::Left if st.sel == 6 => {
-            st.edits[6] = if st.edits[6] == "dark" {
-                "light".into()
-            } else {
-                "dark".into()
-            };
+        KeyCode::Left | KeyCode::Right if st.sel == F_THEME => {
+            st.edits[F_THEME] = if st.edits[F_THEME] == "dark" { "light" } else { "dark" }.into();
         }
-        KeyCode::Right if st.sel == 6 => {
-            st.edits[6] = if st.edits[6] == "dark" {
-                "light".into()
-            } else {
-                "dark".into()
-            };
+        KeyCode::Left | KeyCode::Right if st.sel == F_AUTO_COMPACT => {
+            st.edits[F_AUTO_COMPACT] = if st.edits[F_AUTO_COMPACT] == "on" { "off" } else { "on" }.into();
         }
-        KeyCode::Backspace if st.sel < 7 => {
+        KeyCode::Backspace if st.sel < PROMPT_ROW => {
             st.edits[st.sel].pop();
         }
         _ => {}
@@ -2817,7 +2851,8 @@ fn settings_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
     // Arrows navigate; every other printable goes into the field, so values
     // containing j or k (tokens, URLs) can be typed.
     if let Some(c) = is_printable(&k) {
-        if st.sel < 7 {
+        // The on/off and theme rows are toggles: typing into them would only make them invalid.
+        if st.sel < PROMPT_ROW && st.sel != F_AUTO_COMPACT && st.sel != F_THEME {
             st.edits[st.sel].push(c);
         }
     }
@@ -2861,7 +2896,16 @@ fn save_settings(app: &mut App) {
             Err(_) => return fail("model.max_tokens", "number or `auto`".into()),
         },
     };
-    let theme = e[6].trim().to_lowercase();
+    let auto_compact = match e[F_AUTO_COMPACT].trim().to_lowercase().as_str() {
+        "on" | "true" | "yes" => true,
+        "off" | "false" | "no" => false,
+        _ => return fail("context.auto_compact", "`on` or `off`".into()),
+    };
+    let threshold = match CompactThreshold::parse(&e[F_THRESHOLD]) {
+        Ok(t) => t,
+        Err(why) => return fail("context.threshold", why),
+    };
+    let theme = e[F_THEME].trim().to_lowercase();
     if theme != "dark" && theme != "light" {
         return fail("ui.theme", "`dark` or `light`".into());
     }
@@ -2872,6 +2916,8 @@ fn save_settings(app: &mut App) {
     app.cfg.model.top_p = top_p;
     app.cfg.model.top_k = top_k;
     app.cfg.model.max_tokens = max_tokens;
+    app.cfg.context.auto_compact = auto_compact;
+    app.cfg.context.threshold = threshold;
     app.cfg.ui.theme = theme;
 
     match Config::save(&app.cfg_path, &app.cfg) {
@@ -2891,10 +2937,10 @@ fn prompt_editor_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
             _ => String::new(),
         };
         app.cfg.system.prompt = text;
-        app.view = View::Settings(SettingsState {
-            sel: 8,
-            edits: std::array::from_fn(|_| String::new()),
-        });
+        open_settings(app); // refill the fields from the config, then land back on the prompt row
+        if let View::Settings(st) = &mut app.view {
+            st.sel = PROMPT_ROW;
+        }
         return Ok(Action::Continue);
     }
     let View::PromptEditor(st) = &mut app.view else {

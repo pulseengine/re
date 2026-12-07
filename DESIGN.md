@@ -110,7 +110,9 @@ auto_resume = true   # resume the most recent session for this cwd on start
 auto_compact = true  # summarize older history at a turn boundary when estimated
                      # context reaches threshold × budget (server-reported window, or
                      # [model].max_tokens when explicitly set)
-threshold = 0.75     # trigger fraction; drawn as the │ marker on the ctx meter
+threshold = "auto"   # "auto" (75% of the budget) or a fraction 0.05–1.0, e.g. 0.5; drawn as
+                     # the │ marker on the ctx meter. `config::CompactThreshold`: bare numbers
+                     # from older configs still load; out-of-range ones are clamped at use
 
 [ui]
 theme = "dark"     # dark | light
@@ -121,7 +123,7 @@ model_suggestions = false  # model-written continuation while typing (opt-in: it
 ```
 
 Save is a full serde round-trip (we own every field) followed by atomic replace. The TUI's
-settings view edits a copy; `Ctrl+S` persists and the agent picks it up on the next request
+settings view (sections Server · Model · Context · UI & prompt, a hint line for the selected row; `context.auto_compact` and `context.threshold` sit together, the first toggled with ←/→, the second `auto`, `0.50` or `50%`) edits a copy; `Ctrl+S` persists and the agent picks it up on the next request
 — no restart needed.
 
 `agent.allow_tools` is an explicit allow-list that fully replaces the built-in defaults, so
