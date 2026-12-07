@@ -8,6 +8,7 @@ mod mention;
 mod queue;
 mod render;
 mod scroll;
+mod suggest;
 mod toollabel;
 pub mod theme;
 mod wrap;
@@ -507,6 +508,17 @@ pub struct App {
     pub input: Editor,
     /// Up/Down prompt recall (persisted).
     pub prompt_history: history::History,
+    /// Ghost-text word model learned from `prompt_history`.
+    pub suggester: suggest::Suggester,
+    /// `/model-suggestions:on`: the connected model continues the prompt while you type.
+    /// Starts from `[ui] model_suggestions`; the slash commands change it for this run.
+    pub model_suggestions: bool,
+    /// The model's continuation for the current input, if it has answered.
+    pub model_ghost: suggest::ModelGhost,
+    /// When the typing pause ends and the model is asked (`None` = nothing pending).
+    pub suggest_due: Option<Instant>,
+    /// The in-flight continuation request; aborted by the next key.
+    pub suggest_task: Option<tokio::task::JoinHandle<()>>,
     /// When ctrl+c last pressed on an empty idle input (a second press within 2s quits).
     pub last_ctrl_c: Option<Instant>,
     /// alt+t: show every thinking block in full instead of a one-line summary.
@@ -754,6 +766,11 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         history: resumed_msgs.clone().unwrap_or_default(),
         input: Editor::default(),
         prompt_history: history::History::load(history::History::default_path()),
+        suggester: suggest::Suggester::default(),
+        model_suggestions: cfg.ui.model_suggestions,
+        model_ghost: suggest::ModelGhost::default(),
+        suggest_due: None,
+        suggest_task: None,
         last_ctrl_c: None,
         thinking_expanded: false,
         tools_expanded: false,
@@ -941,6 +958,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                     if matches!(handle_key(app, k).await?, Action::Quit) {
                         break;
                     }
+                    schedule_model_suggestion(app);
                 }
                 _ => {}
             },
@@ -956,6 +974,16 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 }
                 None => break, // all senders dropped — should not happen (app holds one)
             },
+            // The typing pause ended: ask the model to continue the prompt.
+            _ = async {
+                match app.suggest_due {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                app.suggest_due = None;
+                request_model_suggestion(app);
+            }
             // 10 Hz redraw while a turn runs: keeps the spinner and the tok/s
             // figure live between token events (e.g. during tool execution).
             _ = &mut tick, if app.generating => {
@@ -1165,6 +1193,15 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         return Ok(Action::Continue);
     }
 
+    // Tab or → at the end of a word: accept the ghost-text suggestion shown after the caret.
+    if matches!(k.code, KeyCode::Tab | KeyCode::Right) && k.modifiers.is_empty() {
+        if let Some(rest) = ghost_text(app) {
+            suggest::accept(&mut app.input, &rest);
+            app.completion.refresh(&app.input, false);
+            return Ok(Action::Continue);
+        }
+    }
+
     // Tab: accept the highlighted completion, or open one (completing at once when unambiguous).
     if k.code == KeyCode::Tab && !ctrl {
         app.completion.tab(&mut app.input);
@@ -1253,6 +1290,23 @@ fn open_models(app: &mut App) {
     app.view = View::Models(ModelState::new(provider));
 }
 
+/// The ghost-text suggestion for the word under the caret, if any: off by config, while browsing
+/// history (the input is a recalled prompt, not typing) and while the completion popup is open.
+/// Rendering and the Tab/→ accept call this, so what is accepted is exactly what was shown.
+fn ghost_text(app: &mut App) -> Option<String> {
+    if !app.cfg.ui.suggest || app.prompt_history.is_browsing() || app.completion.is_open() {
+        return None;
+    }
+    if app.model_suggestions && suggest::at_end(&app.input) {
+        // The model saw the whole conversation, so its continuation beats the word model.
+        if let Some(c) = app.model_ghost.get(&app.input.text()) {
+            return Some(c.to_string());
+        }
+    }
+    app.suggester.sync(app.prompt_history.revision(), app.prompt_history.prompts());
+    app.suggester.suggest(&app.input)
+}
+
 /// Recall the previous prompt into the input. False when there is nothing older.
 fn history_prev(app: &mut App) -> bool {
     let cur = app.input.text();
@@ -1328,6 +1382,7 @@ fn slash_command(app: &mut App) -> Option<Action> {
     if !complete::SLASH_COMMANDS.iter().any(|(n, _)| *n == name) || name == "clear" {
         return None;
     }
+    let mut note = None;
     app.prompt_history.push(text.trim());
     app.input = Editor::default();
     app.completion.close();
@@ -1340,10 +1395,77 @@ fn slash_command(app: &mut App) -> Option<Action> {
         "settings" => open_settings(app),
         "diff" => open_next_diff(app),
         "thinking" => cycle_reasoning_effort(app),
+        "model-suggestions:on" => note = Some(set_model_suggestions(app, true)),
+        "model-suggestions:off" => note = Some(set_model_suggestions(app, false)),
         "quit" => return Some(Action::Quit),
         _ => {}
     }
+    if let Some(msg) = note {
+        app.status_msg = Some((msg, MsgKind::Info));
+    }
     Some(Action::Continue)
+}
+
+/// `/model-suggestions:on|off`: switch the model-written prompt continuation for this run and
+/// return the status line. Turning it off also drops a pending or in-flight request.
+fn set_model_suggestions(app: &mut App, on: bool) -> String {
+    app.model_suggestions = on;
+    cancel_model_suggestion(app);
+    app.model_ghost.clear();
+    if on {
+        "model suggestions on — the model sees what you type and recent messages; Tab accepts".into()
+    } else {
+        "model suggestions off".into()
+    }
+}
+
+/// Forget a pending request and abort the one in flight.
+fn cancel_model_suggestion(app: &mut App) {
+    app.suggest_due = None;
+    if let Some(t) = app.suggest_task.take() {
+        t.abort();
+    }
+}
+
+/// Typing pause before the model is asked (each key restarts it).
+const SUGGEST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// After every key: drop the stale request, let the model's ghost follow the typing, and start
+/// the pause timer when the input is a place to ask (nothing asked while a turn runs, the model
+/// server is busy with it, or on a view other than the main one).
+fn schedule_model_suggestion(app: &mut App) {
+    cancel_model_suggestion(app);
+    if !app.model_suggestions {
+        return;
+    }
+    let text = app.input.text();
+    app.model_ghost.advance(&text);
+    if matches!(app.view, View::Main)
+        && !app.generating
+        && !app.compact_pending
+        && app.active_model.is_some()
+        && !app.completion.is_open()
+        && !app.prompt_history.is_browsing()
+        && app.model_ghost.get(&text).is_none()
+        && suggest::model_eligible(&app.input)
+    {
+        app.suggest_due = Some(Instant::now() + SUGGEST_DEBOUNCE);
+    }
+}
+
+/// The pause ended with the input unchanged: ask the model in the background. Errors are
+/// dropped — a missing suggestion is not worth interrupting typing for.
+fn request_model_suggestion(app: &mut App) {
+    let Some(model) = app.active_model.clone() else { return };
+    let typed = app.input.text();
+    let tail = app.history[app.history.len().saturating_sub(8)..].to_vec();
+    let agent = app.agent.clone();
+    let tx = app.agent_tx.clone();
+    app.suggest_task = Some(tokio::spawn(async move {
+        if let Ok(completion) = agent.complete_prompt(&model, &tail, &typed).await {
+            let _ = tx.send(AgentEvent::PromptSuggestion { typed, completion });
+        }
+    }));
 }
 
 fn open_settings(app: &mut App) {
@@ -2286,6 +2408,14 @@ fn diff_counts(diff_text: &str) -> (usize, usize) {
 
 fn apply_agent_event(app: &mut App, ev: AgentEvent) {
     match ev {
+        AgentEvent::PromptSuggestion { typed, completion } => {
+            // Only if the user has not typed on since the request went out.
+            if app.model_suggestions && app.input.text() == typed {
+                if let Some(c) = suggest::clean_model_output(&completion, &typed) {
+                    app.model_ghost.set(typed, c);
+                }
+            }
+        }
         AgentEvent::ContextEstimate(est) => {
             // A new model call started inside this turn (tool round): the bar snaps to
             // the real prompt size; streamed-token counting restarts from zero.

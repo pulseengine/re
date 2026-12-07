@@ -285,6 +285,11 @@ pub struct UiConfig {
     /// `dark` or `light`.
     pub theme: String,
     pub sidebar: bool,
+    /// Ghost-text word completion in the input box (learned from your prompt history).
+    pub suggest: bool,
+    /// Ask the connected model to continue the prompt while you type (`/model-suggestions:on`).
+    /// Sends the typed text and the last few messages to the model, so it is off by default.
+    pub model_suggestions: bool,
 }
 
 impl Default for UiConfig {
@@ -292,6 +297,8 @@ impl Default for UiConfig {
         Self {
             theme: "dark".into(),
             sidebar: true,
+            suggest: true,
+            model_suggestions: false,
         }
     }
 }
@@ -421,6 +428,12 @@ url = "http://a:1"
         assert_eq!(c.model.max_tokens, None, "omitted max_tokens = auto-discover");
         assert!(!c.agent.allow_tools.is_empty());
         assert_eq!(c.ui.theme, "dark");
+        assert!(c.ui.suggest, "ghost-text completion is on by default");
+        let off: Config = toml::from_str("[ui]\nsuggest = false\n").unwrap();
+        assert!(!off.ui.suggest);
+        assert!(!c.ui.model_suggestions, "model suggestions are opt-in");
+        let on: Config = toml::from_str("[ui]\nmodel_suggestions = true\n").unwrap();
+        assert!(on.ui.model_suggestions);
     }
 
     #[test]

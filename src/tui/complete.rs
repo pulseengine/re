@@ -38,6 +38,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("help", "keys and commands (F1)"),
     ("history", "search your past prompts (ctrl+r)"),
     ("login", "manage GitHub logins: accounts, login, logout"),
+    ("model-suggestions:off", "stop asking the model to continue your prompt"),
+    ("model-suggestions:on", "let the model continue your prompt as you type (Tab accepts)"),
     ("models", "pick a model (ctrl+l)"),
     ("quit", "exit (ctrl+q)"),
     ("sessions", "resume, start or delete sessions (ctrl+o)"),

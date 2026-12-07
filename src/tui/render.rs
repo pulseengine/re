@@ -184,7 +184,8 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             )),
         input_a,
     );
-    draw_input_text(f, inner, &app.input, &theme);
+    let ghost = super::ghost_text(app);
+    draw_input_text(f, inner, &app.input, ghost.as_deref(), &theme);
     draw_completion(f, &app.input, app.completion.popup.as_ref(), inner, body_a, &theme);
 
     // ---- status bar ----------------------------------------------------------
@@ -680,7 +681,13 @@ fn draw_completion(
 }
 
 /// Draw the wrapped input text (with caret) into `inner`, scrolled to keep the caret row visible.
-fn draw_input_text(f: &mut Frame, inner: Rect, input: &super::Editor, theme: &Theme) {
+fn draw_input_text(
+    f: &mut Frame,
+    inner: Rect,
+    input: &super::Editor,
+    ghost: Option<&str>,
+    theme: &Theme,
+) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -692,7 +699,7 @@ fn draw_input_text(f: &mut Frame, inner: Rect, input: &super::Editor, theme: &Th
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
     for (v, (li, row)) in layout.iter().enumerate().skip(start).take(h) {
         let caret_col = (v == caret_v).then_some(input.col);
-        lines.push(input_row_line(&input.lines[*li], *row, caret_col, theme));
+        lines.push(input_row_line(&input.lines[*li], *row, caret_col, ghost, inner.width as usize, theme));
     }
     while lines.len() < h {
         lines.push(Line::default());
@@ -702,11 +709,14 @@ fn draw_input_text(f: &mut Frame, inner: Rect, input: &super::Editor, theme: &Th
 
 /// One visual row of the input: the chars of `row` within logical `line`. `caret_col` is the
 /// caret's char column when the caret is on this row; it is drawn reversed (a reversed space
-/// when it sits past the last char).
+/// when it sits past the last char). `ghost` is dimmed suggestion text drawn right after an
+/// end-of-row caret; it is left out unless it fits whole in the `width` cells of the row.
 fn input_row_line(
     line: &str,
     row: wrap::Row,
     caret_col: Option<usize>,
+    ghost: Option<&str>,
+    width: usize,
     theme: &Theme,
 ) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -721,6 +731,14 @@ fn input_row_line(
     }
     if caret_col.is_some_and(|c| c >= row.end) {
         spans.push(Span::styled(" ", theme.base().add_modifier(Modifier::REVERSED)));
+        if let Some(g) = ghost {
+            let used: usize =
+                line.chars().skip(row.start).take(row.end - row.start).map(wrap::cell_width).sum();
+            let need: usize = g.chars().map(wrap::cell_width).sum();
+            if used + 1 + need <= width {
+                spans.push(Span::styled(g.to_string(), theme.muted_style()));
+            }
+        }
     }
     Line::from(spans)
 }
@@ -1614,6 +1632,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/help /history /models", "same as F1 · ctrl+r · ctrl+l"),
             ("/sessions /settings", "same as ctrl+o · ctrl+s"),
             ("/diff /thinking /quit", "same as ctrl+d · ctrl+t · ctrl+q"),
+            ("/model-suggestions:on /model-suggestions:off", "the model continues your prompt as you type (sends it and recent messages to the model); Tab or → accepts"),
         ],
     ),
     (
@@ -1710,7 +1729,7 @@ mod tests {
         term.draw(|f| {
             // same geometry as draw_main: the box is `w` wide, its inner area `w - 2`
             let inner = Rect::new(0, 0, w - 2, n);
-            draw_input_text(f, inner, &editor, &Theme::by_name("dark"));
+            draw_input_text(f, inner, &editor, None, &Theme::by_name("dark"));
         })
         .unwrap();
         (term.backend().buffer().clone(), n)
@@ -1718,6 +1737,22 @@ mod tests {
 
     fn row_text(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
         (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn ghost_text_trails_the_end_caret_dimmed_and_only_when_it_fits() {
+        let theme = Theme::by_name("dark");
+        let row = wrap::Row { start: 0, end: 5 };
+        let line = input_row_line("refac", row, Some(5), Some("tor"), 20, &theme);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "refac tor", "caret cell, then the suggestion");
+        assert_eq!(line.spans.last().unwrap().style, theme.muted_style());
+        // 5 chars + caret + 3 ghost = 9 cells: one short of fitting in 8.
+        let tight = input_row_line("refac", row, Some(5), Some("tor"), 8, &theme);
+        assert_eq!(tight.spans.len(), 6, "no ghost when it would not fit");
+        // No ghost when the caret is not at the end of the row.
+        let mid = input_row_line("refac", row, Some(2), Some("tor"), 20, &theme);
+        assert_eq!(mid.spans.len(), 5);
     }
 
     #[test]

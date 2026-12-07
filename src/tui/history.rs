@@ -30,6 +30,8 @@ pub struct History {
     /// What was typed when browsing started.
     draft: String,
     path: Option<PathBuf>,
+    /// Bumped whenever the saved prompts change, so derived indexes (`suggest`) know to rebuild.
+    revision: u64,
 }
 
 impl History {
@@ -59,6 +61,7 @@ impl History {
             cursor: None,
             draft: String::new(),
             path,
+            revision: 0,
         };
         // Compact only when the file has grown well past the cap, so most starts don't write.
         if on_disk > CAP * 2 {
@@ -90,6 +93,7 @@ impl History {
             return false;
         }
         self.entries.push(Entry { text: text.to_string(), persisted });
+        self.revision += 1;
         if self.entries.len() > CAP {
             self.entries.remove(0);
         }
@@ -144,6 +148,16 @@ impl History {
         out
     }
 
+    /// Saved prompts, oldest first (cleared drafts excluded, like `search`).
+    pub fn prompts(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter(|e| e.persisted).map(|e| e.text.as_str())
+    }
+
+    /// Changes whenever the saved prompts do.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Remove every saved copy of `text` (memory and disk). Returns whether anything went.
     pub fn delete(&mut self, text: &str) -> bool {
         let before = self.entries.len();
@@ -152,6 +166,7 @@ impl History {
         self.draft.clear();
         let changed = self.entries.len() != before;
         if changed {
+            self.revision += 1;
             self.rewrite();
         }
         changed
