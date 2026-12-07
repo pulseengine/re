@@ -87,7 +87,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `ctrl+o` | sessions: resume another, start new (`n`), delete (`d`, twice) |
 | `F1` · `/help` | in-app help, grouped by topic and scrollable with `↑`/`↓`/`pgup`/`pgdn` (`ctrl+h` is backspace — many terminals send it for that key) |
 | `/login` | GitHub account manager: see every stored login (host, endpoint, token prefix, ● in use), log in to github.com or a GHE tenant from the menu (device flow runs in the background), log out (`d`, twice) |
-| `/history` `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` | the same actions as the ctrl keys, discoverable with `tab` |
+| `/history` `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` `/model-suggestions:on` `/model-suggestions:off` | the same actions as the ctrl keys, discoverable with `tab` |
 | ghost text | while you type a word, the likeliest rest of it (learned from your prompt history) shows dimmed after the caret; `tab` or `→` accepts it. `[ui] suggest = false` turns it off |
 | `/model-suggestions:on` · `/model-suggestions:off` | let the connected model continue your prompt (a few words, from the conversation) after a 0.5 s typing pause; it replaces the word ghost while it is shown, `tab`/`→` accepts. **Sends what you type and the last few messages to the model**, so it is off by default (`[ui] model_suggestions = true` starts it on); the switch lasts for this run. Not asked while a turn runs, on `/commands`, or while browsing history |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
@@ -361,6 +361,10 @@ enabled = false    # true = GitHub Copilot as provider (see Copilot section abov
 [ui]
 theme = "dark"     # dark | light
 sidebar = true     # models + tools sidebar in the main view
+suggest = true     # ghost-text word completion from your prompt history (tab / → accepts)
+model_suggestions = false  # let the model continue your prompt as you type; sends the typed
+                           # text + recent messages to the model. /model-suggestions:on|off
+                           # switches it for the current run
 ```
 
 ### Context meter & auto-compaction

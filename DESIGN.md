@@ -65,6 +65,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 | `session.rs` | session store + persistence: JSONL files under `$XDG_STATE_HOME/re/sessions/`, pid-file locking with stale reclamation, append-or-atomic-rewrite sync, torn-line tolerance on load |
 | `tui/*` | event loop, state machine, views (transcript/input/sidebar/statusline), modals (settings form + prompt editor, diff viewer, models picker, sessions picker, help), line-based renderer for model output (the `OUTPUT_FORMAT` contract appended to every system prompt), theme (dark/light) |
 | `tui/complete.rs` | Tab-completion popup: `/command`, `@file`, bare path tokens; capped/timed workspace index, ranking, popup key routing |
+| `tui/suggest.rs` | prompt completion while typing. `Suggester`: n-gram table (word counts + word-after-word counts, bigrams never span lines or code) rebuilt from `History::prompts()` only when `History::revision()` changes; a candidate must extend the typed prefix (≥2 letters), the one most often following the previous word wins, ties go alphabetical. Quiet for paths/`@mentions`/flags/identifiers/open backtick spans, `/command` lines, mid-line carets. `ModelGhost` holds the model's continuation for one exact input text and shrinks as it is typed; `clean_model_output` reduces raw model text to one capped line |
 | `tui/wrap.rs` | word-wrap layout for the input box (row breaking, caret row, cell widths) shared by renderer, height calc and Up/Down |
 | `tui/history.rs` · `histsearch.rs` | prompt history: JSONL store (newest 500, cleared drafts kept in memory only), Up/Down recall with draft stash; `ctrl+r` search helpers (all-words match, hit ranges, scroll window) |
 | `tui/queue.rs` | bounded FIFO (3) for prompts typed while a turn runs; `Full` rejection keeps the draft |
@@ -114,6 +115,9 @@ threshold = 0.75     # trigger fraction; drawn as the │ marker on the ctx mete
 [ui]
 theme = "dark"     # dark | light
 sidebar = true
+suggest = true     # ghost-text word completion from prompt history
+model_suggestions = false  # model-written continuation while typing (opt-in: it sends the
+                           # typed text and recent messages to the provider)
 ```
 
 Save is a full serde round-trip (we own every field) followed by atomic replace. The TUI's
@@ -264,8 +268,31 @@ chords so plain typing is never intercepted: `ctrl+s` settings · `ctrl+l` model
 sessions · `ctrl+d` diff · `ctrl+r` history search · `F1` help · `ctrl+t`/`shift+tab` thinking
 level · `ctrl+c` cancel/clear/quit-twice · `ctrl+q` quit. `ctrl+h` is Backspace (terminals send
 it for that key). Editing follows readline (`ctrl+a/e/u/k/w`, `alt+b/f/d`). Slash commands
-(`/clear /help /history /models /sessions /settings /diff /thinking /quit`) are listed in
+(`/clear /help /history /models /sessions /settings /diff /thinking /model-suggestions:on /model-suggestions:off /quit`) are listed in
 `complete::SLASH_COMMANDS`, offered by Tab, and executed by `slash_command` / `start_turn`.
+
+## Prompt completion
+
+Two tiers feed one ghost text, painted dimmed after an end-of-text caret (`input_row_line`, left
+out unless it fits the row whole). `tui::ghost_text` is the single source: rendering and the
+Tab/→ accept both call it, so what is accepted is exactly what was shown. It returns nothing when
+`ui.suggest` is off, while browsing history, or while the completion popup is open.
+
+1. **Local word model** (always on): `suggest::Suggester`, no I/O, instant, deterministic.
+2. **Model continuation** (`/model-suggestions:on`, or `[ui] model_suggestions`; off by default):
+   `schedule_model_suggestion` runs after every key: it aborts the in-flight request, lets
+   `ModelGhost::advance` follow the typing, and — when the input is eligible (caret at the end,
+   ≥8 chars, not a `/command`, main view, no turn or compaction running, no popup, no model
+   ghost yet) — arms a 500 ms deadline that the event loop selects on. When it fires,
+   `Agent::complete_prompt` sends one tools-less request (system prompt + the last ≤4 messages
+   at ≤400 chars each + the typed text, `max_tokens` 32, thinking off, temperature 0.2) on the
+   active model and reports `AgentEvent::PromptSuggestion`. `apply_agent_event` keeps it only if
+   the input is still exactly the text it was asked about, then `clean_model_output` trims it.
+   While a model ghost is valid it wins over the word ghost.
+
+Failures are dropped silently — a missing suggestion never interrupts typing. The switch is
+per-run (`App::model_suggestions`); the config key only sets its start value. Privacy is why it
+is opt-in: each pause sends the typed text and recent conversation to the configured provider.
 
 ## Error handling
 
@@ -295,7 +322,7 @@ explicit-Tab path tokens), a capped/timed `ignore` walk of the workspace refresh
 every 10 s when a session starts, ranking (drill-down for `a/b/c`, tiered fuzzy otherwise) and
 the popup state machine, all unit-tested without a terminal; `Completion::key` owns the
 popup's key routing so Esc/Up/Down/Enter fall through unchanged when no popup is open.
-Input wrapping is a pure module
+Prompt completion's pure parts (`tui/suggest.rs`: prefix/gating rules, n-gram ranking, revision-keyed rebuild, model-output cleaning, ghost shrink-as-typed) are unit-tested; the debounce/request wiring is not (no `App` fixture). Input wrapping is a pure module
 (`tui/wrap.rs`: row breaking, caret row, cell math) unit-tested directly, plus editor-level
 visual-row navigation and `TestBackend` render tests (word boundaries, caret in the spare
 column, wide glyphs, height caps).
