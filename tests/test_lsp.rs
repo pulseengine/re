@@ -326,3 +326,92 @@ fn builtin_table_covers_common_languages() {
     }
     assert!(re::lsp::resolve_for(PathBuf::from("e.txt"), &cfg).is_none());
 }
+
+/// Fake LSP server #3, shaped like the TypeScript 7 native server: right after `initialize`
+/// it sends the client a *request* (`client/registerCapability`, with a string id) and then
+/// handles nothing else until that request has been answered. A client that ignores
+/// server-initiated requests never gets a diagnostic out of it.
+const FAKE_ASKING_SERVER: &str = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode().partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+answered = False
+queued = []
+
+def handle(m):
+    method = m.get("method")
+    if method == "textDocument/didOpen":
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": m["params"]["textDocument"]["uri"], "diagnostics": [{
+                  "message": "after the answer", "severity": 1,
+                  "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]}})
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+        send({"jsonrpc": "2.0", "id": "ts1", "method": "client/registerCapability",
+              "params": {"registrations": []}})
+    elif method is None and m.get("id") == "ts1":
+        answered = True            # the client answered our request: now do the work
+        for q in queued:
+            handle(q)
+        queued = []
+    elif not answered:
+        queued.append(m)           # stalled until answered
+    else:
+        handle(m)
+"#;
+
+/// A server that asks the client something and waits must get an answer, or its diagnostics
+/// never arrive (the TypeScript 7 server behaves like this).
+#[test]
+fn a_server_that_waits_for_its_request_to_be_answered_still_reports() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-asking");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("asking_ls.py");
+    std::fs::write(&script, FAKE_ASKING_SERVER).unwrap();
+    let source = dir.join("a.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig { enabled: true, commands: cmds };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        let errors = mgr.file_changed_report(&source, std::time::Duration::from_secs(5)).await;
+        assert_eq!(errors.len(), 1, "the server never got its request answered: {errors:?}");
+        assert_eq!(errors[0].message, "after the answer");
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}

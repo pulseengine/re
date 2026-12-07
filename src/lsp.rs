@@ -576,6 +576,7 @@ async fn start_server(
     }
 
     // Reader task: demultiplex responses and handle notifications (diagnostics).
+    let reply_tx = tx.clone(); // the reader answers the server's own requests through the writer
     {
         let inner = inner.clone();
         let name = spec.name.clone();
@@ -590,7 +591,7 @@ async fn start_server(
                     Ok(n) => {
                         if let Ok(frames) = dec.push(&buf[..n]) {
                             for msg in frames {
-                                dispatch(inner.clone(), name.clone(), msg).await;
+                                dispatch(inner.clone(), name.clone(), msg, &reply_tx).await;
                             }
                         } else {
                             tracing::warn!(server = %name, "[lsp] malformed frame");
@@ -667,7 +668,53 @@ async fn start_server(
     Ok(client)
 }
 
-async fn dispatch(inner: Arc<Inner>, server_name: String, msg: Value) {
+/// The answer to a request the server sent us, or `None` when `msg` is not one. A server asks
+/// its client things (`workspace/configuration`, `client/registerCapability`,
+/// `window/workDoneProgress/create`) and waits; one that is never answered can stall, as the
+/// TypeScript 7 server does. `re` has no settings to offer and registers nothing, so the
+/// honest answer is a null result, or an empty list for a configuration query (one null per
+/// requested item). A method we do not know gets "method not found", as the spec says.
+fn answer_server_request(msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let id = msg.get("id")?.clone(); // a notification has no id and needs no answer
+    let result = match method {
+        "workspace/configuration" => {
+            let items = msg
+                .get("params")
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map_or(0, |a| a.len());
+            json!(vec![Value::Null; items])
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create"
+        | "workspace/diagnostic/refresh"
+        | "workspace/semanticTokens/refresh"
+        | "workspace/inlayHint/refresh"
+        | "workspace/codeLens/refresh" => Value::Null,
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("`re` does not handle {method}") },
+            }));
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+async fn dispatch(
+    inner: Arc<Inner>,
+    server_name: String,
+    msg: Value,
+    reply: &mpsc::UnboundedSender<Vec<u8>>,
+) {
+    // A request from the server (it has a method and an id): answer it, whatever the id's type.
+    if let Some(answer) = answer_server_request(&msg) {
+        let _ = reply.send(encode_frame(&answer));
+        return;
+    }
     // Response to one of our requests.
     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
         let res = if let Some(err) = msg.get("error") {
@@ -729,6 +776,33 @@ mod tests {
         assert!(resolve_server(Path::new("b.py"), &cfg).is_some());
         assert!(resolve_server(Path::new("c.ts"), &cfg).is_some());
         assert!(resolve_server(Path::new("d.txt"), &cfg).is_none());
+    }
+
+    #[test]
+    fn requests_from_the_server_get_the_answer_the_protocol_expects() {
+        let answer = |m: Value| answer_server_request(&m);
+
+        // one null per requested configuration item, whatever type the id has
+        let cfg = answer(json!({"id": "c1", "method": "workspace/configuration",
+            "params": {"items": [{"section": "a"}, {"section": "b"}, {"section": "c"}]}})).unwrap();
+        assert_eq!(cfg, json!({"jsonrpc": "2.0", "id": "c1", "result": [null, null, null]}));
+        let none = answer(json!({"id": 7, "method": "workspace/configuration", "params": {}})).unwrap();
+        assert_eq!(none["result"], json!([]));
+
+        for method in ["client/registerCapability", "window/workDoneProgress/create", "workspace/diagnostic/refresh"] {
+            let reply = answer(json!({"id": "ts1", "method": method, "params": {}})).unwrap();
+            assert_eq!(reply, json!({"jsonrpc": "2.0", "id": "ts1", "result": null}), "{method}");
+        }
+
+        // unknown: a "method not found" error, not silence
+        let unknown = answer(json!({"id": 3, "method": "workspace/applyEdit", "params": {}})).unwrap();
+        assert_eq!(unknown["id"], 3);
+        assert_eq!(unknown["error"]["code"], -32601);
+
+        // notifications and responses are not requests: nothing to answer
+        assert_eq!(answer(json!({"method": "window/logMessage", "params": {}})), None);
+        assert_eq!(answer(json!({"id": 1, "result": {}})), None);
+        assert_eq!(answer(json!({"id": 1, "error": {"code": 1, "message": "x"}})), None);
     }
 
     #[test]
