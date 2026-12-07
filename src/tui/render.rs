@@ -284,10 +284,17 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     } else {
         fit_status(idle_hints, &right, w)
     };
+    let branch = super::current_branch(app);
     f.render_widget(
-        Line::from(status_spans(&left, &right, right_style, status_a.width)),
+        Line::from(status_spans(&left, &branch, &right, right_style, status_a.width)),
         status_a,
     );
+}
+
+/// The thinking level as shown next to the model. Always a value: `None` (field not sent, the
+/// server's default applies) reads "auto", so the marker never vanishes from the header or sidebar.
+fn effort_label(app: &App) -> &'static str {
+    app.reasoning_effort.map_or("auto", |e| e.short())
 }
 
 fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
@@ -306,9 +313,7 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         }
         None => spans.push(Span::styled("no model", theme.muted_style())),
     }
-    if let Some(e) = app.reasoning_effort {
-        spans.push(Span::styled(format!(" ({})", e.short()), theme.muted_style()));
-    }
+    spans.push(Span::styled(format!(" ({})", effort_label(app)), theme.muted_style()));
     // Which session is being written to (short id; full ids in the ctrl+o picker).
     if let Some(s) = &app.session {
         let short: String = s.meta.id.chars().take(8).collect();
@@ -431,13 +436,32 @@ fn fit_status(hints: &[(&str, u8)], right: &str, width: usize) -> (String, Strin
     (fit_hints(hints, room), right)
 }
 
-fn status_spans(left: &str, right: &str, right_style: Style, width: u16) -> Vec<Span<'static>> {
+/// Left hints, the git branch in the gap after them, then the right-hand message. The branch is
+/// shortened to fit the gap and left out when even a few characters do not fit, so it never
+/// pushes the hints or the right side off the bar.
+fn status_spans(
+    left: &str,
+    branch: &str,
+    right: &str,
+    right_style: Style,
+    width: u16,
+) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
         left.to_string(),
         Style::default().fg(Color::DarkGray),
     )];
-    let pad = (width as usize).saturating_sub(left.chars().count() + right.chars().count());
-    spans.push(Span::raw(" ".repeat(pad)));
+    let gap = (width as usize).saturating_sub(left.chars().count() + right.chars().count());
+    const SEP: usize = 3; // " · " before the branch, one space after it
+    let room = gap.saturating_sub(SEP + 1);
+    if !branch.is_empty() && room >= 4 {
+        let shown = ellipsize(branch, room);
+        let used = SEP + shown.chars().count();
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(shown, Style::default().fg(Color::Cyan)));
+        spans.push(Span::raw(" ".repeat(gap - used)));
+    } else {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
     spans.push(Span::styled(right.to_string(), right_style));
     spans
 }
@@ -749,9 +773,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
             };
             // thinking level rides next to the active model: "⚡ qwen4 (high)"
             let effort = if active {
-                app.reasoning_effort
-                    .map(|e| format!(" ({})", e.short()))
-                    .unwrap_or_default()
+                format!(" ({})", effort_label(app))
             } else {
                 String::new()
             };
@@ -763,10 +785,7 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         }
         if let Some(m) = cp_pick {
             // Selected Copilot model: cloud mark + [gh] tag so the provider is unmissable.
-            let effort = app
-                .reasoning_effort
-                .map(|e| format!(" ({})", e.short()))
-                .unwrap_or_default();
+            let effort = format!(" ({})", effort_label(app));
             out.push(Line::from(vec![
                 Span::styled(
                     "  ☁ ",
@@ -2132,5 +2151,62 @@ mod tests {
         let (local, cp) = sidebar_model_picks(&cp_only, Some("gpt-4o"));
         assert!(local.is_none());
         assert_eq!(cp.map(|m| m.id.as_str()), Some("gpt-4o"));
+    }
+
+    fn spans_text(spans: Vec<Span<'static>>) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn status_bar_puts_the_branch_between_the_hints_and_the_right_side() {
+        let t = spans_text(status_spans("enter send · ctrl+s settings", "feat/x", "ok", Style::default(), 80));
+        assert!(t.starts_with("enter send · ctrl+s settings · feat/x"), "{t:?}");
+        assert!(t.ends_with("ok"), "{t:?}");
+        assert_eq!(t.chars().count(), 80, "the bar keeps its width: {t:?}");
+    }
+
+    #[test]
+    fn status_bar_shortens_or_drops_the_branch_but_never_overflows() {
+        let long = "feature/IMT-978-update-window-remote-zone";
+        for w in [28usize, 36, 40, 48, 60, 120] {
+            let t = spans_text(status_spans("enter send · ctrl+s settings", long, "ok", Style::default(), w as u16));
+            assert!(t.chars().count() <= w.max(30), "width {w}: {t:?}");
+            assert!(t.starts_with("enter send · ctrl+s settings"), "hints are never displaced: {t:?}");
+            assert!(t.ends_with("ok"), "width {w}: {t:?}");
+        }
+        let tight = spans_text(status_spans("enter send · ctrl+s settings", long, "ok", Style::default(), 40));
+        assert!(tight.contains('…'), "a branch that does not fit is shortened: {tight:?}");
+        let none = spans_text(status_spans("enter send", "", "ok", Style::default(), 40));
+        assert!(!none.contains('·'), "no branch, no separator: {none:?}");
+    }
+
+    #[test]
+    fn status_bar_renders_the_branch_in_the_real_buffer() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for w in [100u16, 60, 44] {
+            // Same path as draw_main: hints are fitted to the room the right side leaves.
+            let hints: &[(&str, u8)] =
+                &[("enter send", 0), ("F1 help", 1), ("ctrl+s settings", 7)];
+            let (left, right) = fit_status(hints, "claude-sonnet-5.5 [gh] · dark", w as usize);
+            let mut term = Terminal::new(TestBackend::new(w, 1)).unwrap();
+            term.draw(|f| {
+                f.render_widget(
+                    Line::from(status_spans(
+                        &left,
+                        "feat/IMT-978-update-window-remote-zone",
+                        &right,
+                        Style::default(),
+                        w,
+                    )),
+                    f.area(),
+                );
+            })
+            .unwrap();
+            let row = row_text(term.backend().buffer(), 0, w);
+            println!("[{w:>3}] {row}");
+            assert!(row.contains("enter send"), "the first hint is kept: {row:?}");
+            assert!(row.ends_with("dark"), "right side kept: {row:?}");
+            assert!(row.chars().count() <= w as usize, "fits the width: {row:?}");
+        }
     }
 }

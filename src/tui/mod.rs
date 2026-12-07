@@ -476,6 +476,9 @@ pub struct App {
     /// Thinking level applied to requests (ctrl+t cycles it); shown next to the model in
     /// the sidebar. `None` = field not sent, server default applies.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Git branch shown in the status bar, with when it was read. Refreshed every few seconds
+    /// by `current_branch`, so a `git switch` shows up without a file read on every frame.
+    pub branch_cache: Option<(std::time::Instant, String)>,
     pub mcp_status: Vec<(String, bool)>,
     /// Built-in tools actually offered to the model (after the allow-list), for the sidebar.
     pub builtin_tools: Vec<String>,
@@ -732,6 +735,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         active_model,
         copilot_ctx,
         reasoning_effort,
+        branch_cache: None,
         mcp_status,
         builtin_tools,
         unknown_tools,
@@ -841,6 +845,51 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         s.release_lock();
     }
     res
+}
+
+/// The git branch of the workspace for the status bar: the branch name, the first 7 characters
+/// of the commit when HEAD is detached, empty outside a repository. Read from `.git/HEAD` (also
+/// through a `.git` file, as in a worktree or submodule), at most every 2 s.
+pub(crate) fn current_branch(app: &mut App) -> String {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Some((at, name)) = &app.branch_cache {
+        if at.elapsed() < MAX_AGE {
+            return name.clone();
+        }
+    }
+    let name = read_branch(&app.root).unwrap_or_default();
+    app.branch_cache = Some((std::time::Instant::now(), name.clone()));
+    name
+}
+
+fn read_branch(root: &std::path::Path) -> Option<String> {
+    let mut dir = Some(root);
+    while let Some(d) = dir {
+        let dot_git = d.join(".git");
+        if dot_git.is_dir() {
+            return branch_from_head(&dot_git);
+        }
+        if let Ok(text) = std::fs::read_to_string(&dot_git) {
+            // `.git` file of a worktree or submodule: "gitdir: <path>", relative to `d`.
+            let target = text.trim().strip_prefix("gitdir:")?.trim();
+            let git_dir = d.join(target);
+            return branch_from_head(&git_dir);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn branch_from_head(git_dir: &std::path::Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(name) => Some(name.to_string()),
+        None if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) => {
+            Some(head[..7].to_string()) // detached HEAD
+        }
+        None => head.strip_prefix("ref: ").map(str::to_string),
+    }
 }
 
 impl App {
@@ -3270,5 +3319,29 @@ mod tests {
             N,
             "wakeups lost or duplicated: raced={observed} drained={rest}"
         );
+    }
+
+    #[test]
+    fn branch_is_read_from_head_for_a_branch_a_detached_head_and_a_worktree() {
+        let base = std::env::temp_dir().join(format!("re-test-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // normal repository, asked from a subdirectory
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(base.join("repo/src/deep")).unwrap();
+        std::fs::write(base.join("repo/.git/HEAD"), "ref: refs/heads/feat/IMT-978-x\n").unwrap();
+        assert_eq!(read_branch(&base.join("repo/src/deep")).as_deref(), Some("feat/IMT-978-x"));
+        // detached HEAD shows the short commit
+        std::fs::write(base.join("repo/.git/HEAD"), "ac5d54f1c670e9d8000928f6bcf9ee696352a0c7\n").unwrap();
+        assert_eq!(read_branch(&base.join("repo")).as_deref(), Some("ac5d54f"));
+        // worktree / submodule: `.git` is a file pointing at the real git dir
+        std::fs::create_dir_all(base.join("wt")).unwrap();
+        std::fs::create_dir_all(base.join("real-git")).unwrap();
+        std::fs::write(base.join("real-git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(base.join("wt/.git"), "gitdir: ../real-git\n").unwrap();
+        assert_eq!(read_branch(&base.join("wt")).as_deref(), Some("main"));
+        // not a repository: nothing to show
+        std::fs::create_dir_all(base.join("plain")).unwrap();
+        assert_eq!(read_branch(&base.join("plain")).filter(|_| base.join(".git").exists()), None);
+        std::fs::remove_dir_all(&base).ok();
     }
 }
