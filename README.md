@@ -176,6 +176,19 @@ pulled (`textDocument/diagnostic`, for servers that advertise a `diagnosticProvi
 rust-analyzer) — so the counts stay accurate regardless of server style. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
+After a successful `write` or `edit`, `re` waits up to 3 seconds for the server's answer about
+that file (it stops waiting as soon as the answer arrives) and adds the **errors** to the tool
+result the model sees, one `path:line:col: message` per line, ten at most with the rest counted:
+
+```
+language server: 1 error(s) in internal/campaign/manager.go
+  internal/campaign/manager.go:268:9: no new variables on left side of :=
+```
+
+The model can fix a mistake in the next step instead of finding it in a build. Warnings and
+hints stay in the sidebar count only. Nothing is added when the file has no errors, no server
+matches it, the server is missing, down or slower than the wait, or the edit itself failed.
+
 Sidebar icons in the **LSP** section:
 
 | icon | meaning |
