@@ -110,11 +110,11 @@ sends it as `\r`, which reads as Enter.) While a turn runs, the status line
 shows live activity: `→ your prompt` while the model thinks and
 `edit <file> …` (or the running tool's name) while a tool executes.
 
-**Settings view:** `↑`/`↓` move between fields, `←`/`→` on the theme row toggles
-dark/light, `enter` on the prompt row opens the full system-prompt editor,
-`ctrl+s` saves to `config.toml` (applies from the next turn), `esc` discards.
-Arrow keys navigate — every other character types into the field, so tokens and
-URLs containing `j` or `k` work as-is.
+**Settings view:** `↑`/`↓` move between fields, `←`/`→` on the theme and
+auto-compaction rows toggles them, `enter` on the prompt row opens the
+full system-prompt editor, `ctrl+s` saves to `config.toml` (applies from the
+next turn), `esc` discards. Arrow keys navigate — every other character types
+into the field, so tokens and URLs containing `j` or `k` work as-is.
 
 **Diff viewer:** arrows / `pgup` / `pgdn` / `space` scroll; `esc` or `q` closes.
 
@@ -310,19 +310,27 @@ Location: `--config <path>` flag → `$RE_CONFIG` → `~/.config/re/config.toml`
 `re config-path` prints which one is in effect. **Unknown keys are rejected** —
 typos surface as a startup error instead of being silently ignored.
 
+The `ctrl+s` settings page edits and saves this same file. It covers nine rows:
+`server.url`, `server.api_token`, `model.temperature`, `model.top_p`,
+`model.top_k`, `model.max_tokens`, `context.auto_compact`, `context.threshold`
+and `ui.theme`, plus the system-prompt row (open with `enter`). Everything else
+below — `[model].name`, `[agent]`, `[lsp]`, `[copilot]`, `[[mcp]]`,
+`[session]`, `[ui].sidebar` / `.suggest` / `.model_suggestions` — is edited by
+hand in the TOML file.
+
 ```toml
 [server]
-url = "http://192.168.2.27:1234"  # base URL, no /v1 suffix
-api_token = ""                    # optional; sent as Bearer when non-empty
+url = "http://192.168.2.227:1234"  # base URL, no /v1 suffix (settings page)
+api_token = ""                    # optional; sent as Bearer when non-empty (settings page)
 
 [model]
-name = ""          # empty = auto-detect the loaded model from the server
-temperature = 0.7
-top_p = 0.95
+name = ""          # empty = auto-detect the loaded model from the server (hand-edited)
+temperature = 0.2  # settings page default; your configs may carry another value
+top_p = 0.95       # nucleus sampling (settings page)
 # top_k = 20       # omit the key to stop sending it (settings UI: "off")
-# max_tokens = 4096   # omitted (default) = auto: no per-response cap is sent and re uses
+# max_tokens = 4096   # omitted (default, settings UI: "auto") = no per-response cap is sent and re uses
 #                     # the context window the server reports for the selected model; set a
-#                     # number to override both (settings UI shows it as "auto" when unset)
+#                     # number to override both
 # reasoning_effort = "high"   # thinking level for Qwen4-style models:
 #                             # none|minimal|low|medium|high|xhigh. Omit = server default;
 #                             # ctrl+t overrides at runtime without rewriting this file
@@ -336,13 +344,14 @@ allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
 # [[mcp]]                        # see MCP section above
 
 [session]
-auto_resume = true   # resume this directory's most recent session on start
+auto_resume = true   # resume this directory's most recent session on start (hand-edited)
                      # (re --new always starts fresh, regardless)
 
 [context]
 auto_compact = true  # summarize older history automatically when the estimated
                      # context reaches threshold × budget at a turn boundary
-                     # (budget = server-reported window, or [model].max_tokens if set)
+                     # (budget = server-reported window, or [model].max_tokens if set);
+                     # on the settings page as an ←/→ toggle
 threshold = "auto"   # "auto" = 75% of the selected model's context window; or a fraction
                      # (0.05–1.0) such as 0.50 to compact earlier. Shown as the │ marker
                      # on the ctx meter in the sidebar's CONTEXT section. Both settings
@@ -361,8 +370,8 @@ enabled = false    # true = GitHub Copilot as provider (see Copilot section abov
 # token = ""                                   # explicit token (else `re auth login`)
 
 [ui]
-theme = "dark"     # dark | light
-sidebar = true     # models + tools sidebar in the main view
+theme = "dark"     # dark | light (settings page, ←/→ toggles)
+sidebar = true     # models + tools sidebar in the main view (hand-edited)
 suggest = true     # ghost-text word completion from your prompt history (tab / → accepts)
 model_suggestions = false  # let the model continue your prompt as you type; sends the typed
                            # text + recent messages to the model. /model-suggestions:on|off
