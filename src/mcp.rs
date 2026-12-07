@@ -1,8 +1,15 @@
-//! Minimal Model Context Protocol client over stdio (JSON-RPC 2.0, Content-Length framing).
+//! Minimal Model Context Protocol client over stdio (JSON-RPC 2.0).
 //!
 //! Speaks just enough of the spec for tool use: `initialize` → `notifications/initialized`
 //! → `tools/list`, then `tools/call` on demand. One reader task demultiplexes responses by
 //! request id; if the child process dies the client marks itself down and calls fail fast.
+//!
+//! Framing is auto-detected per server: newline-delimited JSON (the 2025-11-25 spec
+//! revision, which current TypeScript SDKs use) or LSP-style Content-Length framing
+//! (older servers). Outgoing messages start as NDJSON; a server that never answers it
+//! is retried once with Content-Length framing so legacy servers still get a handshake.
+//!
+//! Modified 2026-12-07: added NDJSON/Content-Length auto-detection (was Content-Length only).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,6 +23,10 @@ use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter first-attempt timeout for the NDJSON probe; a legacy server that only
+/// speaks Content-Length framing never answers, so we fall back quickly. Generous
+/// enough for slow starters (npx resolving/downloading a package on first run).
+const INIT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
@@ -36,6 +47,10 @@ pub struct McpServer {
     inner: Arc<Inner>,
     tx: mpsc::UnboundedSender<Vec<u8>>,
     tools: OnceCell<Vec<McpTool>>,
+    /// Framing in use for outgoing messages. Starts true (NDJSON, the 2025-11-25
+    /// spec revision); a server that answers with Content-Length frames flips it
+    /// off so legacy servers still get a handshake.
+    ndjson: Arc<AtomicBool>,
 }
 
 impl McpServer {
@@ -47,14 +62,23 @@ impl McpServer {
         self.tools.get().cloned().unwrap_or_default()
     }
 
+    /// Encode a message for the wire, honouring the detected framing.
+    fn encode(&self, msg: &Value) -> Vec<u8> {
+        if self.ndjson.load(Ordering::Relaxed) {
+            let mut out = serde_json::to_vec(msg).expect("serialize message");
+            out.push(b'\n');
+            out
+        } else {
+            encode_frame(msg)
+        }
+    }
+
     async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         if !self.is_alive() {
             bail!("mcp server `{}` is down", self.name);
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = encode_frame(
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-        );
+        let frame = self.encode(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().await.insert(id, tx);
         if self.tx.send(frame).is_err() {
@@ -157,6 +181,9 @@ pub async fn connect(cfg: &crate::config::McpServer) -> Result<Arc<McpServer>> {
         alive: AtomicBool::new(true),
     });
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // shared framing flag: starts as NDJSON; the reader flips it off if the server
+    // answers with Content-Length frames instead.
+    let ndjson_flag = Arc::new(AtomicBool::new(true));
 
     // writer task
     {
@@ -177,6 +204,7 @@ pub async fn connect(cfg: &crate::config::McpServer) -> Result<Arc<McpServer>> {
     {
         let inner = inner.clone();
         let name = server_name.clone();
+        let ndjson_flag = ndjson_flag.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut stdout = stdout; // ChildStdout: AsyncRead + Unpin
@@ -187,6 +215,11 @@ pub async fn connect(cfg: &crate::config::McpServer) -> Result<Arc<McpServer>> {
                     Ok(0) => break, // EOF → server exited
                     Ok(n) => {
                         if let Ok(frames) = dec.push(&buf[..n]) {
+                            // a Content-Length-framed answer means the server is legacy:
+                            // switch outgoing messages to framed encoding too.
+                            if !dec.is_ndjson() && dec.mode_is_set() {
+                                ndjson_flag.store(false, Ordering::Relaxed);
+                            }
                             for msg in frames {
                                 dispatch(inner.clone(), msg).await;
                             }
@@ -216,23 +249,35 @@ pub async fn connect(cfg: &crate::config::McpServer) -> Result<Arc<McpServer>> {
         inner,
         tx,
         tools: OnceCell::new(),
+        ndjson: ndjson_flag.clone(),
     });
 
-    // handshake: initialize → notifications/initialized → tools/list
+    // handshake: initialize → notifications/initialized → tools/list.
+    // Outgoing starts as NDJSON (current spec). Legacy servers that only speak
+    // Content-Length framing never answer it, so on a probe timeout we flip to
+    // framed encoding and retry once with the full init timeout.
     let init_params = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": { "name": "re", "version": env!("CARGO_PKG_VERSION") },
     });
-    match server
-        .request("initialize", init_params, INIT_TIMEOUT)
+    let init_result = match server
+        .request("initialize", init_params.clone(), INIT_PROBE_TIMEOUT)
         .await
     {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            tracing::debug!(server = %cfg.name, "ndjson initialize unanswered ({e:#}); retrying with Content-Length framing");
+            ndjson_flag.store(false, Ordering::Relaxed);
+            server.request("initialize", init_params, INIT_TIMEOUT).await
+        }
+    };
+    match init_result {
         Ok(_) => {}
         Err(e) => bail!("mcp initialize failed for `{}`: {e:#}", cfg.name),
     }
     // notification (no response expected)
-    let _ = server.tx.send(encode_frame(
+    let _ = server.tx.send(server.encode(
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     ));
 
@@ -290,49 +335,97 @@ async fn dispatch(inner: Arc<Inner>, msg: Value) {
     }
 }
 
-// ---- Content-Length framing codec -------------------------------------------
+// ---- Framing codec: newline-delimited JSON or Content-Length -----------------
 
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// None = not yet decided; true = newline-delimited JSON, false = Content-Length.
+    mode: Option<bool>,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            mode: None,
+        }
     }
 
     /// Feed raw bytes; returns all complete JSON messages decoded so far.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Value>> {
         self.buf.extend_from_slice(data);
+        // decide the framing from the first non-whitespace byte: '{' starts a
+        // bare JSON message (NDJSON), anything else must be a Content-Length header.
+        // Leading blank lines are skipped without deciding — they carry no signal.
+        if self.mode.is_none() {
+            let mut i = 0;
+            while i < self.buf.len() && (self.buf[i] == b'\n' || self.buf[i] == b'\r') {
+                i += 1;
+            }
+            if i > 0 {
+                self.buf.drain(..i);
+            }
+            match self.buf.first() {
+                None => return Ok(Vec::new()), // nothing but blank lines so far, wait
+                Some(b'{') => self.mode = Some(true),
+                Some(_) => self.mode = Some(false),
+            }
+        }
         let mut out = Vec::new();
         loop {
-            // find header terminator (CRLF preferred, bare LF tolerated)
-            let Some((hdr_end, sep_len)) = find_terminator(&self.buf) else {
-                break;
-            };
-            let header = std::str::from_utf8(&self.buf[..hdr_end]).context("non-utf8 headers")?;
-            let mut content_length: Option<usize> = None;
-            for line in header.lines() {
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().ok();
+            match self.mode {
+                Some(true) => {
+                    // NDJSON: one JSON message per line; tolerate blank lines.
+                    let Some(nl) = self.buf.iter().position(|&b| b == b'\n') else {
+                        break;
+                    };
+                    let line = self.buf.drain(..=nl).collect::<Vec<u8>>();
+                    if line.iter().any(|&b| !b.is_ascii_whitespace()) {
+                        out.push(serde_json::from_slice(&line)
+                            .with_context(|| "invalid NDJSON message")?);
+                    }
+                }
+                _ => {
+                    // find header terminator (CRLF preferred, bare LF tolerated)
+                    let Some((hdr_end, sep_len)) = find_terminator(&self.buf) else {
+                        break;
+                    };
+                    let header = std::str::from_utf8(&self.buf[..hdr_end])
+                        .context("non-utf8 headers")?;
+                    let mut content_length: Option<usize> = None;
+                    for line in header.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_length = v.trim().parse().ok();
+                        }
+                    }
+                    let Some(n) = content_length else {
+                        bail!("missing Content-Length header")
+                    };
+                    let body_start = hdr_end + sep_len;
+                    if self.buf.len() < body_start + n {
+                        break; // wait for more bytes
+                    }
+                    let body = self.buf[body_start..body_start + n].to_vec();
+                    self.buf.drain(..body_start + n);
+                    out.push(serde_json::from_slice(&body).with_context(|| "invalid JSON frame")?);
                 }
             }
-            let Some(n) = content_length else {
-                bail!("missing Content-Length header")
-            };
-            let body_start = hdr_end + sep_len;
-            if self.buf.len() < body_start + n {
-                break; // wait for more bytes
-            }
-            let body = self.buf[body_start..body_start + n].to_vec();
-            self.buf.drain(..body_start + n);
-            out.push(serde_json::from_slice(&body).with_context(|| "invalid JSON frame")?);
         }
-        // guard against unbounded growth on a misbehaving server (no complete header)
+        // guard against unbounded growth on a misbehaving server (no complete message)
         if self.buf.len() > 16 * 1024 * 1024 {
             bail!("frame buffer exceeded 16 MB without a complete frame");
         }
         Ok(out)
+    }
+
+    /// Whether the stream decoded so far used newline-delimited JSON.
+    pub fn is_ndjson(&self) -> bool {
+        self.mode == Some(true)
+    }
+
+    /// Whether the framing has been decided yet (first response bytes seen).
+    pub fn mode_is_set(&self) -> bool {
+        self.mode.is_some()
     }
 }
 
@@ -433,5 +526,52 @@ mod tests {
     fn memmem_basic() {
         assert_eq!(memmem(b"abc\r\n\r\ndef", b"\r\n\r\n"), Some(3));
         assert_eq!(memmem(b"nope", b"\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn decodes_ndjson_messages() {
+        let mut d = FrameDecoder::new();
+        let body = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        assert!(d.push(body).unwrap().is_empty()); // no newline yet — message incomplete
+        let mut full = body.to_vec();
+        full.push(b'\n');
+        let msgs = d.push(&full[body.len()..]).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(d.is_ndjson());
+    }
+
+    #[test]
+    fn decodes_ndjson_split_across_reads() {
+        let mut d = FrameDecoder::new();
+        let line = br#"{"jsonrpc":"2.0","id":2,"result":{"a":[1,2,3]}}"#;
+        let a = line.len() / 2;
+        assert!(d.push(&line[..a]).unwrap().is_empty());
+        let mut full = line.to_vec();
+        full.push(b'\n');
+        let msgs = d.push(&full[a..]).unwrap();
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn ndjson_tolerates_blank_lines() {
+        let mut d = FrameDecoder::new();
+        let raw = b"\n{\"a\":1}\n\n{\"b\":2}\n";
+        let msgs = d.push(raw).unwrap();
+        assert_eq!(msgs, vec![json!({"a": 1}), json!({"b": 2})]);
+    }
+
+    #[test]
+    fn content_length_still_detected() {
+        let mut d = FrameDecoder::new();
+        let msgs = d.push(&frame("legacy")).unwrap();
+        assert_eq!(msgs, vec![Value::String("legacy".into())]);
+        assert!(!d.is_ndjson());
+    }
+
+    #[test]
+    fn waits_for_first_byte_before_deciding() {
+        let mut d = FrameDecoder::new();
+        assert!(d.push(b"  ").unwrap().is_empty());
+        assert!(!d.is_ndjson()); // undecided, not yet known to be NDJSON
     }
 }
