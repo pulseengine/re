@@ -16,6 +16,11 @@ use crate::mcp::McpServer;
 const SEARCH_MAX_RESULTS_CAP: usize = 500;
 const READ_FILE_CAP_BYTES: u64 = 1_000_000; // skip files larger than ~1 MB in search
 const OUTPUT_CAP_CHARS: usize = 30_000; // hard cap on any tool output
+/// How long a write/edit waits for the language server's answer about the new content before
+/// it returns without one. The wait ends as soon as the server answers.
+const LSP_REPORT_WAIT: Duration = Duration::from_secs(3);
+/// Most errors appended to a write/edit result; the rest are counted.
+const LSP_REPORT_MAX: usize = 10;
 const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 const BASH_MAX_TIMEOUT_SECS: u64 = 300;
 const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global OUTPUT_CAP_CHARS
@@ -154,14 +159,12 @@ impl Registry {
             "write" => {
                 let lsp_args = args.clone();
                 let out = self.sync(move || do_write(&root, &args)).await;
-                self.notify_lsp_write(&lsp_args).await;
-                out
+                self.with_lsp_errors(out, &lsp_args).await
             }
             "edit" => {
                 let lsp_args = args.clone();
                 let out = self.sync(move || do_edit(&root, &args)).await;
-                self.notify_lsp_write(&lsp_args).await;
-                out
+                self.with_lsp_errors(out, &lsp_args).await
             }
             "bash" => {
                 let out = self.run_bash(&args).await;
@@ -207,16 +210,28 @@ impl Registry {
         }
     }
 
-    /// After a successful write/edit, tell the matching language server so it can republish
-    /// diagnostics. Fire-and-forget: LSP failures never fail the tool call itself.
-    async fn notify_lsp_write(&self, args: &Value) {
-        let Some(mgr) = self.lsp.as_ref() else { return };
-        let Ok(path_str) = arg_str(args, "path") else { return };
+    /// After a write/edit, tell the matching language server about the new content and, for a
+    /// change that succeeded, append the errors it reports to what the model sees, so a
+    /// mistake is fixed in the next step and not found by a build. LSP failures, a missing
+    /// server and a slow one all leave the outcome as it was: the tool call never fails
+    /// because of LSP.
+    async fn with_lsp_errors(&self, mut out: ToolOutcome, args: &Value) -> ToolOutcome {
+        let Some(mgr) = self.lsp.as_ref() else { return out };
+        let Ok(path_str) = arg_str(args, "path") else { return out };
         let path = resolve(&self.root, path_str);
         if !path.exists() {
-            return; // write failed or file was deleted — nothing to sync
+            return out; // write failed or file was deleted — nothing to sync
         }
-        mgr.file_changed(&path).await;
+        if !out.ok {
+            mgr.file_changed(&path).await; // content may still have changed; keep the server in step
+            return out;
+        }
+        let errors = mgr.file_changed_report(&path, LSP_REPORT_WAIT).await;
+        if let Some(text) = format_lsp_errors(path_str, &errors) {
+            out.output.push('\n');
+            out.output.push_str(&text);
+        }
+        out
     }
 
     async fn sync<
@@ -569,6 +584,24 @@ impl Registry {
 
 fn mcp_tool_name(server: &str, tool: &str) -> String {
     format!("mcp__{server}__{tool}")
+}
+
+/// The errors a language server reported for `path`, one per line as `path:line:col: message`,
+/// at most [`LSP_REPORT_MAX`] with the rest counted. `None` when there are none.
+fn format_lsp_errors(path: &str, errors: &[crate::lsp::Diag]) -> Option<String> {
+    if errors.is_empty() {
+        return None;
+    }
+    let mut text = format!("language server: {} error(s) in {path}", errors.len());
+    for d in errors.iter().take(LSP_REPORT_MAX) {
+        // one line each: a server may put a whole rendered diagnostic in the message
+        let message = d.message.lines().next().unwrap_or("").trim();
+        text.push_str(&format!("\n  {path}:{}:{}: {message}", d.line, d.col));
+    }
+    if errors.len() > LSP_REPORT_MAX {
+        text.push_str(&format!("\n  … and {} more", errors.len() - LSP_REPORT_MAX));
+    }
+    Some(text)
 }
 
 /// Split `mcp__srv__tool` → (srv, tool); srv may itself contain no further underscores.
@@ -1990,6 +2023,186 @@ while True:
         let out = reg.run("bash", &serde_json::json!({ "command": "echo hi" })).await;
         assert!(out.ok, "bash failed: {}", out.output);
         assert!(out.lsp_before.is_none(), "no snapshot without an LSP manager");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn diag(line: u64, col: u64, message: &str) -> crate::lsp::Diag {
+        crate::lsp::Diag { line, col, severity: 1, message: message.to_string() }
+    }
+
+    #[test]
+    fn lsp_errors_are_listed_one_per_line_and_capped() {
+        assert_eq!(format_lsp_errors("a.go", &[]), None);
+
+        let one = format_lsp_errors("a.go", &[diag(268, 9, "no new variables\nsecond line")]).unwrap();
+        assert_eq!(one, "language server: 1 error(s) in a.go\n  a.go:268:9: no new variables");
+
+        let many: Vec<_> = (1..=13).map(|n| diag(n, 1, "boom")).collect();
+        let text = format_lsp_errors("a.go", &many).unwrap();
+        assert!(text.starts_with("language server: 13 error(s) in a.go"), "{text}");
+        assert_eq!(text.matches("a.go:").count(), LSP_REPORT_MAX, "{text}");
+        assert!(text.ends_with("… and 3 more"), "{text}");
+    }
+
+    /// Writes a fake language server that, on every didOpen/didChange, publishes an error
+    /// while the text contains `BAD` and always a warning, and returns a registry wired to it.
+    fn registry_with_fake_server(
+        tag: &str,
+        silent: bool,
+    ) -> Option<(Registry, std::sync::Arc<crate::lsp::LspManager>, PathBuf)> {
+        let py = std::env::var_os("PATH").and_then(|paths| {
+            ["python3", "python"]
+                .iter()
+                .flat_map(|name| std::env::split_paths(&paths).map(move |d| d.join(name)))
+                .find(|p| p.is_file())
+        })?;
+        let dir = std::env::temp_dir().join(format!("re-test-lsp-report-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_ls.py");
+        let publish = if silent { "pass" } else { "publish(m)" };
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import json, sys
+CRLF = bytes([13, 10])
+
+def read_msg():
+    h = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line.strip() == b"":
+            break
+        k, _, v = line.decode().partition(":")
+        h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(m):
+    b = json.dumps(m).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + CRLF + CRLF + b)
+    sys.stdout.buffer.flush()
+
+def rng(line, ch):
+    return {{"start": {{"line": line, "character": ch}}, "end": {{"line": line, "character": ch + 1}}}}
+
+def publish(m):
+    td = m["params"]["textDocument"]
+    text = td.get("text")
+    if text is None:
+        text = m["params"]["contentChanges"][0]["text"]
+    items = [{{"message": "just a warning", "severity": 2, "range": rng(0, 0)}}]
+    for i, l in enumerate(text.split(chr(10))):
+        if "BAD" in l:
+            items.append({{"message": "bad thing\nmore detail", "severity": 1, "range": rng(i, l.index("BAD"))}})
+    send({{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": {{"uri": td["uri"], "diagnostics": items}}}})
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    if m.get("method") == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"capabilities": {{}}}}}})
+    elif m.get("method") in ("textDocument/didOpen", "textDocument/didChange"):
+        {publish}
+    elif "id" in m:
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": None}})
+"#
+            ),
+        )
+        .unwrap();
+        let mut cmds = std::collections::BTreeMap::new();
+        cmds.insert(
+            "rs".to_string(),
+            crate::config::LspServerCmd {
+                command: py.to_str().unwrap().to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+            },
+        );
+        let cfg = crate::config::LspConfig { enabled: true, commands: cmds };
+        let mgr = std::sync::Arc::new(crate::lsp::LspManager::new(cfg, dir.clone()));
+        let mut reg = Registry::new(dir.clone(), &[]);
+        reg.set_lsp(Some(mgr.clone()));
+        Some((reg, mgr, dir))
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_return_the_errors_the_language_server_reports() {
+        let Some((reg, _mgr, dir)) = registry_with_fake_server("errors", false) else {
+            eprintln!("skipping: no python3");
+            return;
+        };
+        let f = dir.join("sample.rs");
+        let path = f.to_str().unwrap();
+
+        // A write with a mistake: the model is told, with line and column, in the same result.
+        let w = reg
+            .run("write", &json!({ "path": path, "content": "fn main() {}\nlet x = BAD;\n" }))
+            .await;
+        assert!(w.ok, "{}", w.output);
+        assert!(w.output.contains("language server: 1 error(s)"), "{}", w.output);
+        assert!(w.output.contains(&format!("{path}:2:9: bad thing")), "{}", w.output);
+        assert!(!w.output.contains("just a warning"), "warnings are not reported: {}", w.output);
+        assert!(!w.output.contains("more detail"), "one line per error: {}", w.output);
+
+        // An edit that fixes it: the next result carries no error, not the stale one.
+        let e = reg
+            .run("edit", &json!({ "path": path, "old_string": "BAD", "new_string": "1" }))
+            .await;
+        assert!(e.ok, "{}", e.output);
+        assert!(!e.output.contains("language server"), "stale error after the fix: {}", e.output);
+
+        // An edit that breaks it again.
+        let e = reg
+            .run("edit", &json!({ "path": path, "old_string": "fn main() {}", "new_string": "BAD() {}" }))
+            .await;
+        assert!(e.output.contains(&format!("{path}:1:1: bad thing")), "{}", e.output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_edit_and_a_file_without_a_server_get_no_report() {
+        let Some((reg, _mgr, dir)) = registry_with_fake_server("quiet", false) else {
+            eprintln!("skipping: no python3");
+            return;
+        };
+        let f = dir.join("sample.rs");
+        std::fs::write(&f, "fn main() {}\n").unwrap();
+
+        // old_string not found: the tool's own error stands, with nothing appended.
+        let e = reg
+            .run("edit", &json!({ "path": f.to_str().unwrap(), "old_string": "BAD", "new_string": "x" }))
+            .await;
+        assert!(!e.ok);
+        assert!(!e.output.contains("language server"), "{}", e.output);
+
+        // .txt has no configured server: output is exactly what it was before this feature.
+        let t = dir.join("notes.txt");
+        let w = reg
+            .run("write", &json!({ "path": t.to_str().unwrap(), "content": "BAD\n" }))
+            .await;
+        assert!(w.ok);
+        assert!(!w.output.contains("language server"), "{}", w.output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_does_not_hold_the_edit_past_the_wait() {
+        let Some((_reg, mgr, dir)) = registry_with_fake_server("silent", true) else {
+            eprintln!("skipping: no python3");
+            return;
+        };
+        let f = dir.join("sample.rs");
+        std::fs::write(&f, "let x = BAD;\n").unwrap();
+
+        let started = std::time::Instant::now();
+        let errors = mgr.file_changed_report(&f, Duration::from_millis(400)).await;
+        let took = started.elapsed();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(took >= Duration::from_millis(400), "returned before the wait: {took:?}");
+        assert!(took < Duration::from_secs(3), "waited far past the limit: {took:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
