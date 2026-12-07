@@ -9,10 +9,10 @@
 //! language server commands; if the binary is on `$PATH`, the server starts lazily the first
 //! time a matching file changes. Config can override commands or disable entirely.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -170,6 +170,55 @@ struct Published {
     generation: u64,
 }
 
+/// `Some(include_text)` when a `textDocumentSync` capability asks for `didSave`. The bare number
+/// form (1 or 2) carries no save option, so it asks for nothing.
+fn save_support_of(sync: &Value) -> Option<bool> {
+    match sync.get("save")? {
+        Value::Bool(true) => Some(false),
+        Value::Object(o) => Some(o.get("includeText").and_then(Value::as_bool).unwrap_or(false)),
+        _ => None,
+    }
+}
+
+/// One running task a server reported through `$/progress`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Task {
+    title: String,
+    message: String,
+    percentage: Option<u64>,
+}
+
+impl Task {
+    /// The sidebar text, e.g. `cargo check 3/10` or `Indexing 40%`.
+    fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for p in [&self.title, &self.message] {
+            if !p.is_empty() {
+                parts.push(p.clone());
+            }
+        }
+        if let Some(pct) = self.percentage {
+            parts.push(format!("{pct}%"));
+        }
+        parts.join(" ")
+    }
+
+    /// Fold a `begin` or `report` value into the task: a report that leaves a field out keeps
+    /// what `begin` said (servers send the title once).
+    fn update(&mut self, value: &Value) {
+        let text = |k: &str| value.get(k).and_then(Value::as_str).map(|t| t.trim().to_string());
+        if let Some(t) = text("title") {
+            self.title = t;
+        }
+        if let Some(m) = text("message") {
+            self.message = m;
+        }
+        if let Some(p) = value.get("percentage").and_then(Value::as_u64) {
+            self.percentage = Some(p);
+        }
+    }
+}
+
 fn parse_diags(list: &[Value]) -> Vec<Diag> {
     list.iter()
         .map(|d| {
@@ -193,6 +242,9 @@ async fn store_diags(inner: &Inner, uri: &str, items: Vec<Diag>) {
         let entry = diags.entry(uri.to_string()).or_default();
         entry.items = items;
         entry.generation += 1;
+        inner
+            .diag_total
+            .store(diags.values().map(|p| p.items.len()).sum(), Ordering::Relaxed);
     }
     inner.diags_changed.notify_waiters();
     if let Ok(subs) = inner.ui_subs.lock() {
@@ -222,6 +274,11 @@ struct Inner {
     diags: Mutex<HashMap<String, Published>>,
     /// Woken whenever `diags` changes, for [`LspClient::sync_and_report`] to wait on.
     diags_changed: tokio::sync::Notify,
+    /// Total diagnostics across all files, kept in step with `diags` so the sidebar can read it
+    /// without taking the lock (a busy lock used to read as "0 problems").
+    diag_total: AtomicUsize,
+    /// Work the server reports as running (`$/progress`), by token. Empty when idle.
+    progress: std::sync::Mutex<BTreeMap<String, Task>>,
     /// Shared UI subscriber list (see [`LspManager::subscribe`]): poked whenever something
     /// the sidebar shows changed — diagnostics published, server died — so the TUI refreshes
     /// immediately instead of waiting for its poll tick.
@@ -254,12 +311,15 @@ impl LspClient {
 
     /// Total diagnostic count across all open files for this server.
     pub fn diag_count(&self) -> usize {
-        // try_lock: the dispatch task holds the lock only briefly; skipping a poll beat is fine.
-        self.inner
-            .diags
-            .try_lock()
-            .map(|d| d.values().map(|p| p.items.len()).sum())
-            .unwrap_or(0)
+        self.inner.diag_total.load(Ordering::Relaxed)
+    }
+
+    /// What the server says it is doing right now (indexing, `cargo check`, ...), or `None`
+    /// when it reports no running work. The label is the newest running task's title, with its
+    /// message and percentage when it gives them.
+    pub fn activity(&self) -> Option<String> {
+        let map = self.inner.progress.lock().unwrap_or_else(|p| p.into_inner());
+        map.values().next_back().map(Task::label)
     }
 
     /// Sync `path` to the server, then wait up to `wait` for the server's answer about it,
@@ -376,12 +436,30 @@ impl LspClient {
             );
         }
 
+        // Tell the server the file is saved (it is on disk: the tool wrote it before this
+        // call). rust-analyzer runs its `cargo check`/clippy pass on save, so without this
+        // only its quick native diagnostics ever appear.
+        if let Some(include_text) = self.save_support().await {
+            let mut params = json!({ "textDocument": { "uri": uri } });
+            if include_text {
+                params["text"] = json!(text);
+            }
+            self.notify("textDocument/didSave", params);
+        }
+
         // Pull-based diagnostics: when the server advertises `diagnosticProvider`, ask for
         // this document's problems right after syncing. Results arrive as a response and are
         // folded into the same per-URI counts publishDiagnostics uses, so the sidebar updates
         // even for servers that never push on their own (rust-analyzer included).
         self.pull_diagnostics(&uri).await;
         Ok(())
+    }
+
+    /// Whether the server wants `didSave` (its `textDocumentSync.save` is `true` or an object),
+    /// and if so whether it wants the text with it. `None` when it did not ask for saves.
+    async fn save_support(&self) -> Option<bool> {
+        let caps = self.inner.server_caps.lock().await;
+        save_support_of(caps.get("textDocumentSync")?)
     }
 
     /// `textDocument/diagnostic` pull, best effort. Servers without support are skipped
@@ -489,6 +567,18 @@ impl LspManager {
             .map(|(k, c)| (k.clone(), c.is_alive(), c.diag_count()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// What each running server says it is doing: (name, label). Only servers with work in
+    /// progress are listed. Separate from [`status`](Self::status) so that stays a plain tuple.
+    pub async fn activity(&self) -> Vec<(String, String)> {
+        let map = self.clients.lock().await;
+        let mut out: Vec<_> = map
+            .iter()
+            .filter_map(|(k, c)| c.activity().map(|a| (k.clone(), a)))
+            .collect();
+        out.sort();
         out
     }
 
@@ -637,6 +727,8 @@ async fn start_server(
         alive: AtomicBool::new(true),
         diags: Mutex::new(HashMap::new()),
         diags_changed: tokio::sync::Notify::new(),
+        diag_total: AtomicUsize::new(0),
+        progress: std::sync::Mutex::new(BTreeMap::new()),
         ui_subs,
         server_caps: Mutex::new(Value::Null),
     });
@@ -701,6 +793,8 @@ async fn start_server(
             // A dead server reports nothing: drop its stale diagnostic counts so the
             // sidebar never shows "⚠5" from a process that is no longer running.
             inner.diags.lock().await.clear();
+            inner.diag_total.store(0, Ordering::Relaxed);
+            inner.progress.lock().unwrap_or_else(|p| p.into_inner()).clear();
             inner.diags_changed.notify_waiters(); // a waiting edit must not sit out its timeout
             if let Ok(subs) = inner.ui_subs.lock() {
                 for tx in subs.iter() {
@@ -743,6 +837,9 @@ async fn start_server(
             "workspace": {
                 "advanced": { "parentProcess": {} },
             },
+            // Lets the server report what it is doing (indexing, `cargo check`) via `$/progress`;
+            // the sidebar shows it, so a quiet server is told apart from a busy one.
+            "window": { "workDoneProgress": true },
         }
     });
     let init_result = client.request("initialize", init_params, INIT_TIMEOUT).await?;
@@ -791,6 +888,38 @@ fn answer_server_request(msg: &Value) -> Option<Value> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+/// Track one `$/progress` notification: `begin` and `report` update the task, `end` removes it.
+/// The UI is woken only when something visible changed, so a chatty report stream does not
+/// redraw for nothing.
+fn apply_progress(inner: &Inner, params: &Value) {
+    let Some(token) = params.get("token") else { return };
+    let Some(value) = params.get("value") else { return };
+    let key = token.to_string();
+    let changed = {
+        let mut map = inner.progress.lock().unwrap_or_else(|p| p.into_inner());
+        match value.get("kind").and_then(Value::as_str) {
+            Some(kind @ ("begin" | "report")) => {
+                let before = map.get(&key).cloned();
+                // A `report` for a token we never saw `begin` for is treated as a begin.
+                let mut task = if kind == "begin" { Task::default() } else { before.clone().unwrap_or_default() };
+                task.update(value);
+                let changed = before.as_ref() != Some(&task);
+                map.insert(key, task);
+                changed
+            }
+            Some("end") => map.remove(&key).is_some(),
+            _ => false,
+        }
+    };
+    if changed {
+        if let Ok(subs) = inner.ui_subs.lock() {
+            for tx in subs.iter() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
 async fn dispatch(
     inner: Arc<Inner>,
     server_name: String,
@@ -816,7 +945,13 @@ async fn dispatch(
         return;
     }
 
-    // Server-initiated notification. We only care about publishDiagnostics for v1.
+    if msg.get("method").and_then(Value::as_str) == Some("$/progress") {
+        if let Some(params) = msg.get("params") {
+            apply_progress(&inner, params);
+        }
+        return;
+    }
+    // Server-initiated notification: publishDiagnostics is the other one we use.
     if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
         if let Some(params) = msg.get("params") {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -936,6 +1071,108 @@ mod tests {
         mgr.file_changed(&f).await;
         assert_eq!(mgr.missing_hints().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_support_follows_the_servers_sync_capability() {
+        assert_eq!(save_support_of(&json!({"save": true})), Some(false));
+        assert_eq!(save_support_of(&json!({"save": {}})), Some(false));
+        assert_eq!(save_support_of(&json!({"save": {"includeText": true}})), Some(true));
+        assert_eq!(save_support_of(&json!({"save": false})), None);
+        assert_eq!(save_support_of(&json!({"change": 1})), None, "no save option, none asked");
+        assert_eq!(save_support_of(&json!(1)), None, "the bare number form carries no save option");
+    }
+
+    #[test]
+    fn a_task_label_keeps_the_title_across_reports() {
+        let mut t = Task::default();
+        t.update(&json!({"kind": "begin", "title": "cargo check", "percentage": 0}));
+        assert_eq!(t.label(), "cargo check 0%");
+        t.update(&json!({"kind": "report", "message": "3/10", "percentage": 30}));
+        assert_eq!(t.label(), "cargo check 3/10 30%", "a report without a title keeps it");
+        let mut bare = Task::default();
+        bare.update(&json!({"kind": "begin", "title": "Indexing"}));
+        assert_eq!(bare.label(), "Indexing");
+    }
+
+    fn test_inner() -> Inner {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Inner {
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+            diags: Mutex::new(HashMap::new()),
+            diags_changed: tokio::sync::Notify::new(),
+            diag_total: AtomicUsize::new(0),
+            progress: std::sync::Mutex::new(BTreeMap::new()),
+            ui_subs: Arc::new(std::sync::Mutex::new(vec![tx])),
+            server_caps: Mutex::new(Value::Null),
+        }
+    }
+
+    fn note(kind: &str, extra: Value) -> Value {
+        let mut v = json!({"kind": kind});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        json!({"token": "t1", "value": v})
+    }
+
+    #[test]
+    fn progress_begins_reports_and_ends() {
+        let inner = test_inner();
+        let now = |i: &Inner| i.progress.lock().unwrap().values().next().map(Task::label);
+        apply_progress(&inner, &note("begin", json!({"title": "Indexing"})));
+        assert_eq!(now(&inner).as_deref(), Some("Indexing"));
+        apply_progress(&inner, &note("report", json!({"percentage": 40})));
+        assert_eq!(now(&inner).as_deref(), Some("Indexing 40%"));
+        apply_progress(&inner, &note("end", json!({})));
+        assert_eq!(now(&inner), None, "an ended task is gone");
+        // An end for a token we never saw is harmless.
+        apply_progress(&inner, &note("end", json!({})));
+        // Malformed notifications are ignored, not fatal.
+        apply_progress(&inner, &json!({"value": {"kind": "begin"}}));
+        apply_progress(&inner, &json!({"token": 1}));
+        assert_eq!(now(&inner), None);
+    }
+
+    #[test]
+    fn progress_wakes_the_ui_only_when_something_visible_changed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut inner = test_inner();
+        inner.ui_subs = Arc::new(std::sync::Mutex::new(vec![tx]));
+        let woken = |rx: &mut mpsc::UnboundedReceiver<()>| {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+        apply_progress(&inner, &note("begin", json!({"title": "check"})));
+        assert_eq!(woken(&mut rx), 1);
+        apply_progress(&inner, &note("report", json!({})));
+        assert_eq!(woken(&mut rx), 0, "a report that changes nothing does not redraw");
+        apply_progress(&inner, &note("report", json!({"percentage": 5})));
+        assert_eq!(woken(&mut rx), 1);
+        apply_progress(&inner, &note("end", json!({})));
+        assert_eq!(woken(&mut rx), 1);
+        apply_progress(&inner, &note("end", json!({})));
+        assert_eq!(woken(&mut rx), 0);
+    }
+
+    #[tokio::test]
+    async fn the_diagnostic_total_never_reads_zero_because_a_lock_is_busy() {
+        let inner = test_inner();
+        let d = |m: &str| Diag { line: 1, col: 1, severity: 1, message: m.into() };
+        store_diags(&inner, "file:///a.rs", vec![d("x"), d("y")]).await;
+        store_diags(&inner, "file:///b.rs", vec![d("z")]).await;
+        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 3);
+        // Hold the lock the old `try_lock` read needed: the total is still there.
+        let _held = inner.diags.lock().await;
+        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 3);
+        drop(_held);
+        store_diags(&inner, "file:///a.rs", vec![]).await;
+        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 1, "a cleared file drops out of the total");
     }
 
     #[test]

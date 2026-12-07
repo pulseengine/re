@@ -635,3 +635,189 @@ fn a_failed_candidate_hands_over_to_the_next_one() {
     unsafe { std::env::set_var("PATH", old_path) };
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A stand-in for rust-analyzer: it wants `didSave`, reports its flycheck through `$/progress`,
+/// and publishes the check's error only after the save, never on open or change. It records
+/// which notifications it saw in `seen.log`, and a `release` file lets the test hold the check
+/// open so the "busy" state can be observed.
+const FAKE_SAVE_SERVER: &str = r#"
+import json, os, sys, time
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.log")
+RELEASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "release")
+def read_msg():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":"); h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+def send(m):
+    b = json.dumps(m).encode(); sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); sys.stdout.buffer.flush()
+def log(s):
+    open(LOG, "a").write(s + "\n")
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method")
+    if method: log(method)
+    if method == "initialize":
+        log("progress-cap=" + str(m["params"]["capabilities"].get("window", {}).get("workDoneProgress")))
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {
+            "textDocumentSync": {"openClose": True, "change": 1, "save": {"includeText": False}}}}})
+    elif method == "textDocument/didSave":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "flycheck", "value":
+              {"kind": "begin", "title": "cargo check", "percentage": 0}}})
+        send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "flycheck", "value":
+              {"kind": "report", "message": "3/10", "percentage": 30}}})
+        while not os.path.exists(RELEASE): time.sleep(0.02)
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": [
+            {"message": "check error", "severity": 1,
+             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]}})
+        send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "flycheck", "value": {"kind": "end"}}})
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#;
+
+#[test]
+fn a_save_runs_the_servers_check_and_its_progress_shows() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-save");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("save_ls.py");
+    std::fs::write(&script, FAKE_SAVE_SERVER).unwrap();
+    let source = dir.join("sample.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig {
+        enabled: true,
+        commands: cmds,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        let mut ui = mgr.subscribe();
+        re::lsp::file_changed(&mgr, &source).await;
+
+        // 1. The check is running: the sidebar can say so, with the server's own words.
+        let mut busy = String::new();
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if let Some((_, label)) = mgr.activity().await.into_iter().next() {
+                busy = label;
+                break;
+            }
+        }
+        assert_eq!(
+            busy, "cargo check 3/10 30%",
+            "progress label while the check runs"
+        );
+        let mut woke = false;
+        while ui.try_recv().is_ok() {
+            woke = true;
+        }
+        assert!(woke, "a progress change must wake the UI");
+        assert!(
+            mgr.status().await.iter().all(|(_, _, d)| *d == 0),
+            "the check has not reported yet: {:?}",
+            mgr.status().await
+        );
+
+        // 2. Let the check finish: its error arrives (it only exists after the save), the
+        //    count shows it, and the busy label is gone.
+        std::fs::write(dir.join("release"), "").unwrap();
+        let mut done = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let st = mgr.status().await;
+            if st.iter().any(|(_, alive, d)| *alive && *d == 1) && mgr.activity().await.is_empty() {
+                done = true;
+                break;
+            }
+        }
+        assert!(
+            done,
+            "check result never showed: {:?} {:?}",
+            mgr.status().await,
+            mgr.activity().await
+        );
+    });
+
+    let seen = std::fs::read_to_string(dir.join("seen.log")).unwrap();
+    assert!(
+        seen.contains("progress-cap=True"),
+        "must declare progress support: {seen}"
+    );
+    assert!(seen.contains("textDocument/didOpen"), "{seen}");
+    assert!(
+        seen.contains("textDocument/didSave"),
+        "a server that asked for saves gets them: {seen}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A server that did not ask for saves (no `textDocumentSync.save`) is not sent `didSave`.
+#[test]
+fn a_server_that_did_not_ask_for_saves_gets_none() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-nosave");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Same server, but its capabilities carry no `save`.
+    let script = dir.join("nosave_ls.py");
+    std::fs::write(
+        &script,
+        FAKE_SAVE_SERVER.replace(
+            r#""change": 1, "save": {"includeText": False}"#,
+            r#""change": 1"#,
+        ),
+    )
+    .unwrap();
+    let source = dir.join("sample.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig {
+        enabled: true,
+        commands: cmds,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        re::lsp::file_changed(&mgr, &source).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+    let seen = std::fs::read_to_string(dir.join("seen.log")).unwrap();
+    assert!(seen.contains("textDocument/didOpen"), "{seen}");
+    assert!(!seen.contains("didSave"), "no save was asked for: {seen}");
+    std::fs::remove_dir_all(&dir).ok();
+}

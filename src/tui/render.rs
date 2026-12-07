@@ -71,6 +71,22 @@ const SIDEBAR_MIN_WIDTH: u16 = 90;
 /// Output lines shown per tool when expanded (alt+e).
 const EXPANDED_TOOL_LINES: usize = 40;
 
+/// The activity label to show under server `name`: only while it is alive (a dead server is
+/// not working) and only when it reported some.
+fn lsp_activity_of<'a>(
+    activity: &'a [(String, String)],
+    name: &str,
+    alive: bool,
+) -> Option<&'a str> {
+    if !alive {
+        return None;
+    }
+    activity
+        .iter()
+        .find(|(n, l)| n == name && !l.is_empty())
+        .map(|(_, l)| l.as_str())
+}
+
 fn sidebar_visible(enabled: bool, width: u16) -> bool {
     enabled && width >= SIDEBAR_MIN_WIDTH
 }
@@ -860,6 +876,13 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 ));
             }
             out.push(Line::from(line));
+            // What the server is busy with, on its own line so a long label wraps by itself.
+            if let Some(label) = lsp_activity_of(&app.lsp_activity, name, *alive) {
+                out.push(Line::from(Span::styled(
+                    format!("    ↻ {label}"),
+                    theme.muted_style(),
+                )));
+            }
         }
         // Languages whose server binary is missing from $PATH — actionable hint.
         if show_lsp {
@@ -2014,6 +2037,19 @@ mod tests {
         let rows = history_screen(&st, 60, 10).join("\n");
         assert!(rows.contains("→ prompt number 25"), "{rows}");
         assert!(!rows.contains("prompt number 0\n"), "{rows}");
+    }
+
+    #[test]
+    fn lsp_activity_is_shown_only_for_a_live_server_that_reported_some() {
+        let act = vec![
+            ("rust-analyzer".to_string(), "cargo check 3/10 30%".to_string()),
+            ("pyright".to_string(), String::new()),
+        ];
+        assert_eq!(lsp_activity_of(&act, "rust-analyzer", true), Some("cargo check 3/10 30%"));
+        assert_eq!(lsp_activity_of(&act, "rust-analyzer", false), None, "a dead server is not working");
+        assert_eq!(lsp_activity_of(&act, "pyright", true), None, "an empty label is nothing");
+        assert_eq!(lsp_activity_of(&act, "gopls", true), None);
+        assert_eq!(lsp_activity_of(&[], "rust-analyzer", true), None);
     }
 
     #[test]

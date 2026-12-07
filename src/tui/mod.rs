@@ -486,6 +486,8 @@ pub struct App {
     pub unknown_tools: Vec<String>,
     /// LSP servers currently running (name, alive, diagnostic count), refreshed periodically.
     pub lsp_status: Vec<(String, bool, usize)>,
+    /// What each running server says it is doing (name, label): indexing, `cargo check`, ...
+    pub lsp_activity: Vec<(String, String)>,
     /// Sidebar hints for languages whose server binary is not on `$PATH`
     /// (e.g. "py: install pyright-langserver/pylsp").
     pub lsp_missing: Vec<String>,
@@ -740,6 +742,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         builtin_tools,
         unknown_tools,
         lsp_status: Vec::new(),
+        lsp_activity: Vec::new(),
         lsp_missing: Vec::new(),
         sessions_store,
         session: resumed_session,
@@ -966,6 +969,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             } => {
                 if let Some(mgr) = &app.lsp {
                     app.lsp_status = mgr.status().await;
+                    app.lsp_activity = mgr.activity().await;
                     app.lsp_missing = mgr.missing_hints();
                 }
             }
@@ -979,6 +983,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             }, if app.lsp.is_some() => {
                 if let Some(mgr) = &app.lsp {
                     app.lsp_status = mgr.status().await;
+                    app.lsp_activity = mgr.activity().await;
                     app.lsp_missing = mgr.missing_hints();
                 }
             }
