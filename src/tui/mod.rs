@@ -2194,10 +2194,11 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
         },
         reasoning_effort: app.reasoning_effort,
         // The renderer assumes the OUTPUT_FORMAT contract; append it to whatever prompt
-        // is configured (default or user-written) so display stays well-formed.
-        system_prompt: format!(
-            "{}\n\n{}",
-            app.cfg.system.prompt.trim_end(),
+        // is configured (default or user-written) so display stays well-formed. The
+        // workspace's AGENTS.md goes between them, read now so an edit applies to this turn.
+        system_prompt: crate::project_notes::system_prompt(
+            &app.cfg.system.prompt,
+            &app.root,
             crate::config::OUTPUT_FORMAT,
         ),
     };

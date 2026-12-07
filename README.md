@@ -140,6 +140,27 @@ to fall back to all defaults.
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
 
+## Project instructions (AGENTS.md)
+
+Put rules that belong to a repository in an `AGENTS.md` at the directory you launch `re` from:
+how the code is formatted, what to run before a commit, which tool to use for what. Its text is
+added to the system prompt of every turn under the heading `# Project instructions (AGENTS.md)`,
+after your configured prompt and before the output-format rules, which always stay last.
+
+- The file is read at each prompt, so an edit applies to the next message without a restart;
+  deleting it removes the section.
+- A missing, unreadable or blank file adds nothing. Invalid UTF-8 is read lossily.
+- Only the first 16 KiB are used, cut on a character boundary, with a line saying so. The text
+  is sent on every call, so keep it short.
+- Only the launch directory is read: no parent directories and no nested files.
+
+Example:
+
+```markdown
+- Edit source files with the `edit` tool, one change per call, so the language server checks each.
+- Format Go with `go run ./tools/gofmt-spaces`, never plain `gofmt`.
+```
+
 ## LSP (diagnostics)
 
 Enabled by default (`[lsp].enabled = true`). When the model writes or edits a file and a

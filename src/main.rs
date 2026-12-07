@@ -8,6 +8,7 @@ mod llmster;
 mod lsp;
 mod mcp;
 mod openai;
+mod project_notes;
 mod session;
 mod tools;
 mod tui;

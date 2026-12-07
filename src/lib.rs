@@ -9,6 +9,7 @@ pub mod llmster;
 pub mod lsp;
 pub mod mcp;
 pub mod openai;
+pub mod project_notes;
 pub mod session;
 pub mod tools;
 pub mod tui;
