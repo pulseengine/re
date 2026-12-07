@@ -106,6 +106,58 @@ pub fn binary_on_path(cmd: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
 }
 
+/// One problem a language server reported for a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diag {
+    /// 1-based, as editors and compilers print them.
+    pub line: u64,
+    pub col: u64,
+    /// LSP severity: 1 error, 2 warning, 3 information, 4 hint. A server that omits it is
+    /// taken to mean an error, the safer reading.
+    pub severity: u64,
+    pub message: String,
+}
+
+/// What a server last published for one file.
+#[derive(Default)]
+struct Published {
+    items: Vec<Diag>,
+    /// Bumped on every publish or pull result for this file, including an empty one.
+    generation: u64,
+}
+
+fn parse_diags(list: &[Value]) -> Vec<Diag> {
+    list.iter()
+        .map(|d| {
+            let start = d.get("range").and_then(|r| r.get("start"));
+            let pos = |key: &str| start.and_then(|s| s.get(key)).and_then(Value::as_u64).unwrap_or(0);
+            Diag {
+                line: pos("line") + 1,
+                col: pos("character") + 1,
+                severity: d.get("severity").and_then(Value::as_u64).unwrap_or(1),
+                message: d.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Record what the server said about `uri` and wake anyone waiting for it. An empty list
+/// removes the entry from the sidebar count but still bumps the generation.
+async fn store_diags(inner: &Inner, uri: &str, items: Vec<Diag>) {
+    {
+        let mut diags = inner.diags.lock().await;
+        let entry = diags.entry(uri.to_string()).or_default();
+        entry.items = items;
+        entry.generation += 1;
+    }
+    inner.diags_changed.notify_waiters();
+    if let Ok(subs) = inner.ui_subs.lock() {
+        for tx in subs.iter() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LangSpec {
     name: String,
@@ -121,8 +173,11 @@ struct Inner {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
     alive: AtomicBool,
-    /// Latest diagnostics keyed by URI string; value is the count of problems.
-    diags: Mutex<HashMap<String, usize>>,
+    /// Latest diagnostics keyed by URI string, with a per-URI publish counter so a caller can
+    /// tell "the server answered after my change" from "this is the answer to an older one".
+    diags: Mutex<HashMap<String, Published>>,
+    /// Woken whenever `diags` changes, for [`LspClient::sync_and_report`] to wait on.
+    diags_changed: tokio::sync::Notify,
     /// Shared UI subscriber list (see [`LspManager::subscribe`]): poked whenever something
     /// the sidebar shows changed — diagnostics published, server died — so the TUI refreshes
     /// immediately instead of waiting for its poll tick.
@@ -159,8 +214,43 @@ impl LspClient {
         self.inner
             .diags
             .try_lock()
-            .map(|d| d.values().sum())
+            .map(|d| d.values().map(|p| p.items.len()).sum())
             .unwrap_or(0)
+    }
+
+    /// Sync `path` to the server, then wait up to `wait` for the server's answer about it,
+    /// and return its errors (severity 1) sorted by position. A server that pulls answers
+    /// before `sync_file` returns; a push-only server is waited for. An empty list means no
+    /// errors or no answer in time; the caller cannot tell the two apart, and says nothing.
+    pub async fn sync_and_report(&self, path: &Path, wait: Duration) -> Result<Vec<Diag>> {
+        let uri = path_to_uri(path);
+        let before = self.generation(&uri).await;
+        self.sync_file(path).await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Register for the wake-up before looking, so a publish between the look and the
+            // wait is not lost.
+            let changed = self.inner.diags_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.generation(&uri).await > before || !self.is_alive() {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                break;
+            }
+        }
+        let diags = self.inner.diags.lock().await;
+        let mut errors: Vec<Diag> = diags
+            .get(&uri)
+            .map(|p| p.items.iter().filter(|d| d.severity == 1).cloned().collect())
+            .unwrap_or_default();
+        errors.sort_by_key(|d| (d.line, d.col));
+        Ok(errors)
+    }
+
+    async fn generation(&self, uri: &str) -> u64 {
+        self.inner.diags.lock().await.get(uri).map_or(0, |p| p.generation)
     }
 
     async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
@@ -271,20 +361,9 @@ impl LspClient {
                 let items = result
                     .get("items")
                     .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let mut diags = self.inner.diags.lock().await;
-                if items == 0 {
-                    diags.remove(uri);
-                } else {
-                    diags.insert(uri.to_string(), items);
-                }
-                drop(diags);
-                if let Ok(subs) = self.inner.ui_subs.lock() {
-                    for tx in subs.iter() {
-                        let _ = tx.send(());
-                    }
-                }
+                    .map(|a| parse_diags(a))
+                    .unwrap_or_default();
+                store_diags(&self.inner, uri, items).await;
             }
             Err(e) => tracing::debug!(server = %self.name, uri, "diagnostic pull failed: {e:#}"),
         }
@@ -359,8 +438,36 @@ impl LspManager {
     /// if needed. No-op when LSP is disabled or no server matches the extension; when every
     /// candidate binary is missing from `$PATH`, records a sidebar hint instead (once).
     pub async fn file_changed(&self, path: &Path) {
+        if let Some(client) = self.client_for(path).await {
+            if let Err(e) = client.sync_file(path).await {
+                tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
+            }
+        }
+    }
+
+    /// As [`LspManager::file_changed`], then wait up to `wait` for the server's answer and
+    /// return the errors it reports for `path`, in file order. Empty when LSP is off, no
+    /// server matches, the server is down or slow, or the file has no errors: the caller
+    /// shows nothing in every one of those cases.
+    pub async fn file_changed_report(&self, path: &Path, wait: Duration) -> Vec<Diag> {
+        let Some(client) = self.client_for(path).await else {
+            return Vec::new();
+        };
+        match client.sync_and_report(path, wait).await {
+            Ok(errors) => errors,
+            Err(e) => {
+                tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The running client for `path`'s language, started on first use. `None` when LSP is
+    /// disabled, no server is configured for the extension, its binary is missing (a sidebar
+    /// hint is recorded once) or it fails to start.
+    async fn client_for(&self, path: &Path) -> Option<Arc<LspClient>> {
         if !self.cfg.enabled {
-            return;
+            return None;
         }
         let candidates = candidates_for(path, &self.cfg);
         // First candidate whose binary exists wins (`.py`: pyright, else pylsp).
@@ -368,32 +475,24 @@ impl LspManager {
             if !candidates.is_empty() {
                 self.record_missing(path, &candidates);
             }
-            return;
+            return None;
         };
 
-        // Get or start the client for this language.
-        let client = {
-            let mut map = self.clients.lock().await;
-            if let Some(c) = map.get(&spec.name) {
-                c.clone()
-            } else {
-                match start_server(&spec, &self.root, self.subs.clone()).await {
-                    Ok(c) => {
-                        map.insert(spec.name.clone(), c.clone());
-                        tracing::info!(server = %spec.name, "lsp started");
-                        self.notify_subs(); // new row appears in the sidebar now
-                        c
-                    }
-                    Err(e) => {
-                        tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
-                        return;
-                    }
-                }
+        let mut map = self.clients.lock().await;
+        if let Some(c) = map.get(&spec.name) {
+            return Some(c.clone());
+        }
+        match start_server(&spec, &self.root, self.subs.clone()).await {
+            Ok(c) => {
+                map.insert(spec.name.clone(), c.clone());
+                tracing::info!(server = %spec.name, "lsp started");
+                self.notify_subs(); // new row appears in the sidebar now
+                Some(c)
             }
-        };
-
-        if let Err(e) = client.sync_file(path).await {
-            tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
+            Err(e) => {
+                tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
+                None
+            }
         }
     }
 
@@ -455,6 +554,7 @@ async fn start_server(
         next_id: AtomicU64::new(0),
         alive: AtomicBool::new(true),
         diags: Mutex::new(HashMap::new()),
+        diags_changed: tokio::sync::Notify::new(),
         ui_subs,
         server_caps: Mutex::new(Value::Null),
     });
@@ -513,6 +613,7 @@ async fn start_server(
             // A dead server reports nothing: drop its stale diagnostic counts so the
             // sidebar never shows "⚠5" from a process that is no longer running.
             inner.diags.lock().await.clear();
+            inner.diags_changed.notify_waiters(); // a waiting edit must not sit out its timeout
             if let Ok(subs) = inner.ui_subs.lock() {
                 for tx in subs.iter() {
                     let _ = tx.send(());
@@ -585,27 +686,14 @@ async fn dispatch(inner: Arc<Inner>, server_name: String, msg: Value) {
     if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
         if let Some(params) = msg.get("params") {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            let count = params
+            let items = params
                 .get("diagnostics")
                 .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
+                .map(|a| parse_diags(a))
+                .unwrap_or_default();
             if !uri.is_empty() {
-                {
-                    let mut diags = inner.diags.lock().await;
-                    if count == 0 {
-                        diags.remove(uri);
-                    } else {
-                        diags.insert(uri.to_string(), count);
-                    }
-                }
-                // Sidebar refreshes without waiting for the poll tick (diags lock released
-                // first so a concurrent status() poll never contends).
-                if let Ok(subs) = inner.ui_subs.lock() {
-                    for tx in subs.iter() {
-                        let _ = tx.send(());
-                    }
-                }
+                let count = items.len();
+                store_diags(&inner, uri, items).await;
                 tracing::debug!(server = %server_name, uri, count, "lsp diagnostics updated");
             }
         }
