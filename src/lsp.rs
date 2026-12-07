@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -242,9 +242,15 @@ async fn store_diags(inner: &Inner, uri: &str, items: Vec<Diag>) {
         let entry = diags.entry(uri.to_string()).or_default();
         entry.items = items;
         entry.generation += 1;
-        inner
-            .diag_total
-            .store(diags.values().map(|p| p.items.len()).sum(), Ordering::Relaxed);
+        // Recompute the per-severity totals from scratch: file counts are small and this
+        // keeps the map exact (no drift when a publish replaces an older one).
+        let mut by_sev: std::collections::BTreeMap<u64, usize> = Default::default();
+        for p in diags.values() {
+            for d in &p.items {
+                *by_sev.entry(d.severity).or_default() += 1;
+            }
+        }
+        *crate::lock_unpoisoned(&inner.diags_by_sev) = by_sev;
     }
     inner.diags_changed.notify_waiters();
     if let Ok(subs) = inner.ui_subs.lock() {
@@ -274,9 +280,10 @@ struct Inner {
     diags: Mutex<HashMap<String, Published>>,
     /// Woken whenever `diags` changes, for [`LspClient::sync_and_report`] to wait on.
     diags_changed: tokio::sync::Notify,
-    /// Total diagnostics across all files, kept in step with `diags` so the sidebar can read it
-    /// without taking the lock (a busy lock used to read as "0 problems").
-    diag_total: AtomicUsize,
+    /// Per-severity diagnostic counts across all files (keyed by LSP severity: 1 error,
+    /// 2 warning, ...), kept in step with `diags` so the sidebar can read them without taking
+    /// the lock (a busy lock used to read as "0 problems").
+    diags_by_sev: std::sync::Mutex<std::collections::BTreeMap<u64, usize>>,
     /// Work the server reports as running (`$/progress`), by token. Empty when idle.
     progress: std::sync::Mutex<BTreeMap<String, Task>>,
     /// Shared UI subscriber list (see [`LspManager::subscribe`]): poked whenever something
@@ -309,16 +316,22 @@ impl LspClient {
         self.inner.alive.load(Ordering::Relaxed)
     }
 
-    /// Total diagnostic count across all open files for this server.
-    pub fn diag_count(&self) -> usize {
-        self.inner.diag_total.load(Ordering::Relaxed)
+    /// Total diagnostic count across all open files for this server, split by severity:
+    /// (errors, warnings). Errors are LSP severity 1 (plus anything a server reports as more
+    /// severe); warnings are severity 2. Information and hints are not counted — they would
+    /// make the sidebar badge noisy without being actionable at a glance.
+    pub fn diag_counts(&self) -> (usize, usize) {
+        let map = crate::lock_unpoisoned(&self.inner.diags_by_sev);
+        let errors = map.get(&1).copied().unwrap_or(0);
+        let warnings = map.get(&2).copied().unwrap_or(0);
+        (errors, warnings)
     }
 
     /// What the server says it is doing right now (indexing, `cargo check`, ...), or `None`
     /// when it reports no running work. The label is the newest running task's title, with its
     /// message and percentage when it gives them.
     pub fn activity(&self) -> Option<String> {
-        let map = self.inner.progress.lock().unwrap_or_else(|p| p.into_inner());
+        let map = crate::lock_unpoisoned(&self.inner.progress);
         map.values().next_back().map(Task::label)
     }
 
@@ -531,7 +544,7 @@ impl LspManager {
     /// receiver so the sidebar updates immediately; the 2 s poll remains only as a backstop.
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<()> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.subs.lock().unwrap_or_else(|p| p.into_inner()).push(tx);
+        crate::lock_unpoisoned(&self.subs).push(tx);
         rx
     }
 
@@ -559,12 +572,17 @@ impl LspManager {
         hints
     }
 
-    /// Snapshot for the sidebar: (name, alive, diag_count). Sorted by name.
-    pub async fn status(&self) -> Vec<(String, bool, usize)> {
+    /// Snapshot for the sidebar: (name, alive, errors, warnings). Sorted by name. Errors and
+    /// warnings are counted separately so a server with only style-level noise does not look
+    /// like it has problems; information/hint severities are left out entirely.
+    pub async fn status(&self) -> Vec<(String, bool, usize, usize)> {
         let map = self.clients.lock().await;
         let mut out: Vec<_> = map
             .iter()
-            .map(|(k, c)| (k.clone(), c.is_alive(), c.diag_count()))
+            .map(|(k, c)| {
+                let (errors, warnings) = c.diag_counts();
+                (k.clone(), c.is_alive(), errors, warnings)
+            })
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -636,7 +654,7 @@ impl LspManager {
                 }
                 continue; // started earlier and has since died: not restarted, the next one is tried
             }
-            if self.failed.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&spec.name) {
+            if crate::lock_unpoisoned(&self.failed).contains_key(&spec.name) {
                 continue; // failed to start before: not retried on every edit
             }
             match start_server(spec, &self.root, self.subs.clone()).await {
@@ -650,9 +668,7 @@ impl LspManager {
                     tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
                     let reason = format!("{e:#}");
                     let reason = reason.lines().next().unwrap_or("").to_string();
-                    self.failed
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                    crate::lock_unpoisoned(&self.failed)
                         .insert(spec.name.clone(), reason);
                     self.notify_subs(); // the failure shows in the sidebar now
                 }
@@ -664,7 +680,7 @@ impl LspManager {
     /// Servers that failed to start this session, with the first line of the reason, for the
     /// sidebar. They are not retried until `re` restarts.
     pub fn failed_starts(&self) -> Vec<(String, String)> {
-        let map = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        let map = crate::lock_unpoisoned(&self.failed);
         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
@@ -673,7 +689,7 @@ impl LspManager {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return;
         };
-        let mut map = self.missing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = crate::lock_unpoisoned(&self.missing);
         if map.contains_key(ext) {
             return; // already hinted + logged
         }
@@ -727,7 +743,7 @@ async fn start_server(
         alive: AtomicBool::new(true),
         diags: Mutex::new(HashMap::new()),
         diags_changed: tokio::sync::Notify::new(),
-        diag_total: AtomicUsize::new(0),
+        diags_by_sev: std::sync::Mutex::new(Default::default()),
         progress: std::sync::Mutex::new(BTreeMap::new()),
         ui_subs,
         server_caps: Mutex::new(Value::Null),
@@ -793,8 +809,8 @@ async fn start_server(
             // A dead server reports nothing: drop its stale diagnostic counts so the
             // sidebar never shows "⚠5" from a process that is no longer running.
             inner.diags.lock().await.clear();
-            inner.diag_total.store(0, Ordering::Relaxed);
-            inner.progress.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            crate::lock_unpoisoned(&inner.diags_by_sev).clear();
+            crate::lock_unpoisoned(&inner.progress).clear();
             inner.diags_changed.notify_waiters(); // a waiting edit must not sit out its timeout
             if let Ok(subs) = inner.ui_subs.lock() {
                 for tx in subs.iter() {
@@ -896,7 +912,7 @@ fn apply_progress(inner: &Inner, params: &Value) {
     let Some(value) = params.get("value") else { return };
     let key = token.to_string();
     let changed = {
-        let mut map = inner.progress.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = crate::lock_unpoisoned(&inner.progress);
         match value.get("kind").and_then(Value::as_str) {
             Some(kind @ ("begin" | "report")) => {
                 let before = map.get(&key).cloned();
@@ -1103,7 +1119,7 @@ mod tests {
             alive: AtomicBool::new(true),
             diags: Mutex::new(HashMap::new()),
             diags_changed: tokio::sync::Notify::new(),
-            diag_total: AtomicUsize::new(0),
+            diags_by_sev: std::sync::Mutex::new(Default::default()),
             progress: std::sync::Mutex::new(BTreeMap::new()),
             ui_subs: Arc::new(std::sync::Mutex::new(vec![tx])),
             server_caps: Mutex::new(Value::Null),
@@ -1161,18 +1177,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_diagnostic_total_never_reads_zero_because_a_lock_is_busy() {
+    async fn the_diagnostic_totals_never_read_zero_because_a_lock_is_busy() {
         let inner = test_inner();
-        let d = |m: &str| Diag { line: 1, col: 1, severity: 1, message: m.into() };
-        store_diags(&inner, "file:///a.rs", vec![d("x"), d("y")]).await;
-        store_diags(&inner, "file:///b.rs", vec![d("z")]).await;
-        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 3);
-        // Hold the lock the old `try_lock` read needed: the total is still there.
+        let d = |sev: u64, m: &str| Diag { line: 1, col: 1, severity: sev, message: m.into() };
+        store_diags(&inner, "file:///a.rs", vec![d(1, "x"), d(2, "y")]).await;
+        store_diags(&inner, "file:///b.rs", vec![d(1, "z")]).await;
+        let counts = || crate::lock_unpoisoned(&inner.diags_by_sev).clone();
+        assert_eq!(counts().get(&1), Some(&2), "two errors across files");
+        assert_eq!(counts().get(&2), Some(&1), "one warning");
+        // Hold the lock the old `try_lock` read needed: the totals are still there.
         let _held = inner.diags.lock().await;
-        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 3);
+        assert_eq!(counts().get(&1), Some(&2));
         drop(_held);
         store_diags(&inner, "file:///a.rs", vec![]).await;
-        assert_eq!(inner.diag_total.load(Ordering::Relaxed), 1, "a cleared file drops out of the total");
+        assert_eq!(counts().get(&1), Some(&1), "a cleared file drops out of the totals");
+        assert_eq!(counts().get(&2), None, "its warning goes with it");
     }
 
     #[test]
@@ -1207,7 +1226,7 @@ mod integration_tests {
     /// diagnostics show up in status().
     #[tokio::test]
     async fn lazy_start_and_diagnostics_round_trip() {
-        let Some(py) = (["python3", "python"].iter().map(|c| which(c)).flatten()).next() else {
+        let Some(py) = (["python3", "python"].iter().filter_map(|c| which(c))).next() else {
             eprintln!("no python3 — skipping");
             return;
         };
@@ -1266,7 +1285,7 @@ while True:
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let st = mgr.status().await;
-            if st.iter().any(|(_, alive, diags)| *alive && *diags == 1) {
+            if st.iter().any(|(_, alive, errors, _warnings)| *alive && *errors == 1) {
                 return; // success
             }
         }

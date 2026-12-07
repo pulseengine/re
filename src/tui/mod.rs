@@ -499,8 +499,8 @@ pub struct App {
     pub builtin_tools: Vec<String>,
     /// `allow_tools` entries that match no built-in (shown flagged instead of as working tools).
     pub unknown_tools: Vec<String>,
-    /// LSP servers currently running (name, alive, diagnostic count), refreshed periodically.
-    pub lsp_status: Vec<(String, bool, usize)>,
+    /// LSP servers currently running (name, alive, errors, warnings), refreshed periodically.
+    pub lsp_status: Vec<(String, bool, usize, usize)>,
     /// What each running server says it is doing (name, label): indexing, `cargo check`, ...
     pub lsp_activity: Vec<(String, String)>,
     /// Sidebar hints for languages whose server binary is not on `$PATH`

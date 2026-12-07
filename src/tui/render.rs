@@ -915,11 +915,12 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 theme.muted_style(),
             )));
         }
-        for (name, alive, diags) in &app.lsp_status {
+        for (name, alive, errors, warnings) in &app.lsp_status {
+            // The dot is binary (alive/dead); severity lives in the badge colors below.
             let dot = if *alive { "●" } else { "○" };
-            let style = if !*alive {
+            let style = if !*alive || *errors > 0 {
                 theme.base().fg(theme.error)
-            } else if *diags > 0 {
+            } else if *warnings > 0 {
                 theme.base().fg(theme.warning)
             } else {
                 theme.base().fg(theme.success)
@@ -928,9 +929,17 @@ fn sidebar_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 Span::styled(format!("  {name} "), theme.muted_style()),
                 Span::styled(dot.to_string(), style),
             ];
-            if *diags > 0 {
+            // Errors and warnings are counted apart: a server with only warnings is not
+            // "broken", and one with errors must not hide behind a warning-colored badge.
+            if *errors > 0 {
                 line.push(Span::styled(
-                    format!(" {}⚠", diags),
+                    format!(" {}⚠", errors),
+                    theme.base().fg(theme.error),
+                ));
+            }
+            if *warnings > 0 {
+                line.push(Span::styled(
+                    format!(" ~{}", warnings),
                     theme.base().fg(theme.warning),
                 ));
             }
@@ -2177,13 +2186,17 @@ mod tests {
 
     #[test]
     fn lsp_activity_is_shown_only_for_a_live_server_that_reported_some() {
+        // Activity display is generic across servers (see AGENTS.md): any live server whose
+        // label is non-empty shows its `↻ <label>` line, rust-analyzer or not.
         let act = vec![
             ("rust-analyzer".to_string(), "cargo check 3/10 30%".to_string()),
             ("pyright".to_string(), String::new()),
+            ("tsserver".to_string(), "Indexing 40%".to_string()),
         ];
         assert_eq!(lsp_activity_of(&act, "rust-analyzer", true), Some("cargo check 3/10 30%"));
         assert_eq!(lsp_activity_of(&act, "rust-analyzer", false), None, "a dead server is not working");
         assert_eq!(lsp_activity_of(&act, "pyright", true), None, "an empty label is nothing");
+        assert_eq!(lsp_activity_of(&act, "tsserver", true), Some("Indexing 40%"), "any server's activity shows");
         assert_eq!(lsp_activity_of(&act, "gopls", true), None);
         assert_eq!(lsp_activity_of(&[], "rust-analyzer", true), None);
     }

@@ -1942,7 +1942,7 @@ while True:
         let mut started = false;
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if mgr.status().await.iter().any(|(_n, alive, d)| *alive && *d >= 1) {
+            if mgr.status().await.iter().any(|(_n, alive, e, _w)| *alive && (*e + _w) >= 1) {
                 started = true;
                 break;
             }
@@ -1979,7 +1979,7 @@ while True:
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let st = mgr.status().await;
-            if st.iter().any(|(_n, alive, d)| *alive && *d >= 1) {
+            if st.iter().any(|(_n, alive, e, _w)| *alive && (*e + _w) >= 1) {
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }

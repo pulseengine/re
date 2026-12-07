@@ -169,7 +169,7 @@ fn hello_lsp() {
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let st = mgr.status().await;
-            if st.iter().any(|(_name, alive, diags)| *alive && *diags == 1) {
+            if st.iter().any(|(_name, alive, errors, _warnings)| *alive && *errors == 1) {
                 seen = true;
                 break;
             }
@@ -194,7 +194,7 @@ fn hello_lsp() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let st = mgr.status().await;
         assert_eq!(st.len(), 1, "still exactly one server");
-        assert_eq!(st[0].2, 1, "diagnostic count stays at 1 after didChange + pull");
+        assert_eq!(st[0].2, 1, "error count stays at 1 after didChange + pull");
     });
 
     println!("hello_lsp: ok — server started, document synced, diagnostic counted");
@@ -243,7 +243,9 @@ fn pull_only_server_reports_diagnostics() {
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let st = mgr.status().await;
-            if st.iter().any(|(_name, alive, diags)| *alive && *diags == 1) {
+            // The fake pulls a severity-2 (warning) diagnostic; the point here is that it
+            // *arrived*, in whichever bucket — errors or warnings.
+            if st.iter().any(|(_name, alive, e, w)| *alive && (*e + *w) == 1) {
                 seen = true;
                 break;
             }
@@ -498,7 +500,7 @@ fn a_server_that_fails_to_start_is_remembered_and_shown() {
         // The crashing override failed; the next candidate for `.go` (the built-in gopls, when it
         // is installed) takes over. Only the failed one must never appear as running.
         let st = mgr.status().await;
-        assert!(st.iter().all(|(name, _, _)| name != "go-lsp"), "the failed server is listed as running: {st:?}");
+        assert!(st.iter().all(|(name, ..)| name != "go-lsp"), "the failed server is listed as running: {st:?}");
     });
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -735,7 +737,7 @@ fn a_save_runs_the_servers_check_and_its_progress_shows() {
         }
         assert!(woke, "a progress change must wake the UI");
         assert!(
-            mgr.status().await.iter().all(|(_, _, d)| *d == 0),
+            mgr.status().await.iter().all(|(_, _, e, w)| *e == 0 && *w == 0),
             "the check has not reported yet: {:?}",
             mgr.status().await
         );
@@ -747,7 +749,7 @@ fn a_save_runs_the_servers_check_and_its_progress_shows() {
         for _ in 0..100 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let st = mgr.status().await;
-            if st.iter().any(|(_, alive, d)| *alive && *d == 1) && mgr.activity().await.is_empty() {
+            if st.iter().any(|(_, alive, e, _w)| *alive && *e == 1) && mgr.activity().await.is_empty() {
                 done = true;
                 break;
             }
