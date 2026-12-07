@@ -401,3 +401,64 @@ mod tests {
         assert_eq!(text(&lines[2]), "│ **bold**");
     }
 }
+
+/// Compact token count: `950`, `3.2k`, `16k`.
+pub fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.0}k", n as f64 / 1_000.0),
+    }
+}
+
+/// Text of the per-turn footer, or `None` when there is nothing worth showing (a failed or
+/// cancelled turn with no usage). Parts appear only when known.
+pub fn turn_footer(usage: Option<(u64, u64)>, rate: Option<u64>, secs: Option<f64>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((prompt, completion)) = usage {
+        parts.push(format!("{} in", short_count(prompt)));
+        parts.push(format!("{} out", short_count(completion)));
+    }
+    if let Some(r) = rate {
+        parts.push(format!("{r} tok/s"));
+    }
+    if let Some(s) = secs.filter(|s| *s >= 0.1 && !parts.is_empty()) {
+        parts.push(if s < 10.0 { format!("{s:.1}s") } else { format!("{s:.0}s") });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub fn diff_counts(diff_text: &str) -> (usize, usize) {
+    let mut add = 0;
+    let mut del = 0;
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix('+') {
+            if !rest.starts_with('+') {
+                add += 1;
+            }
+        } else if let Some(rest) = line.strip_prefix('-') {
+            if !rest.starts_with('-') {
+                del += 1;
+            }
+        }
+    }
+    (add, del)
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::turn_footer;
+
+    #[test]
+    fn turn_footer_shows_only_what_is_known() {
+        assert_eq!(
+            turn_footer(Some((1800, 220)), Some(41), Some(3.24)).as_deref(),
+            Some("1.8k in · 220 out · 41 tok/s · 3.2s")
+        );
+        assert_eq!(turn_footer(Some((16_384, 5)), None, Some(42.0)).as_deref(), Some("16k in · 5 out · 42s"));
+        assert_eq!(turn_footer(None, Some(30), None).as_deref(), Some("30 tok/s"));
+        assert_eq!(turn_footer(None, None, Some(5.0)), None, "time alone is noise");
+        assert_eq!(turn_footer(None, None, None), None);
+        assert_eq!(turn_footer(Some((9, 1)), None, Some(0.02)).as_deref(), Some("9 in · 1 out"));
+    }
+}

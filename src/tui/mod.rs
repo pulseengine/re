@@ -1,6 +1,8 @@
 //! The interactive terminal UI: app state, startup, event loop and key handling.
 
 mod complete;
+mod editor;
+mod replay;
 mod format;
 mod histsearch;
 mod history;
@@ -34,6 +36,10 @@ use crate::openai::{LlmClient, ReasoningEffort, SamplingParams};
 use crate::session;
 use crate::tools::Registry;
 
+pub use editor::Editor;
+use format::{diff_counts, turn_footer};
+use replay::replay_history;
+
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// The spinner frame `ms` milliseconds after a fixed start: one frame per 100 ms. A pure function
@@ -47,296 +53,6 @@ pub(crate) fn spinner_at(ms: u128) -> &'static str {
 pub(crate) fn spinner_glyph() -> &'static str {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     spinner_at(START.get_or_init(Instant::now).elapsed().as_millis())
-}
-
-// ---------------------------------------------------------------------------
-// Multi-line text editor (logical lines + row/col caret; wrapping lives in `wrap`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Editor {
-    pub lines: Vec<String>,
-    pub row: usize,
-    /// Caret column in characters within `lines[row]`.
-    pub col: usize,
-}
-
-impl Default for Editor {
-    fn default() -> Self {
-        Self {
-            lines: vec![String::new()],
-            row: 0,
-            col: 0,
-        }
-    }
-}
-
-impl Editor {
-    pub fn text(&self) -> String {
-        self.lines.join("\n")
-    }
-
-    fn line_len(&self, r: usize) -> usize {
-        self.lines.get(r).map_or(0, |l| l.chars().count())
-    }
-
-    fn col_byte(&self, r: usize, c: usize) -> usize {
-        let len = self.line_len(r);
-        self.lines[r]
-            .chars()
-            .take(c.min(len))
-            .map(|ch| ch.len_utf8())
-            .sum()
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        if ch == '\n' {
-            let b = self.col_byte(self.row, self.col);
-            let (head, tail) = self.lines[self.row].split_at(b);
-            let rest = tail.to_string();
-            self.lines[self.row] = head.to_string();
-            self.lines.insert(self.row + 1, rest);
-            self.row += 1;
-            self.col = 0;
-        } else {
-            let b = self.col_byte(self.row, self.col);
-            self.lines[self.row].insert(b, ch);
-            self.col += 1;
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        if self.col > 0 {
-            let c = self.col - 1;
-            let b = self.col_byte(self.row, c);
-            let len = self.lines[self.row][b..]
-                .chars()
-                .next()
-                .map_or(0, |ch| ch.len_utf8());
-            self.lines[self.row].replace_range(b..b + len, "");
-            self.col -= 1;
-        } else if self.row > 0 {
-            let prev_len = self.line_len(self.row - 1);
-            let cur = self.lines.remove(self.row);
-            self.lines[self.row - 1].push_str(&cur);
-            self.row -= 1;
-            self.col = prev_len;
-        }
-    }
-
-    pub fn delete_forward(&mut self) {
-        if self.col < self.line_len(self.row) {
-            let b = self.col_byte(self.row, self.col);
-            let len = self.lines[self.row][b..]
-                .chars()
-                .next()
-                .map_or(0, |ch| ch.len_utf8());
-            self.lines[self.row].replace_range(b..b + len, "");
-        } else if self.row + 1 < self.lines.len() {
-            let next = self.lines.remove(self.row + 1);
-            self.lines[self.row].push_str(&next);
-        }
-    }
-
-    pub fn set_text(&mut self, text: &str) {
-        self.lines = text.split('\n').map(str::to_string).collect();
-        self.row = self.lines.len() - 1;
-        self.col = self.line_len(self.row);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.lines.iter().all(|l| l.is_empty())
-    }
-
-    /// Delete from the caret to the end of the line (joins the next line when already there).
-    pub fn kill_to_end(&mut self) {
-        if self.col < self.line_len(self.row) {
-            let b = self.col_byte(self.row, self.col);
-            self.lines[self.row].truncate(b);
-        } else {
-            self.delete_forward();
-        }
-    }
-
-    /// Delete from the start of the line to the caret.
-    pub fn kill_to_start(&mut self) {
-        let b = self.col_byte(self.row, self.col);
-        self.lines[self.row].replace_range(..b, "");
-        self.col = 0;
-    }
-
-    /// Column of the start of the word before the caret (skips spaces, then a word).
-    fn word_left_col(&self) -> usize {
-        let cs: Vec<char> = self.lines[self.row].chars().collect();
-        let mut c = self.col.min(cs.len());
-        while c > 0 && cs[c - 1].is_whitespace() {
-            c -= 1;
-        }
-        while c > 0 && !cs[c - 1].is_whitespace() {
-            c -= 1;
-        }
-        c
-    }
-
-    /// Column just past the word after the caret (skips spaces, then a word).
-    fn word_right_col(&self) -> usize {
-        let cs: Vec<char> = self.lines[self.row].chars().collect();
-        let mut c = self.col.min(cs.len());
-        while c < cs.len() && cs[c].is_whitespace() {
-            c += 1;
-        }
-        while c < cs.len() && !cs[c].is_whitespace() {
-            c += 1;
-        }
-        c
-    }
-
-    pub fn word_right_target(&self) -> usize {
-        self.word_right_col()
-    }
-
-    /// Delete from the caret to column `to` (>= caret) on the current line.
-    pub fn delete_to(&mut self, to: usize) {
-        let (a, b) = (self.col_byte(self.row, self.col), self.col_byte(self.row, to));
-        if b > a {
-            self.lines[self.row].replace_range(a..b, "");
-        }
-    }
-
-    /// Index of the last visual row when wrapping at `w` (0 = logical lines).
-    pub fn last_visual_row(&self, w: usize) -> usize {
-        if w == 0 {
-            self.lines.len() - 1
-        } else {
-            wrap::layout(&self.lines, w).len() - 1
-        }
-    }
-
-    pub fn word_left(&mut self) {
-        if self.col == 0 {
-            self.move_left(); // hop to the end of the previous line
-        } else {
-            self.col = self.word_left_col();
-        }
-    }
-
-    pub fn word_right(&mut self) {
-        if self.col >= self.line_len(self.row) {
-            self.move_right();
-        } else {
-            self.col = self.word_right_col();
-        }
-    }
-
-    /// Delete the word before the caret (joins lines when at column 0).
-    pub fn delete_word_back(&mut self) {
-        if self.col == 0 {
-            self.backspace();
-            return;
-        }
-        let from = self.word_left_col();
-        let (a, b) = (self.col_byte(self.row, from), self.col_byte(self.row, self.col));
-        self.lines[self.row].replace_range(a..b, "");
-        self.col = from;
-    }
-
-    pub fn move_left(&mut self) {
-        if self.col > 0 {
-            self.col -= 1;
-        } else if self.row > 0 {
-            self.row -= 1;
-            self.col = self.line_len(self.row);
-        }
-    }
-
-    pub fn move_right(&mut self) {
-        if self.col < self.line_len(self.row) {
-            self.col += 1;
-        } else if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = 0;
-        }
-    }
-
-    pub fn move_up(&mut self) {
-        if self.row > 0 {
-            self.row -= 1;
-            self.col = self.col.min(self.line_len(self.row));
-        }
-    }
-
-    pub fn move_down(&mut self) {
-        if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = self.col.min(self.line_len(self.row));
-        }
-    }
-
-    pub fn home(&mut self) {
-        self.col = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.col = self.line_len(self.row);
-    }
-
-    /// Index of the caret's visual row when lines are word-wrapped at `w` cells
-    /// (0 = width unknown → plain logical row).
-    pub fn visual_row(&self, w: usize) -> usize {
-        if w == 0 {
-            return self.row;
-        }
-        let mut v = 0usize;
-        for (i, l) in self.lines.iter().enumerate() {
-            let rows = wrap::wrap_rows(l, w);
-            if i == self.row {
-                return v + wrap::row_of(&rows, self.col);
-            }
-            v += rows.len();
-        }
-        v
-    }
-
-    /// Up across *visual* rows when wrapping at `w` (0 = plain logical-line move). The caret
-    /// keeps its display column, so up/down round-trips are stable and wide glyphs line up.
-    pub fn move_up_folded(&mut self, w: usize) {
-        if w == 0 {
-            self.move_up();
-        } else {
-            self.move_visual(w, false);
-        }
-    }
-
-    pub fn move_down_folded(&mut self, w: usize) {
-        if w == 0 {
-            self.move_down();
-        } else {
-            self.move_visual(w, true);
-        }
-    }
-
-    fn move_visual(&mut self, w: usize, down: bool) {
-        let layout = wrap::layout(&self.lines, w);
-        let cur = self.visual_row(w);
-        let target = if down {
-            if cur + 1 >= layout.len() {
-                return;
-            }
-            cur + 1
-        } else {
-            if cur == 0 {
-                return;
-            }
-            cur - 1
-        };
-        let here: Vec<char> = self.lines[self.row].chars().collect();
-        let x = wrap::cells_between(&here, layout[cur].1.start, self.col);
-        let (li, row) = layout[target];
-        let is_last = layout.get(target + 1).is_none_or(|(next, _)| *next != li);
-        let there: Vec<char> = self.lines[li].chars().collect();
-        self.row = li;
-        self.col = wrap::col_at_cell(&there, row, is_last, x);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +169,9 @@ pub struct HistSearchState {
 /// Most results the history search lists.
 const HIST_RESULT_LIMIT: usize = 100;
 
+#[derive(Default)]
 pub enum View {
+    #[default]
     Main,
     HistorySearch(HistSearchState),
     Settings(SettingsState),
@@ -465,11 +183,6 @@ pub enum View {
     Help,
 }
 
-impl Default for View {
-    fn default() -> Self {
-        View::Main
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum MsgKind {
@@ -2063,93 +1776,6 @@ fn note_persist_error(app: &mut App, e: &anyhow::Error) {
     ));
 }
 
-/// Rebuild transcript blocks from persisted history (used on resume). Display state is
-/// derived, never stored: tool status comes from the `error:` prefix convention that
-/// tools use for failed outcomes.
-fn replay_history(history: &[Value]) -> Vec<Block> {
-    let mut out: Vec<Block> = Vec::new();
-    // Tool calls awaiting their result, in protocol order (block index, call id).
-    let mut pending: Vec<(usize, String)> = Vec::new();
-    for m in history {
-        match m.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                if let Some(s) = m.get("content").and_then(Value::as_str) {
-                    let (shown, paths) = mention::split(s);
-                    out.push(Block::User(shown.to_string()));
-                    if !paths.is_empty() {
-                        out.push(Block::Footer(format!("attached {}", paths.join(" · "))));
-                    }
-                }
-            }
-            Some("assistant") => {
-                if let Some(r) = m.get("reasoning_content").and_then(Value::as_str) {
-                    if !r.is_empty() {
-                        out.push(Block::Thinking { text: r.to_string() });
-                    }
-                }
-                match m.get("content") {
-                    // null content = pure tool-call message; nothing to show for it.
-                    Some(Value::String(s)) if !s.is_empty() => {
-                        out.push(Block::Assistant { text: s.clone() })
-                    }
-                    _ => {}
-                }
-                if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
-                    for c in calls {
-                        let name = c
-                            .pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?");
-                        let args = c
-                            .pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        out.push(Block::Tool {
-                            name: name.to_string(),
-                            args_preview: args.chars().take(140).collect(),
-                            summary: String::new(),
-                            status: ToolStatus::Running,
-                            diff: None,
-                            diff_stats: None,
-                            output: String::new(),
-                        });
-                        pending.push((
-                            out.len() - 1,
-                            c.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                        ));
-                    }
-                }
-            }
-            Some("tool") => {
-                let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
-                if let Some(pos) = pending.iter().position(|(_, pid)| pid == id) {
-                    let (bi, _) = pending.remove(pos);
-                    let content = m.get("content").and_then(Value::as_str).unwrap_or("");
-                    if let Some(Block::Tool { status, summary, output, .. }) = out.get_mut(bi) {
-                        *output = crate::agent::cap_output(content);
-                        *status = if content.starts_with("error:") {
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Success
-                        };
-                        *summary = crate::agent::first_line(content);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    // Defensive: a consistent history never leaves calls without results, but mark them
-    // interrupted rather than "running" forever if one does.
-    for (bi, _) in pending {
-        if let Some(Block::Tool { status, summary, .. }) = out.get_mut(bi) {
-            *status = ToolStatus::Failed;
-            *summary = "interrupted".into();
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Sending a turn
 // ---------------------------------------------------------------------------
@@ -2379,49 +2005,6 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
 
 /// Below this much streaming time a tokens/sec figure is noise (batched or cached replies).
 const MIN_RATE_SECS: f64 = 0.05;
-
-/// Compact token count: `950`, `3.2k`, `16k`.
-fn short_count(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=9_999 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.0}k", n as f64 / 1_000.0),
-    }
-}
-
-/// Text of the per-turn footer, or `None` when there is nothing worth showing (a failed or
-/// cancelled turn with no usage). Parts appear only when known.
-fn turn_footer(usage: Option<(u64, u64)>, rate: Option<u64>, secs: Option<f64>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some((prompt, completion)) = usage {
-        parts.push(format!("{} in", short_count(prompt)));
-        parts.push(format!("{} out", short_count(completion)));
-    }
-    if let Some(r) = rate {
-        parts.push(format!("{r} tok/s"));
-    }
-    if let Some(s) = secs.filter(|s| *s >= 0.1 && !parts.is_empty()) {
-        parts.push(if s < 10.0 { format!("{s:.1}s") } else { format!("{s:.0}s") });
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
-fn diff_counts(diff_text: &str) -> (usize, usize) {
-    let mut add = 0;
-    let mut del = 0;
-    for line in diff_text.lines() {
-        if let Some(rest) = line.strip_prefix('+') {
-            if !rest.starts_with('+') {
-                add += 1;
-            }
-        } else if let Some(rest) = line.strip_prefix('-') {
-            if !rest.starts_with('-') {
-                del += 1;
-            }
-        }
-    }
-    (add, del)
-}
 
 fn apply_agent_event(app: &mut App, ev: AgentEvent) {
     match ev {
@@ -3186,20 +2769,6 @@ mod tests {
             &[json!({ "role": "user", "content": "hi" })]
         ));
     }
-
-    #[test]
-    fn turn_footer_shows_only_what_is_known() {
-        assert_eq!(
-            turn_footer(Some((1800, 220)), Some(41), Some(3.24)).as_deref(),
-            Some("1.8k in · 220 out · 41 tok/s · 3.2s")
-        );
-        assert_eq!(turn_footer(Some((16_384, 5)), None, Some(42.0)).as_deref(), Some("16k in · 5 out · 42s"));
-        assert_eq!(turn_footer(None, Some(30), None).as_deref(), Some("30 tok/s"));
-        assert_eq!(turn_footer(None, None, Some(5.0)), None, "time alone is noise");
-        assert_eq!(turn_footer(None, None, None), None);
-        assert_eq!(turn_footer(Some((9, 1)), None, Some(0.02)).as_deref(), Some("9 in · 1 out"));
-    }
-
     #[test]
     fn queue_full_message_names_the_cap_and_the_rule() {
         let m = queue_full_message();
@@ -3355,95 +2924,6 @@ mod tests {
         e.move_down_folded(0);
         assert_eq!(e.row, 1);
     }
-
-    fn tool_call_msg(id: &str, name: &str, args: &str) -> Value {
-        json!({
-            "role": "assistant",
-            "content": null,
-            "tool_calls": [{
-                "id": id,
-                "type": "function",
-                "function": { "name": name, "arguments": args }
-            }]
-        })
-    }
-
-    #[test]
-    fn replay_user_and_assistant_text() {
-        let h = vec![
-            json!({ "role": "user", "content": "fix it" }),
-            json!({ "role": "assistant", "content": "done" }),
-        ];
-        let b = replay_history(&h);
-        assert_eq!(b.len(), 2);
-        assert!(matches!(&b[0], Block::User(t) if t == "fix it"));
-        assert!(matches!(&b[1], Block::Assistant { text } if text == "done"));
-    }
-
-    #[test]
-    fn replay_hides_attached_file_bodies_and_lists_their_paths() {
-        let content = "explain @a.rs\n\n<attached_files>\n<file path=\"a.rs\">\nfn a() {}\n</file>\n</attached_files>";
-        let blocks = replay_history(&[json!({ "role": "user", "content": content })]);
-        assert!(matches!(&blocks[0], Block::User(t) if t == "explain @a.rs"), "{blocks:?}");
-        assert!(matches!(&blocks[1], Block::Footer(t) if t == "attached a.rs"), "{blocks:?}");
-        assert_eq!(blocks.len(), 2);
-    }
-
-    #[test]
-    fn replay_reasoning_becomes_thinking_block() {
-        let h = vec![json!({
-            "role": "assistant",
-            "content": "answer",
-            "reasoning_content": "hmm"
-        })];
-        let b = replay_history(&h);
-        assert!(matches!(&b[0], Block::Thinking { text } if text == "hmm"));
-        assert!(matches!(&b[1], Block::Assistant { .. }));
-    }
-
-    #[test]
-    fn replay_tool_round_trip_statuses() {
-        let h = vec![
-            json!({ "role": "user", "content": "go" }),
-            tool_call_msg("c1", "read", r#"{"path":"a.txt"}"#),
-            json!({ "role": "tool", "tool_call_id": "c1", "content": "line one\nline two" }),
-            tool_call_msg("c2", "bash", r#"{"command":"false"}"#),
-            json!({ "role": "tool", "tool_call_id": "c2", "content": "error: exit 1" }),
-        ];
-        let b = replay_history(&h);
-        // user + tool(read) + tool(bash): the null-content assistant messages show nothing.
-        assert_eq!(b.len(), 3);
-        match &b[1] {
-            Block::Tool { name, status, summary, .. } => {
-                assert_eq!(name, "read");
-                assert_eq!(*status, ToolStatus::Success);
-                assert_eq!(summary, "line one"); // first line only
-            }
-            other => panic!("expected tool block, got {other:?}"),
-        }
-        match &b[2] {
-            Block::Tool { name, status, summary, .. } => {
-                assert_eq!(name, "bash");
-                assert_eq!(*status, ToolStatus::Failed); // error: prefix convention
-                assert_eq!(summary, "error: exit 1");
-            }
-            other => panic!("expected tool block, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn replay_dangling_tool_call_is_marked_interrupted() {
-        let h = vec![tool_call_msg("c1", "read", r#"{"path":"a.txt"}"#)];
-        let b = replay_history(&h);
-        match &b[0] {
-            Block::Tool { status, summary, .. } => {
-                assert_eq!(*status, ToolStatus::Failed);
-                assert_eq!(summary, "interrupted");
-            }
-            other => panic!("expected tool block, got {other:?}"),
-        }
-    }
-
     #[test]
     fn url_host_extracts_display_hosts() {
         assert_eq!(url_host("https://acme.ghe.com").as_deref(), Some("acme.ghe.com"));
@@ -3451,13 +2931,6 @@ mod tests {
         assert_eq!(url_host("http://localhost:1234/v1").as_deref(), Some("localhost"));
         assert_eq!(url_host(""), None);
     }
-
-    #[test]
-    fn replay_ignores_unknown_roles() {
-        let h = vec![json!({ "role": "system", "content": "x" })];
-        assert!(replay_history(&h).is_empty());
-    }
-
     /// Regression test for the lost-LSP-update bug. Two defects compounded: (1) the wakeups
     /// were polled through a future recreated every loop iteration, so a competing branch
     /// dropping it could discard an in-flight message; (2) the relay task meant to protect it
