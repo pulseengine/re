@@ -15,7 +15,7 @@ use crate::agent::NoteKind;
 use super::theme::Theme;
 use super::{
     App, Block, DiffState, HistSearchState, LoginState, ModelState, PromptEditState, SessionState,
-    SETTINGS_FIELDS, SETTINGS_HINTS, SETTINGS_SECTIONS, SPINNER, SettingsState, ToolStatus, View,
+    SETTINGS_FIELDS, SETTINGS_HINTS, SETTINGS_SECTIONS, SettingsState, ToolStatus, View,
 };
 use crate::copilot;
 use super::wrap;
@@ -189,33 +189,11 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     draw_completion(f, &app.input, app.completion.popup.as_ref(), inner, body_a, &theme);
 
     // ---- status bar ----------------------------------------------------------
-    // While a turn runs, the left side shows live activity: which tool is
-    // running on which file, or an echo of the prompt being executed.
-    let left = if app.generating {
-        match app.transcript.iter().rev().find_map(|b| match b {
-            Block::Tool {
-                name,
-                args_preview,
-                status: ToolStatus::Running,
-                ..
-            } => Some((name.as_str(), args_preview.as_str())),
-            _ => None,
-        }) {
-            Some((name, preview)) => format!("{} {} …", name, super::toollabel::label(name, preview, 30)),
-            None => {
-                let prompt = app.transcript.iter().rev().find_map(|b| match b {
-                    Block::User(text) => Some(text.as_str()),
-                    _ => None,
-                });
-                match prompt.and_then(|p| p.lines().find(|l| !l.trim().is_empty())) {
-                    Some(line) if !line.is_empty() => format!("→ {}", truncate_chars(line, 48)),
-                    _ => "thinking…".to_string(),
-                }
-            }
-        }
-    } else {
-        String::new() // idle hints are fitted once the right side is known (`idle_hints`)
-    };
+    // While a turn runs (or the context is being compacted) the left side says what is happening
+    // right now, behind a spinner driven by the clock: which tool runs on which file, whether the
+    // request is still waiting for the model, or whether it is thinking or writing.
+    let activity = phase_of(app.generating, app.compact_pending, &app.transcript)
+        .map(|p| format!("{} {}", super::spinner_glyph(), phase_text(&p)));
     // Idle hints, most important first; higher number = dropped earlier on a narrow bar.
     let idle_hints: &[(&str, u8)] = if app.completion.is_open() {
         &[("tab accept", 0), ("↑↓ select", 1), ("esc close", 2)]
@@ -293,17 +271,16 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         }
     };
     let w = status_a.width as usize;
-    let (left, right) = if app.generating {
-        // The activity echo is the left side; it yields to the right (esc/tok/s) when tight.
-        let right = ellipsize(&right, w.saturating_sub(1));
-        let room = w.saturating_sub(right.chars().count() + 2);
-        (ellipsize(&left, room), right)
-    } else {
-        fit_status(idle_hints, &right, w)
-    };
     let branch = super::current_branch(app);
     f.render_widget(
-        Line::from(status_spans(&left, &branch, &right, right_style, status_a.width)),
+        Line::from(status_line(
+            activity.as_deref(),
+            idle_hints,
+            &right,
+            right_style,
+            &branch,
+            w,
+        )),
         status_a,
     );
 }
@@ -336,16 +313,13 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         let short: String = s.meta.id.chars().take(8).collect();
         spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
-    // Right edge: the spinner while a turn runs. (The context meter lives in the
-    // sidebar's CONTEXT section — one bar, not two.)
+    // Right edge: the context number when the sidebar (and its CONTEXT meter) is hidden. The
+    // spinner is not here: it lives on the status bar, which adapts to the width, so it is
+    // never pushed off the end of a long title.
     let mut right = String::new();
-    // Sidebar hidden → its CONTEXT meter is gone; keep the number here.
     let budget = super::context_budget(app);
     if !sidebar_visible(app.cfg.ui.sidebar, width) && budget > 0 {
         right = format!("ctx {}% ", (ctx_used(app) * 100 / budget).min(999));
-    }
-    if app.generating {
-        right.push_str(&format!("{} ", SPINNER[app.frame_count % SPINNER.len()]));
     }
     let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let pad = (width as usize).saturating_sub(left_w + right.chars().count());
@@ -407,15 +381,6 @@ fn ctx_zone_color(frac: f64, thr: f64, theme: &Theme) -> ratatui::style::Color {
     }
 }
 
-/// Truncates to `max` chars, appending an ellipsis when cut.
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut out = s.chars().take(max).collect::<String>();
-    if s.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
 /// Cut `s` to at most `max` chars, ending with `…` when shortened.
 fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -445,41 +410,117 @@ fn fit_hints(segs: &[(&str, u8)], max: usize) -> String {
     keep.iter().map(|&i| segs[i].0).collect::<Vec<_>>().join(" · ")
 }
 
-/// Status line text for a `width`-cell bar: the right-hand message wins space (it is the live
-/// feedback), the hints on the left get what remains, each degrading instead of clipping.
-fn fit_status(hints: &[(&str, u8)], right: &str, width: usize) -> (String, String) {
-    let right = ellipsize(right, width.saturating_sub(1));
-    let room = width.saturating_sub(right.chars().count() + 2);
-    (fit_hints(hints, room), right)
+/// What the turn is doing right now, as far as the transcript shows.
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    /// The context is being summarized (blocks new turns).
+    Compacting,
+    /// A tool is running: its name and the argument preview.
+    Tool(String, String),
+    /// The model is producing its chain of thought.
+    Thinking,
+    /// The model is writing the answer.
+    Writing,
+    /// The request is out and nothing has come back yet.
+    Waiting,
 }
 
-/// Left hints, the git branch in the gap after them, then the right-hand message. The branch is
-/// shortened to fit the gap and left out when even a few characters do not fit, so it never
-/// pushes the hints or the right side off the bar.
-fn status_spans(
-    left: &str,
-    branch: &str,
+/// The phase of the running turn, or `None` when nothing is running. The newest block decides:
+/// a running tool wins over what was streamed before it, and a turn whose newest block is the
+/// user's prompt (or a finished tool) is waiting for the model.
+fn phase_of(generating: bool, compacting: bool, transcript: &[Block]) -> Option<Phase> {
+    if compacting {
+        return Some(Phase::Compacting);
+    }
+    if !generating {
+        return None;
+    }
+    let running = transcript.iter().rev().find_map(|b| match b {
+        Block::Tool {
+            name,
+            args_preview,
+            status: ToolStatus::Running,
+            ..
+        } => Some(Phase::Tool(name.clone(), args_preview.clone())),
+        _ => None,
+    });
+    if running.is_some() {
+        return running;
+    }
+    Some(match transcript.last() {
+        Some(Block::Thinking { .. }) => Phase::Thinking,
+        Some(Block::Assistant { .. }) => Phase::Writing,
+        _ => Phase::Waiting,
+    })
+}
+
+/// The words for a phase.
+fn phase_text(p: &Phase) -> String {
+    match p {
+        Phase::Compacting => "compacting context…".to_string(),
+        Phase::Tool(name, preview) => {
+            format!("{} {} …", name, super::toollabel::label(name, preview, 30))
+        }
+        Phase::Thinking => "thinking…".to_string(),
+        Phase::Writing => "writing…".to_string(),
+        Phase::Waiting => "waiting for the model…".to_string(),
+    }
+}
+
+/// The branch as it is shown: shortened to `max` cells, never fewer than [`MIN_BRANCH`].
+const MIN_BRANCH: usize = 8;
+
+/// Cells the left side of the status bar keeps before the right-hand message is sized: enough
+/// for `enter send · F1 help`, or the tool that is running.
+const LEFT_FLOOR: usize = 24;
+
+/// One status bar of `width` cells: `left  ·  right   branch`. The branch is placed first, at the
+/// far right, and keeps at least [`MIN_BRANCH`] cells (a long name is cut with `…`, never
+/// dropped). The rest is fitted into what remains: the right-hand message wins space over the
+/// left side, and the idle hints lose their lowest-priority entries first. While a turn runs
+/// `activity` is the left side and the hints are not shown.
+fn status_line(
+    activity: Option<&str>,
+    hints: &[(&str, u8)],
     right: &str,
     right_style: Style,
-    width: u16,
+    branch: &str,
+    width: usize,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        left.to_string(),
-        Style::default().fg(Color::DarkGray),
-    )];
-    let gap = (width as usize).saturating_sub(left.chars().count() + right.chars().count());
-    const SEP: usize = 3; // " · " before the branch, one space after it
-    let room = gap.saturating_sub(SEP + 1);
-    if !branch.is_empty() && room >= 4 {
-        let shown = ellipsize(branch, room);
-        let used = SEP + shown.chars().count();
-        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(shown, Style::default().fg(Color::Cyan)));
-        spans.push(Span::raw(" ".repeat(gap - used)));
+    // The branch gets its cells first: " ⎇ name", at most a third of the bar, at least MIN_BRANCH.
+    let branch_name = if branch.is_empty() {
+        String::new()
     } else {
-        spans.push(Span::raw(" ".repeat(gap)));
+        let cap = (width / 3).max(MIN_BRANCH).min(width.saturating_sub(2));
+        ellipsize(branch, cap)
+    };
+    let branch_w = if branch_name.is_empty() {
+        0
+    } else {
+        branch_name.chars().count() + 3
+    };
+    let body = width.saturating_sub(branch_w);
+    // The left side (hints, or what the turn is doing) keeps a floor of cells before the
+    // right-hand message is sized, so a long model name or status never squeezes it out; the
+    // message gets the rest and is cut with `…`.
+    let floor = LEFT_FLOOR.min(body * 3 / 5);
+    let right_full = right.chars().count();
+    let room = body.saturating_sub(right_full + 2).max(floor);
+    let left = match activity {
+        Some(a) => ellipsize(a, room),
+        None => fit_hints(hints, room),
+    };
+    let right = ellipsize(right, body.saturating_sub(left.chars().count() + 2));
+    let gap = body.saturating_sub(left.chars().count() + right.chars().count());
+    let mut spans = vec![
+        Span::styled(left, Style::default().fg(Color::DarkGray)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(right, right_style),
+    ];
+    if branch_w > 0 {
+        spans.push(Span::styled(" ⎇ ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(branch_name, Style::default().fg(Color::Cyan)));
     }
-    spans.push(Span::styled(right.to_string(), right_style));
     spans
 }
 
@@ -2165,32 +2206,11 @@ mod tests {
     }
 
     #[test]
-    fn fit_status_gives_the_right_message_priority_and_never_overflows() {
-        let hints = [("enter send", 0), ("F1 help", 1)];
-        for w in [10usize, 20, 33, 60, 100] {
-            let (l, r) = fit_status(&hints, "draft cleared — ↑ recalls it", w);
-            assert!(l.chars().count() + r.chars().count() <= w, "width {w}: {l:?} {r:?}");
-        }
-        let (l, r) = fit_status(&hints, "ok", 60);
-        assert_eq!((l.as_str(), r.as_str()), ("enter send · F1 help", "ok"));
-        let (_, r) = fit_status(&hints, &"y".repeat(80), 30);
-        assert_eq!(r.chars().count(), 29);
-        assert!(r.ends_with('…'));
-    }
-
-    #[test]
     fn ellipsize_handles_edges() {
         assert_eq!(ellipsize("abc", 3), "abc");
         assert_eq!(ellipsize("abcd", 3), "ab…");
         assert_eq!(ellipsize("abcd", 0), "");
         assert_eq!(ellipsize("éééé", 2), "é…");
-    }
-
-    #[test]
-    fn truncate_chars_keeps_short_strings_and_marks_cuts() {
-        assert_eq!(truncate_chars("short", 10), "short");
-        assert_eq!(truncate_chars("abcdef", 6), "abcdef");
-        assert_eq!(truncate_chars("abcdef", 3), "abc…");
     }
 
     #[test]
@@ -2288,56 +2308,223 @@ mod tests {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
+    const LONG_BRANCH: &str = "feature/IMT-978-update-window-remote-zone";
+    const IDLE: &[(&str, u8)] = &[
+        ("enter send", 0),
+        ("F1 help", 1),
+        ("tab complete", 3),
+        ("↑ history", 4),
+        ("ctrl+l models", 5),
+        ("ctrl+o sessions", 6),
+        ("ctrl+s settings", 7),
+    ];
+
+    fn bar(activity: Option<&str>, right: &str, branch: &str, w: usize) -> String {
+        spans_text(status_line(
+            activity,
+            IDLE,
+            right,
+            Style::default(),
+            branch,
+            w,
+        ))
+    }
+
+    /// The branch is on the bar at every width, idle or running, with a short or a long message
+    /// and a short or a long name. This is the point of reserving its cells first.
     #[test]
-    fn status_bar_puts_the_branch_between_the_hints_and_the_right_side() {
-        let t = spans_text(status_spans("enter send · ctrl+s settings", "feat/x", "ok", Style::default(), 80));
-        assert!(t.starts_with("enter send · ctrl+s settings · feat/x"), "{t:?}");
-        assert!(t.ends_with("ok"), "{t:?}");
+    fn the_branch_is_always_visible() {
+        for w in [20usize, 24, 30, 40, 60, 80, 120, 200] {
+            for branch in ["main", LONG_BRANCH] {
+                for right in ["ok", "claude-sonnet-5.5 [gh] · dark", &"x".repeat(150)] {
+                    for activity in [
+                        None,
+                        Some("⠹ edit src/tui/render.rs …"),
+                        Some("⠹ waiting for the model…"),
+                    ] {
+                        let t = bar(activity, right, branch, w);
+                        assert!(
+                            t.contains('⎇'),
+                            "width {w} {branch:?} {right:?} {activity:?}: {t:?}"
+                        );
+                        let shown: String = t.split('⎇').nth(1).unwrap().trim().to_string();
+                        assert!(
+                            shown.chars().count() >= MIN_BRANCH.min(branch.chars().count()),
+                            "width {w}: only {shown:?} of {branch:?} in {t:?}"
+                        );
+                        assert!(t.chars().count() <= w, "width {w}: overflows: {t:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A branch that fits is shown whole, right-aligned; a long one is cut with `…`, not dropped.
+    #[test]
+    fn the_branch_sits_at_the_far_right_whole_or_cut() {
+        let t = bar(None, "ok", "main", 80);
+        assert!(t.ends_with("⎇ main"), "{t:?}");
         assert_eq!(t.chars().count(), 80, "the bar keeps its width: {t:?}");
+        assert!(t.starts_with("enter send"), "{t:?}");
+
+        let cut = bar(None, "ok", LONG_BRANCH, 60);
+        assert!(cut.contains('…') && cut.contains("feature/"), "{cut:?}");
+        let whole = bar(None, "ok", LONG_BRANCH, 200);
+        assert!(whole.ends_with(LONG_BRANCH), "{whole:?}");
+    }
+
+    /// No branch (not a repo), no marker and no stray separator.
+    #[test]
+    fn no_branch_means_no_marker() {
+        let t = bar(None, "ok", "", 40);
+        assert!(!t.contains('⎇'), "{t:?}");
+        assert_eq!(t.chars().count(), 40);
+    }
+
+    /// Narrow bars give up hints, lowest priority first, but keep the first hint and the branch.
+    #[test]
+    fn narrow_bars_drop_hints_before_the_branch() {
+        let wide = bar(None, "ok", "main", 120);
+        for h in ["enter send", "F1 help", "ctrl+s settings"] {
+            assert!(wide.contains(h), "{h}: {wide:?}");
+        }
+        let narrow = bar(None, "ok", "main", 44);
+        assert!(narrow.contains("enter send"), "{narrow:?}");
+        assert!(!narrow.contains("ctrl+s settings"), "{narrow:?}");
+        assert!(narrow.ends_with("⎇ main"), "{narrow:?}");
+    }
+
+    /// A long message on the right does not squeeze the left side out: from 60 cells up the first
+    /// hints are on the bar, and the activity keeps its tool and file.
+    #[test]
+    fn a_long_message_does_not_squeeze_out_the_left_side() {
+        let msg = "claude-sonnet-5.5 [gh] · dark";
+        for w in [60usize, 70, 80, 100] {
+            let idle = bar(None, msg, "feat/IMT-1181-release-notes", w);
+            assert!(idle.contains("enter send · F1 help"), "width {w}: {idle:?}");
+            assert!(idle.contains('⎇'), "width {w}: {idle:?}");
+            let run = bar(
+                Some("⠹ edit src/tui/render.rs …"),
+                "412 tok/s · esc cancel · ctrl+q quit",
+                "feat/IMT-1181-release-notes",
+                w,
+            );
+            assert!(run.contains("⠹ edit src/tui"), "width {w}: {run:?}");
+            assert!(run.chars().count() <= w, "width {w}: {run:?}");
+        }
+    }
+
+    /// While running, the activity is the left side and the hints are gone; the right message wins
+    /// space from it, and the branch still stays.
+    #[test]
+    fn a_running_turn_shows_the_activity_and_keeps_the_branch() {
+        let t = bar(
+            Some("⠹ edit src/tui/render.rs …"),
+            "esc cancel · ctrl+q quit",
+            "main",
+            80,
+        );
+        assert!(t.starts_with("⠹ edit src/tui/render.rs"), "{t:?}");
+        assert!(t.contains("esc cancel"), "{t:?}");
+        assert!(
+            !t.contains("F1 help"),
+            "hints are not shown while running: {t:?}"
+        );
+        assert!(t.ends_with("⎇ main"), "{t:?}");
+
+        let tight = bar(
+            Some("⠹ edit src/tui/render.rs …"),
+            "esc cancel · ctrl+q quit",
+            "main",
+            40,
+        );
+        assert!(
+            tight.contains("esc cancel") && tight.ends_with("⎇ main"),
+            "{tight:?}"
+        );
     }
 
     #[test]
-    fn status_bar_shortens_or_drops_the_branch_but_never_overflows() {
-        let long = "feature/IMT-978-update-window-remote-zone";
-        for w in [28usize, 36, 40, 48, 60, 120] {
-            let t = spans_text(status_spans("enter send · ctrl+s settings", long, "ok", Style::default(), w as u16));
-            assert!(t.chars().count() <= w.max(30), "width {w}: {t:?}");
-            assert!(t.starts_with("enter send · ctrl+s settings"), "hints are never displaced: {t:?}");
-            assert!(t.ends_with("ok"), "width {w}: {t:?}");
-        }
-        let tight = spans_text(status_spans("enter send · ctrl+s settings", long, "ok", Style::default(), 40));
-        assert!(tight.contains('…'), "a branch that does not fit is shortened: {tight:?}");
-        let none = spans_text(status_spans("enter send", "", "ok", Style::default(), 40));
-        assert!(!none.contains('·'), "no branch, no separator: {none:?}");
+    fn the_phase_follows_the_newest_block() {
+        let user = Block::User("fix it".into());
+        let thinking = Block::Thinking { text: "hm".into() };
+        let writing = Block::Assistant { text: "ok".into() };
+
+        assert_eq!(
+            phase_of(false, false, std::slice::from_ref(&user)),
+            None,
+            "idle"
+        );
+        assert_eq!(phase_of(true, false, &[]), Some(Phase::Waiting));
+        assert_eq!(
+            phase_of(true, false, std::slice::from_ref(&user)),
+            Some(Phase::Waiting)
+        );
+        assert_eq!(
+            phase_of(true, false, &[user.clone(), thinking]),
+            Some(Phase::Thinking)
+        );
+        assert_eq!(
+            phase_of(true, false, &[user.clone(), writing]),
+            Some(Phase::Writing)
+        );
+        assert_eq!(
+            phase_of(
+                true,
+                false,
+                &[
+                    user.clone(),
+                    tool("edit", "src/a.rs", ToolStatus::Running, None)
+                ]
+            ),
+            Some(Phase::Tool("edit".into(), "src/a.rs".into()))
+        );
+        // A finished tool is no longer "running": the model is deciding what to do next.
+        assert_eq!(
+            phase_of(
+                true,
+                false,
+                &[
+                    user.clone(),
+                    tool("edit", "src/a.rs", ToolStatus::Success, None)
+                ]
+            ),
+            Some(Phase::Waiting)
+        );
+        // Compaction shows even though no turn runs, and wins over everything.
+        assert_eq!(phase_of(false, true, &[]), Some(Phase::Compacting));
+        assert_eq!(
+            phase_of(
+                true,
+                true,
+                &[tool("edit", "src/a.rs", ToolStatus::Running, None)]
+            ),
+            Some(Phase::Compacting)
+        );
     }
 
     #[test]
-    fn status_bar_renders_the_branch_in_the_real_buffer() {
-        use ratatui::{backend::TestBackend, Terminal};
-        for w in [100u16, 60, 44] {
-            // Same path as draw_main: hints are fitted to the room the right side leaves.
-            let hints: &[(&str, u8)] =
-                &[("enter send", 0), ("F1 help", 1), ("ctrl+s settings", 7)];
-            let (left, right) = fit_status(hints, "claude-sonnet-5.5 [gh] · dark", w as usize);
-            let mut term = Terminal::new(TestBackend::new(w, 1)).unwrap();
-            term.draw(|f| {
-                f.render_widget(
-                    Line::from(status_spans(
-                        &left,
-                        "feat/IMT-978-update-window-remote-zone",
-                        &right,
-                        Style::default(),
-                        w,
-                    )),
-                    f.area(),
-                );
-            })
-            .unwrap();
-            let row = row_text(term.backend().buffer(), 0, w);
-            println!("[{w:>3}] {row}");
-            assert!(row.contains("enter send"), "the first hint is kept: {row:?}");
-            assert!(row.ends_with("dark"), "right side kept: {row:?}");
-            assert!(row.chars().count() <= w as usize, "fits the width: {row:?}");
-        }
+    fn the_phase_has_words() {
+        assert_eq!(phase_text(&Phase::Waiting), "waiting for the model…");
+        assert_eq!(phase_text(&Phase::Thinking), "thinking…");
+        assert_eq!(phase_text(&Phase::Writing), "writing…");
+        assert_eq!(phase_text(&Phase::Compacting), "compacting context…");
+        let t = phase_text(&Phase::Tool("edit".into(), "src/a.rs".into()));
+        assert!(
+            t.starts_with("edit ") && t.ends_with('…') && t.contains("a.rs"),
+            "{t:?}"
+        );
+    }
+
+    /// The frame is a function of the clock: it turns every 100 ms however often it is drawn.
+    #[test]
+    fn the_spinner_is_driven_by_the_clock() {
+        use crate::tui::spinner_at;
+        assert_eq!(spinner_at(0), spinner_at(99));
+        assert_ne!(spinner_at(0), spinner_at(100));
+        assert_eq!(spinner_at(0), spinner_at(1000), "ten frames, then around");
+        let frames: std::collections::HashSet<_> =
+            (0..10u128).map(|i| spinner_at(i * 100)).collect();
+        assert_eq!(frames.len(), 10);
     }
 }

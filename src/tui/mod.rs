@@ -36,6 +36,19 @@ use crate::tools::Registry;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// The spinner frame `ms` milliseconds after a fixed start: one frame per 100 ms. A pure function
+/// of the clock, so it keeps turning however often the screen is redrawn (a per-redraw counter
+/// stood still while token events arrived faster than the 100 ms tick).
+pub(crate) fn spinner_at(ms: u128) -> &'static str {
+    SPINNER[(ms / 100) as usize % SPINNER.len()]
+}
+
+/// The spinner frame for now.
+pub(crate) fn spinner_glyph() -> &'static str {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    spinner_at(START.get_or_init(Instant::now).elapsed().as_millis())
+}
+
 // ---------------------------------------------------------------------------
 // Multi-line text editor (logical lines + row/col caret; wrapping lives in `wrap`)
 // ---------------------------------------------------------------------------
@@ -551,7 +564,6 @@ pub struct App {
     /// Transcript offset from top; only meaningful when `!at_bottom`.
     pub scroll: usize,
     pub at_bottom: bool,
-    pub frame_count: usize,
     /// When the current turn started; None when idle (drives tokens/sec).
     pub turn_start: Option<Instant>,
     /// When the first token of the current generation arrived; used for decode-only tok/s.
@@ -790,7 +802,6 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         status_msg: None,
         scroll: 0,
         at_bottom: true,
-        frame_count: 0,
         turn_start: None,
         first_token_at: None,
         tokens_this_turn: 0,
@@ -985,11 +996,10 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                 app.suggest_due = None;
                 request_model_suggestion(app);
             }
-            // 10 Hz redraw while a turn runs: keeps the spinner and the tok/s
-            // figure live between token events (e.g. during tool execution).
-            _ = &mut tick, if app.generating => {
-                app.frame_count += 1;
-            }
+            // 10 Hz redraw while a turn runs or the context is being compacted: keeps the
+            // spinner and the tok/s figure live between events (e.g. during tool execution).
+            // The wake-up is the point; the frame itself comes from the clock (`spinner_glyph`).
+            _ = &mut tick, if app.generating || app.compact_pending => {}
             _ = async {
                 match lsp_tick.as_mut() {
                     Some(t) => { t.tick().await; }
