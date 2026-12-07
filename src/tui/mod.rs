@@ -594,8 +594,15 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     }
     let mut registry = Registry::new(root.clone(), &cfg.agent.allow_tools);
     let mut mcp_status: Vec<(String, bool)> = Vec::new();
-    for entry in cfg.mcp.iter() {
-        match crate::mcp::connect(entry).await {
+    // Connected concurrently: startup waits for the slowest server (an npx one can take
+    // seconds) instead of the sum of all of them. join_all keeps config order, so the
+    // sidebar and the tool list read the same as before.
+    let connected = futures_util::future::join_all(
+        cfg.mcp.iter().map(|entry| async move { (entry, crate::mcp::connect(entry).await) }),
+    )
+    .await;
+    for (entry, result) in connected {
+        match result {
             Ok(client) => {
                 let tools = client.tools();
                 registry.add_mcp(entry.name.clone(), tools, client);
