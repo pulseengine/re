@@ -172,7 +172,10 @@ status dot (`●` ok / `○` down) and a `⚠N` count of reported problems. Buil
 | --- | --- |
 | `.rs` | `rust-analyzer` |
 | `.py`, `.pyi` | `pyright-langserver --stdio` (falls back to `pylsp`) |
-| `.ts` `.tsx` `.js` `.jsx` | `typescript-language-server --stdio` |
+| `.ts` `.tsx` `.js` `.jsx` `.mjs` `.cjs` | `tsc --lsp --stdio` (TypeScript 7's native server), else `typescript-language-server --stdio` |
+| `.go` | `gopls` |
+| `.css` `.scss` `.less` | `vscode-css-language-server --stdio` |
+| `.html` `.htm` | `vscode-html-language-server --stdio` |
 
 Override or add commands per file extension:
 
@@ -194,7 +197,12 @@ is on `$PATH`, nothing starts silently: the sidebar shows an actionable hint ins
 (`⚠ py: install pyright-langserver/pylsp`) and the reason lands in `re.log`. Diagnostics are
 collected both ways servers deliver them — pushed (`textDocument/publishDiagnostics`) and
 pulled (`textDocument/diagnostic`, for servers that advertise a `diagnosticProvider` like
-rust-analyzer) — so the counts stay accurate regardless of server style. v1 is
+rust-analyzer) — so the counts stay accurate regardless of server style. A server that asks
+the client something (`workspace/configuration`, `client/registerCapability`) is answered, as
+the TypeScript 7 server needs. A server that fails to start (the rustup `rust-analyzer` stub
+when the component is not installed, a `tsc` without `--lsp`) is tried once, the next candidate
+for the extension takes over, and the sidebar shows `name: failed to start — reason`; it is not
+retried until `re` restarts. `css`/`html` servers come from `npm i -g vscode-langservers-extracted`. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
 After a successful `write` or `edit`, `re` waits up to 3 seconds for the server's answer about

@@ -53,9 +53,18 @@ const BUILTINS: &[LangServer] = &[
         command: "pyright-langserver",
         args: &["--stdio"],
     },
+    // TypeScript 7 is native and has no tsserver; its own `tsc` is the language server. It is
+    // tried first. A `tsc` that predates `--lsp` (TypeScript 5) exits at once, the start fails
+    // and the next candidate is used.
+    LangServer {
+        name: "tsc-lsp",
+        extensions: &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+        command: "tsc",
+        args: &["--lsp", "--stdio"],
+    },
     LangServer {
         name: "typescript-language-server",
-        extensions: &["ts", "tsx", "js", "jsx"],
+        extensions: &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
         command: "typescript-language-server",
         args: &["--stdio"],
     },
@@ -65,7 +74,42 @@ const BUILTINS: &[LangServer] = &[
         command: "pylsp",
         args: &[],
     },
+    LangServer {
+        name: "gopls",
+        extensions: &["go"],
+        command: "gopls",
+        args: &[],
+    },
+    // vscode-langservers-extracted ships these two.
+    LangServer {
+        name: "vscode-css-language-server",
+        extensions: &["css", "scss", "less"],
+        command: "vscode-css-language-server",
+        args: &["--stdio"],
+    },
+    LangServer {
+        name: "vscode-html-language-server",
+        extensions: &["html", "htm"],
+        command: "vscode-html-language-server",
+        args: &["--stdio"],
+    },
 ];
+
+/// The LSP `languageId` for a file extension. Servers key their behaviour on it: the
+/// TypeScript server wants `typescript`/`typescriptreact`, not the extension. An extension
+/// without an entry is sent as is.
+fn language_id(ext: &str) -> &str {
+    match ext {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "ts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "htm" => "html",
+        other => other,
+    }
+}
 
 /// All server candidates for a path, best first: the config override (if any), then every
 /// built-in matching the extension. `.py` has two (pyright, pylsp) so a machine with only
@@ -304,10 +348,11 @@ impl LspClient {
         drop(versions);
 
         if is_new {
-            // Guess language_id from extension (good enough for v1 diagnostics).
+            // The LSP languageId (`typescript`, not `ts`): servers key their behaviour on it.
             let lang = path
                 .extension()
                 .and_then(|e| e.to_str())
+                .map(language_id)
                 .unwrap_or("plaintext")
                 .to_string();
             self.notify(
@@ -382,6 +427,10 @@ pub struct LspManager {
     /// Extensions whose candidates are all missing from `$PATH` → sidebar hint
     /// ("py: install pyright-langserver/pylsp"). Logged once per extension.
     missing: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Servers whose start failed this session → first line of the reason. A failed server is
+    /// not retried on every edit (a start can cost the full `initialize` wait) and is listed
+    /// in the sidebar.
+    failed: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// UI subscribers woken on any sidebar-visible change (see [`LspManager::subscribe`]);
     /// shared with every running client's reader/dispatch tasks.
     subs: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<()>>>>,
@@ -394,6 +443,7 @@ impl LspManager {
             root,
             clients: Mutex::new(HashMap::new()),
             missing: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            failed: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             subs: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -415,12 +465,20 @@ impl LspManager {
         }
     }
 
-    /// Sidebar hints for languages that have a built-in server but no binary on `$PATH`.
+    /// Sidebar hints: languages that have a built-in server but no binary on `$PATH`, and
+    /// servers that are installed but failed to start, with why (`tsc-lsp: failed to start —
+    /// ...`), so a broken server is visible instead of silently doing nothing.
     pub fn missing_hints(&self) -> Vec<String> {
-        self.missing
+        let mut hints: Vec<String> = self
+            .missing
             .lock()
             .map(|m| m.values().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for (name, reason) in self.failed_starts() {
+            let reason: String = reason.chars().take(70).collect();
+            hints.push(format!("{name}: failed to start — {reason}"));
+        }
+        hints
     }
 
     /// Snapshot for the sidebar: (name, alive, diag_count). Sorted by name.
@@ -462,38 +520,62 @@ impl LspManager {
         }
     }
 
-    /// The running client for `path`'s language, started on first use. `None` when LSP is
-    /// disabled, no server is configured for the extension, its binary is missing (a sidebar
-    /// hint is recorded once) or it fails to start.
+    /// The running client for `path`'s language, started on first use. Candidates are tried
+    /// best first; one whose binary is missing or whose start failed is skipped, and a start
+    /// that fails is remembered (and shown in the sidebar) so the next edit does not pay for it
+    /// again. `None` when LSP is disabled, no server is configured for the extension, or no
+    /// candidate can run (a sidebar hint says which).
     async fn client_for(&self, path: &Path) -> Option<Arc<LspClient>> {
         if !self.cfg.enabled {
             return None;
         }
         let candidates = candidates_for(path, &self.cfg);
-        // First candidate whose binary exists wins (`.py`: pyright, else pylsp).
-        let Some(spec) = candidates.iter().find(|s| binary_on_path(&s.command)).cloned() else {
+        let installed: Vec<&LangSpec> = candidates.iter().filter(|s| binary_on_path(&s.command)).collect();
+        if installed.is_empty() {
             if !candidates.is_empty() {
                 self.record_missing(path, &candidates);
             }
             return None;
-        };
+        }
 
         let mut map = self.clients.lock().await;
-        if let Some(c) = map.get(&spec.name) {
-            return Some(c.clone());
-        }
-        match start_server(&spec, &self.root, self.subs.clone()).await {
-            Ok(c) => {
-                map.insert(spec.name.clone(), c.clone());
-                tracing::info!(server = %spec.name, "lsp started");
-                self.notify_subs(); // new row appears in the sidebar now
-                Some(c)
+        for spec in installed {
+            if let Some(c) = map.get(&spec.name) {
+                if c.is_alive() {
+                    return Some(c.clone());
+                }
+                continue; // started earlier and has since died: not restarted, the next one is tried
             }
-            Err(e) => {
-                tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
-                None
+            if self.failed.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&spec.name) {
+                continue; // failed to start before: not retried on every edit
+            }
+            match start_server(spec, &self.root, self.subs.clone()).await {
+                Ok(c) => {
+                    map.insert(spec.name.clone(), c.clone());
+                    tracing::info!(server = %spec.name, "lsp started");
+                    self.notify_subs(); // new row appears in the sidebar now
+                    return Some(c);
+                }
+                Err(e) => {
+                    tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
+                    let reason = format!("{e:#}");
+                    let reason = reason.lines().next().unwrap_or("").to_string();
+                    self.failed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(spec.name.clone(), reason);
+                    self.notify_subs(); // the failure shows in the sidebar now
+                }
             }
         }
+        None
+    }
+
+    /// Servers that failed to start this session, with the first line of the reason, for the
+    /// sidebar. They are not retried until `re` restarts.
+    pub fn failed_starts(&self) -> Vec<(String, String)> {
+        let map = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// Record (once per extension) that no candidate server binary exists, for the sidebar.
@@ -611,6 +693,11 @@ async fn start_server(
         tokio::spawn(async move {
             let _ = child.wait().await;
             inner.alive.store(false, Ordering::Relaxed);
+            // Requests still waiting for an answer will never get one: drop their senders so
+            // each fails now ("went away") instead of sitting out its timeout. A binary that
+            // exits at once (the rustup stub, a `tsc` without `--lsp`) otherwise costs the
+            // whole 15s `initialize` wait.
+            inner.pending.lock().await.clear();
             // A dead server reports nothing: drop its stale diagnostic counts so the
             // sidebar never shows "⚠5" from a process that is no longer running.
             inner.diags.lock().await.clear();

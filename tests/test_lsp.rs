@@ -317,8 +317,15 @@ fn builtin_table_covers_common_languages() {
     for (file, expected) in [
         ("a.rs", "rust-analyzer"),
         ("b.py", "pyright"),
-        ("c.ts", "typescript-language-server"),
-        ("d.jsx", "typescript-language-server"),
+        // TypeScript 7's own `tsc --lsp` first; typescript-language-server is the fallback
+        ("c.ts", "tsc-lsp"),
+        ("d.jsx", "tsc-lsp"),
+        ("e.mjs", "tsc-lsp"),
+        ("main.go", "gopls"),
+        ("site.css", "vscode-css-language-server"),
+        ("app.scss", "vscode-css-language-server"),
+        ("index.html", "vscode-html-language-server"),
+        ("old.htm", "vscode-html-language-server"),
     ] {
         let name = re::lsp::resolve_for(PathBuf::from(file), &cfg)
             .unwrap_or_else(|| panic!("{file} should resolve to a built-in server"));
@@ -413,5 +420,218 @@ fn a_server_that_waits_for_its_request_to_be_answered_still_reports() {
         assert_eq!(errors.len(), 1, "the server never got its request answered: {errors:?}");
         assert_eq!(errors[0].message, "after the answer");
     });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A "server" that exits at once: the rustup `rust-analyzer` stub, or a `tsc` that predates
+/// `--lsp`. Counts its starts in a file so a test can see whether it was retried.
+fn crashing_server(dir: &std::path::Path) -> PathBuf {
+    let script = dir.join("crash_ls.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import sys\nopen(r'{}', 'a').write('x')\nsys.exit(1)\n",
+            dir.join("starts.txt").display()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+fn two_candidates(py: &std::path::Path, first: &std::path::Path, second: &std::path::Path) -> re::config::LspConfig {
+    // The override is one candidate; a second one has to come from the built-ins, so the
+    // tests use `.go` (gopls is not what is started: the override comes first).
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "go".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![first.to_string_lossy().into_owned()],
+        },
+    );
+    let _ = second;
+    re::config::LspConfig { enabled: true, commands: cmds }
+}
+
+/// A server that dies on start is reported once, not retried on every edit (each retry can
+/// cost the whole `initialize` wait), and shows up in the sidebar hints with its reason.
+#[test]
+fn a_server_that_fails_to_start_is_remembered_and_shown() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-crash");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = crashing_server(&dir);
+    let source = dir.join("main.go");
+    std::fs::write(&source, "package main\n").unwrap();
+    let cfg = two_candidates(&py, &script, &script);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        let started = std::time::Instant::now();
+        let first = mgr.file_changed_report(&source, std::time::Duration::from_secs(2)).await;
+        assert!(first.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a server that exits at once must fail fast, not wait out `initialize`: {:?}",
+            started.elapsed()
+        );
+
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let again = mgr.file_changed_report(&source, std::time::Duration::from_secs(2)).await;
+            assert!(again.is_empty());
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "retried: {:?}", t.elapsed());
+        }
+        let starts = std::fs::read_to_string(dir.join("starts.txt")).unwrap_or_default();
+        assert_eq!(starts.len(), 1, "the failed server was started {} times, want once", starts.len());
+
+        let hints = mgr.missing_hints();
+        assert!(
+            hints.iter().any(|h| h.starts_with("go-lsp: failed to start")),
+            "the sidebar must say it failed: {hints:?}"
+        );
+        // The crashing override failed; the next candidate for `.go` (the built-in gopls, when it
+        // is installed) takes over. Only the failed one must never appear as running.
+        let st = mgr.status().await;
+        assert!(st.iter().all(|(name, _, _)| name != "go-lsp"), "the failed server is listed as running: {st:?}");
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The LSP `languageId` is `typescript`, not the extension `ts`; the TypeScript servers key on
+/// it. A server that echoes what it was opened as shows what `re` sent.
+#[test]
+fn documents_are_opened_with_the_languages_id_not_the_extension() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-langid");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("echo_ls.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+def read_msg():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":"); h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+def send(m):
+    b = json.dumps(m).encode(); sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    if m.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+    elif m.get("method") == "textDocument/didOpen":
+        td = m["params"]["textDocument"]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": td["uri"], "diagnostics": [
+            {"message": "opened as " + td["languageId"], "severity": 1,
+             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]}})
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#,
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        for (file, want) in [
+            ("a.ts", "typescript"),
+            ("b.tsx", "typescriptreact"),
+            ("c.js", "javascript"),
+            ("d.jsx", "javascriptreact"),
+            ("e.rs", "rust"),
+            ("f.css", "css"),
+            ("g.htm", "html"),
+        ] {
+            let ext = file.rsplit('.').next().unwrap().to_string();
+            let mut cmds = BTreeMap::new();
+            cmds.insert(
+                ext,
+                re::config::LspServerCmd {
+                    command: py.to_str().unwrap().to_string(),
+                    args: vec![script.to_string_lossy().into_owned()],
+                },
+            );
+            let mgr = re::lsp::LspManager::new(re::config::LspConfig { enabled: true, commands: cmds }, dir.clone());
+            let f = dir.join(file);
+            std::fs::write(&f, "x\n").unwrap();
+            let errors = mgr.file_changed_report(&f, std::time::Duration::from_secs(5)).await;
+            assert_eq!(errors.len(), 1, "{file}: {errors:?}");
+            assert_eq!(errors[0].message, format!("opened as {want}"), "{file}");
+        }
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// With two candidates for an extension, a first one that dies on start hands over to the
+/// second, which keeps serving later edits (the failed one is skipped, not retried).
+#[test]
+fn a_failed_candidate_hands_over_to_the_next_one() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-handover");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // `.py` has two built-in candidates (pyright-langserver, then pylsp). Put two stand-in
+    // binaries on a private PATH: the first crashes, the second is the fake server.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let write_exec = |name: &str, body: String| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let starts = dir.join("starts.txt");
+    write_exec(
+        "pyright-langserver",
+        format!("#!/bin/sh\necho x >> {}\nexit 1\n", starts.display()),
+    );
+    let fake = dir.join("fake_ls.py");
+    std::fs::write(&fake, FAKE_SERVER).unwrap();
+    write_exec("pylsp", format!("#!/bin/sh\nexec {} {}\n", py.display(), fake.display()));
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&old_path));
+    // SAFETY: this test is the only one in this binary that changes PATH, and sets it before
+    // any server is started.
+    unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+
+    let source = dir.join("a.py");
+    std::fs::write(&source, "x = 1\n").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(re::config::LspConfig { enabled: true, commands: BTreeMap::new() }, dir.clone());
+        for round in 1..=3 {
+            let errors = mgr.file_changed_report(&source, std::time::Duration::from_secs(5)).await;
+            assert_eq!(errors.len(), 1, "round {round}: the second candidate must serve: {errors:?}");
+        }
+        let tried = std::fs::read_to_string(&starts).unwrap_or_default();
+        assert_eq!(tried.len(), 2, "pyright-langserver was started {} times, want once (2 bytes)", tried.len() / 2);
+        let st = mgr.status().await;
+        assert_eq!(st.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["pylsp"], "{st:?}");
+        assert!(
+            mgr.missing_hints().iter().any(|h| h.starts_with("pyright: failed to start")),
+            "{:?}",
+            mgr.missing_hints()
+        );
+    });
+    unsafe { std::env::set_var("PATH", old_path) };
     std::fs::remove_dir_all(&dir).ok();
 }
