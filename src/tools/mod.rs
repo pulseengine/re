@@ -177,13 +177,24 @@ impl Registry {
         }
     }
 
+    /// `snapshot_mtimes` on the blocking pool. A failed join (the scan panicked) gives an empty
+    /// map, the same as a scan that found nothing: the language-server refresh is best effort.
+    async fn snapshot_blocking(&self) -> FileStamp {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || snapshot_mtimes(&root))
+            .await
+            .unwrap_or_default()
+    }
+
     /// After a bash command, sync any source files whose mtime changed (the command edited
     /// them outside the write/edit tools). Bounded to a handful of files per call so a bulk
     /// operation cannot flood the language servers.
     async fn notify_lsp_bash_edits(&self, before: &FileStamp) {
         let Some(mgr) = self.lsp.as_ref() else { return };
         const MAX_NOTIFY: usize = 20;
-        let mut changed: Vec<_> = snapshot_mtimes(&self.root)
+        let mut changed: Vec<_> = self
+            .snapshot_blocking()
+            .await
             .into_iter()
             .filter(|(p, m)| before.get(p) != Some(m)) // new or changed file
             .collect();
@@ -258,7 +269,14 @@ impl Registry {
         // Snapshot file mtimes BEFORE spawning so we can tell afterwards which files the
         // command touched (edits via sed/awk/tee/etc. bypass the write/edit tools and would
         // never reach a language server otherwise). Best effort: fs errors just mean no refresh.
-        let before = snapshot_mtimes(&self.root);
+        // Skipped without a language server: nothing would consume it. The walk is synchronous
+        // file I/O, so it runs on the blocking pool; on this current-thread runtime it would
+        // otherwise stall key handling for as long as the walk takes.
+        let before = if self.lsp.is_some() {
+            Some(self.snapshot_blocking().await)
+        } else {
+            None
+        };
 
         let child = match cmd
             .arg(&command)
@@ -298,7 +316,7 @@ impl Registry {
                     parts.push("(no output)".into());
                 }
                 ToolOutcome {
-                    lsp_before: Some(before),
+                    lsp_before: before,
                     ok: code == 0,
                     output: cap(&parts.join("\n")),
                     diff: None,
@@ -1934,5 +1952,44 @@ while True:
             }
         }
         panic!("bash-edited file never reached the language server");
+    }
+
+    /// The mtime walk is synchronous file I/O. On the current-thread runtime it must run on the
+    /// blocking pool, or a bash call freezes key handling for as long as the walk takes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_blocking_leaves_the_runtime_free() {
+        let dir = std::env::temp_dir().join("re-test-snapshot-blocking");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+        let reg = Registry::new(dir.clone(), &[]);
+
+        // A task on the same thread keeps ticking while the snapshot is awaited.
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        let snap = reg.snapshot_blocking().await;
+        ticker.abort();
+        assert!(snap.contains_key(&dir.join("a.rs")), "snapshot sees the source file");
+        assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) > 0, "the runtime kept running");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Without a language server nothing consumes the snapshot, so bash does not take one.
+    #[tokio::test]
+    async fn bash_takes_no_snapshot_without_a_language_server() {
+        let dir = std::env::temp_dir().join("re-test-bash-nolsp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.clone(), &[]);
+        let out = reg.run("bash", &serde_json::json!({ "command": "echo hi" })).await;
+        assert!(out.ok, "bash failed: {}", out.output);
+        assert!(out.lsp_before.is_none(), "no snapshot without an LSP manager");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
