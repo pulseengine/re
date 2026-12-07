@@ -17,7 +17,7 @@ async fn tool_round_trip_against_copilot() {
     assert!(!token.is_empty(), "gh auth token empty");
     let api = "https://api.githubcopilot.com";
 
-    let llm = LlmClient::new("http://127.0.0.1:1", "").add_copilot_backend(api, &token, &[model.clone()]);
+    let llm = LlmClient::new("http://127.0.0.1:1", "").add_copilot_backend(api, &token, std::slice::from_ref(&model));
     let root = std::env::current_dir().unwrap();
     let agent = Agent::new(llm, Arc::new(Registry::new(root, &[])));
     let cfg = TurnConfig {

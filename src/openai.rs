@@ -285,9 +285,9 @@ impl EventSource {
                     self.done = true;
                     break;
                 }
-                match sse_data_payload(line.trim_end_matches(['\r', '\n']))? {
-                    Some(data) => self.pending.extend(parse_chunk(&data)?),
-                    None => {} // comments / separators / other event fields
+                // comments / separators / other event fields yield None
+                if let Some(data) = sse_data_payload(line.trim_end_matches(['\r', '\n']))? {
+                    self.pending.extend(parse_chunk(&data)?);
                 }
             }
         }
@@ -657,7 +657,7 @@ mod tests {
         // GitHub Copilot (some models) streams tool_calls without an `id` field. Without a
         // synthetic one the echoed assistant message and the tool result can't be paired,
         // strict servers reject the follow-up request, and every tool row shows failed.
-        let mut turn = feed(&[
+        let turn = feed(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]},"index":0}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
@@ -689,7 +689,7 @@ mod tests {
 
         // A part whose id arrives AFTER the name got a synthetic one; a late real id appends
         // (documented: non-empty and stable either way).
-        let mut t4 = feed(&[
+        let t4 = feed(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]},"index":0}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late_id"}]}}]}"#,
         ]);

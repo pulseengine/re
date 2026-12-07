@@ -429,6 +429,12 @@ impl FrameDecoder {
     }
 }
 
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn find_terminator(buf: &[u8]) -> Option<(usize, usize)> {
     // returns (header_end_offset, separator_len)
     if let Some(i) = memmem(buf, b"\r\n\r\n") {

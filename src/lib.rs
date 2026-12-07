@@ -13,3 +13,13 @@ pub mod project_notes;
 pub mod session;
 pub mod tools;
 pub mod tui;
+
+/// Lock a mutex, recovering from poisoning instead of panicking. `re` treats poisoned
+/// locks as "the data was mid-update but is still usable" — every guarded structure
+/// (LSP progress maps, the agent's LLM client) degrades gracefully rather than
+/// corrupting invariants, so a panic elsewhere should not take down the whole app.
+pub(crate) fn lock_unpoisoned<T>(
+    m: &std::sync::Mutex<T>,
+) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}

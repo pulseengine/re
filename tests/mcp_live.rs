@@ -1,5 +1,5 @@
 // Live check against the user's configured servers (skipped unless RE_LIVE_MCP=1)
-use re::config::{Config, McpServer};
+use re::config::Config;
 
 #[tokio::test]
 async fn connects_configured_servers() {

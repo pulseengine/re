@@ -41,6 +41,7 @@ Output format — the terminal renders exactly these line-based conventions; fol
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct Config {
     pub server: ServerConfig,
     pub model: ModelConfig,
@@ -54,22 +55,6 @@ pub struct Config {
     pub copilot: CopilotConfig,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            model: ModelConfig::default(),
-            system: SystemConfig::default(),
-            agent: AgentConfig::default(),
-            mcp: Vec::new(),
-            ui: UiConfig::default(),
-            session: SessionConfig::default(),
-            context: ContextConfig::default(),
-            lsp: LspConfig::default(),
-            copilot: CopilotConfig::default(),
-        }
-    }
-}
 
 /// GitHub Copilot as the model provider (instead of a local llmster server).
 /// `re auth login` stores credentials in the state dir; models are discovered
@@ -339,6 +324,7 @@ impl Default for AgentConfig {
 /// One stdio MCP server. See `mcp.rs` for the wire protocol.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct McpServer {
     pub name: String,
     pub command: String,
@@ -349,17 +335,6 @@ pub struct McpServer {
     pub cwd: String,
 }
 
-impl Default for McpServer {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: String::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

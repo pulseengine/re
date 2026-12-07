@@ -132,7 +132,7 @@ async fn copilot_full_round_trip_offline() {
         .read_line(&mut line)
         .unwrap();
     assert!(line.starts_with("READY "), "fake server did not announce: {line:?}");
-    let port: u16 = line.trim().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let port: u16 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
     let base = format!("http://127.0.0.1:{port}");
 
     // 1. Device-flow login against the fake github.com (first poll → pending, second → token).

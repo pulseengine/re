@@ -1,17 +1,8 @@
 //! re — a fast character-based IDE for local LLMs (llmster / LM Studio).
 
-mod agent;
-mod config;
-mod copilot;
-mod diff;
-mod llmster;
-mod lsp;
-mod mcp;
-mod openai;
-mod project_notes;
-mod session;
-mod tools;
-mod tui;
+// The binary links the `re` library rather than recompiling the same modules: one
+// source of truth, faster builds, and integration tests exercise exactly this code.
+use re::{config, copilot, llmster, session, tui};
 
 use std::path::PathBuf;
 
@@ -154,15 +145,12 @@ async fn probe(config_override: Option<PathBuf>) -> Result<()> {
                 };
                 println!("{mark} {}{}{}", m.display_name, ctx, extra);
             }
-            match client.resolve_model(&cfg.model.name).await? {
-                (id, info) => {
-                    let ctx = info
-                        .and_then(|i| i.context_length)
-                        .map(|c| format!("  ctx={c}"))
-                        .unwrap_or_default();
-                    println!("\nactive model: {}{}", id, ctx);
-                }
-            }
+            let (id, info) = client.resolve_model(&cfg.model.name).await?;
+            let ctx = info
+                .and_then(|i| i.context_length)
+                .map(|c| format!("  ctx={c}"))
+                .unwrap_or_default();
+            println!("\nactive model: {}{}", id, ctx);
         }
         Err(e) => {
             eprintln!("cannot reach server: {e:#}");
@@ -355,10 +343,10 @@ async fn auth_cli(cmd: AuthCmd) -> Result<()> {
 
 /// `re sessions` — list the sessions for this directory, or delete one with `--rm <id>`.
 fn sessions_cli(rm: Option<String>) -> Result<()> {
-    let cwd = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .to_string_lossy()
-        .to_string();
+    // Propagate the failure: silently falling back to "." would key sessions under a
+    // bogus directory and mix unrelated projects together.
+    let cwd = std::env::current_dir().context("cannot determine the current directory")?;
+    let cwd = cwd.to_string_lossy().to_string();
     match session::Store::open() {
         None => println!("no sessions (cannot determine the state directory)"),
         Some(store) => {
@@ -440,11 +428,12 @@ fn open_log(path: PathBuf) -> LogWriter {
         Ok(f) => f,
         Err(e) => {
             eprintln!("re: cannot open log file {}: {e}", path.display());
+            let fallback = std::env::temp_dir().join("re.log");
             std::fs::OpenOptions::new()
-                .write(true)
+                .append(true)
                 .create(true)
-                .open("/tmp/re.log")
-                .expect("opening /tmp/re.log")
+                .open(&fallback)
+                .unwrap_or_else(|_| panic!("opening {}", fallback.display()))
         }
     };
     LogWriter {

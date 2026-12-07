@@ -93,7 +93,7 @@ impl ServerClient {
         }
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(
+    async fn get_json(
         &self,
         path: &str,
     ) -> Result<reqwest::Response> {
@@ -123,7 +123,7 @@ impl ServerClient {
     /// All LLMs the server knows about. Prefers the native API (has load state),
     /// falls back to OpenAI `/v1/models`.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        match self.get_json::<NativeList>("/api/v1/models").await {
+        match self.get_json("/api/v1/models").await {
             Ok(resp) => {
                 let parsed: NativeList = resp.json().await.context("parsing /api/v1/models")?;
                 Ok(parsed
@@ -145,7 +145,7 @@ impl ServerClient {
             }
             Err(e) => {
                 tracing::debug!("native /api/v1/models failed ({e}); trying /v1/models");
-                let resp = self.get_json::<OaiList>("/v1/models").await?;
+                let resp = self.get_json("/v1/models").await?;
                 let parsed: OaiList = resp.json().await.context("parsing /v1/models")?;
                 Ok(parsed
                     .data
@@ -178,11 +178,7 @@ impl ServerClient {
         }
         // auto: loaded instance first, else the first listed model
         let pick = models.iter().find(|m| m.loaded).cloned().or_else(|| {
-            if let Some(first) = models.first() {
-                Some(first.clone())
-            } else {
-                None
-            }
+            models.first().cloned()
         });
         match pick {
             Some(m) => {

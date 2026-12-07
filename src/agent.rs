@@ -118,7 +118,7 @@ impl Agent {
 
     /// Replace the client in place (e.g. after re-resolving the Copilot connection).
     pub fn set_llm(&self, llm: LlmClient) {
-        *self.llm.lock().unwrap_or_else(|e| e.into_inner()) = llm;
+        *crate::lock_unpoisoned(&self.llm) = llm;
     }
 
     /// Run one user turn. Takes ownership of `history` (full conversation; system prompt
@@ -159,7 +159,7 @@ impl Agent {
             // only counted streamed deltas and badly under-reported agentic turns.
             let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(&request_messages)));
 
-            let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let llm = crate::lock_unpoisoned(&self.llm).clone();
             let mut src = match llm
                 .chat_stream(
                     &cfg.model,
@@ -218,16 +218,13 @@ impl Agent {
                 gen_tokens += turn.usage.map_or(delta_count, |(_, c)| c);
             }
 
-            match stream_err {
-                Some(err) => {
-                    self.abort(&mut history, start_len);
-                    let _ = tx.send(AgentEvent::Note(
-                        NoteKind::Error,
-                        format!("stream failed: {err}"),
-                    ));
-                    return Ok((history, last_usage, None));
-                }
-                None => {}
+            if let Some(err) = stream_err {
+                self.abort(&mut history, start_len);
+                let _ = tx.send(AgentEvent::Note(
+                    NoteKind::Error,
+                    format!("stream failed: {err}"),
+                ));
+                return Ok((history, last_usage, None));
             }
 
             if cancel.load(Ordering::Relaxed) {
@@ -235,7 +232,7 @@ impl Agent {
                 // model can finish what it started; in-flight tool-call fragments are
                 // dropped (their JSON may be incomplete).
                 if !turn.content.is_empty() || !turn.reasoning.is_empty() {
-                    history.push(assistant_msg(&turn, false));
+                    history.push(assistant_msg(&turn));
                 }
                 let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                 return Ok((history, last_usage, None));
@@ -248,17 +245,7 @@ impl Agent {
                 // Record the assistant message with its tool calls; reasoning is attached
                 // and carried forward for the next step (DeepSeek requires it back). Only
                 // named calls are echoed — placeholder parts would break strict servers.
-                // Assign synthetic ids first (mutable), then echo: assistant_msg_named takes
-                // the filtered list by value-clone to avoid overlapping borrows.
-                let calls_json: Vec<Value> = {
-                    let calls = turn.real_tool_calls();
-                    calls.iter().map(|t| json!({
-                        "id": t.id,
-                        "type": "function",
-                        "function": { "name": t.name, "arguments": t.arguments }
-                    })).collect()
-                };
-                history.push(assistant_msg_with_calls(&turn, &calls_json));
+                history.push(assistant_msg_with_calls(&turn));
 
                 let calls_owned: Vec<(String, String, String)> = turn
                     .real_tool_calls()
@@ -316,7 +303,7 @@ impl Agent {
             }
 
             // ---- final text ----------------------------------------------------
-            history.push(assistant_msg(&turn, false));
+            history.push(assistant_msg(&turn));
             let timing = (decode_ns > 0 && gen_tokens > 0)
                 .then(|| (gen_tokens, decode_ns as f64 / 1e9));
             return Ok((history, last_usage, timing));
@@ -386,7 +373,7 @@ impl Agent {
         ];
 
         let cancel = Arc::new(AtomicBool::new(false)); // compaction is short; not cancellable via Esc
-        let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let llm = crate::lock_unpoisoned(&self.llm).clone();
         let mut src = llm.chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None).await?;
         let mut turn = AssistantTurn::default();
         loop {
@@ -475,8 +462,12 @@ pub fn render_history_for_summary(history: &[Value]) -> String {
         }
     }
     if out.chars().count() > SUMMARY_INPUT_CAP {
-        // Keep the most recent content (the oldest is the least relevant).
-        let start = out.len().saturating_sub(SUMMARY_INPUT_CAP);
+        // Keep the most recent content (the oldest is the least relevant). Walk backward
+        // by chars so the slice never lands mid-UTF-8-sequence.
+        let start = match out.char_indices().rev().nth(SUMMARY_INPUT_CAP - 1) {
+            Some((i, _)) => i,
+            None => 0,
+        };
         out = format!("...(earlier context truncated)...\n{}", &out[start..]);
     }
     out
@@ -509,21 +500,11 @@ pub fn estimate_history_tokens(history: &[Value]) -> u64 {
     chars as u64 / 4 + history.len() as u64
 }
 
-/// Build an assistant history entry, attaching `reasoning_content` when the model streamed
-/// reasoning (required back by DeepSeek-style servers on tool-carrying requests; harmless —
-/// ignored — for others). `with_tools` adds the accumulated tool calls.
-fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
-    if with_tools {
-        let calls_json: Vec<Value> = {
-            let calls = turn.real_tool_calls();
-            calls.iter().map(|t| json!({
-                "id": t.id,
-                "type": "function",
-                "function": { "name": t.name, "arguments": t.arguments }
-            })).collect()
-        };
-        return assistant_msg_with_calls(turn, &calls_json);
-    }
+/// Build an assistant history entry (no tool calls), attaching `reasoning_content` when
+/// the model streamed reasoning (required back by DeepSeek-style servers on
+/// tool-carrying requests; harmless — ignored — for others). Tool-carrying turns use
+/// [`assistant_msg_with_calls`] instead.
+fn assistant_msg(turn: &AssistantTurn) -> Value {
     let mut msg = json!({
         "role": "assistant",
         "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
@@ -534,26 +515,39 @@ fn assistant_msg(turn: &AssistantTurn, with_tools: bool) -> Value {
     msg
 }
 
-/// Assistant entry carrying pre-built tool-call JSON (see the caller for filtering and
-/// synthetic-id assignment — keeping this fn borrow-free avoids overlapping &mut/& borrows).
-fn assistant_msg_with_calls(turn: &AssistantTurn, calls_json: &[Value]) -> Value {
-    let mut msg = json!({
-        "role": "assistant",
-        "content": if turn.content.is_empty() { Value::Null } else { Value::String(turn.content.clone()) },
-    });
-    if !turn.reasoning.is_empty() {
-        msg["reasoning_content"] = json!(turn.reasoning);
-    }
-    msg["tool_calls"] = Value::Array(calls_json.to_vec());
+/// Assistant entry carrying the accumulated (named, id-assigned) tool calls plus any
+/// streamed reasoning — see `assistant_msg` for the reasoning note.
+fn assistant_msg_with_calls(turn: &AssistantTurn) -> Value {
+    let calls_json: Vec<Value> = turn
+        .real_tool_calls()
+        .iter()
+        .map(|t| json!({
+            "id": t.id,
+            "type": "function",
+            "function": { "name": t.name, "arguments": t.arguments }
+        }))
+        .collect();
+    let mut msg = assistant_msg(turn);
+    msg["tool_calls"] = Value::Array(calls_json);
     msg
 }
 
 /// Most of a tool's output the UI keeps for display (the model still sees all of it).
 const OUTPUT_KEEP_CHARS: usize = 8_000;
 
-/// `s` cut to `OUTPUT_KEEP_CHARS` on a char boundary.
+/// Marker appended when [`cap_output`] actually cut something, so the UI never shows a
+/// silently-truncated blob that looks like complete output.
+const TRUNCATION_MARKER: &str = "\n… [output truncated]";
+
+/// `s` cut to `OUTPUT_KEEP_CHARS` on a char boundary; a truncation marker is appended
+/// when content was actually dropped.
 pub(crate) fn cap_output(s: &str) -> String {
-    s.chars().take(OUTPUT_KEEP_CHARS).collect()
+    if s.chars().count() <= OUTPUT_KEEP_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(OUTPUT_KEEP_CHARS).collect();
+    out.push_str(TRUNCATION_MARKER);
+    out
 }
 
 /// First line of a tool output, capped — used for transcript summaries and for
@@ -691,7 +685,13 @@ mod tests {
     fn cap_output_keeps_a_bounded_prefix_on_char_boundaries() {
         assert_eq!(cap_output("short"), "short");
         let long = "é".repeat(OUTPUT_KEEP_CHARS + 50);
-        assert_eq!(cap_output(&long).chars().count(), OUTPUT_KEEP_CHARS);
+        let capped = cap_output(&long);
+        // prefix preserved on a char boundary, plus the truncation marker
+        assert_eq!(
+            capped.chars().count(),
+            OUTPUT_KEEP_CHARS + TRUNCATION_MARKER.chars().count()
+        );
+        assert!(capped.ends_with(TRUNCATION_MARKER));
     }
 
     #[test]

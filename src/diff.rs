@@ -39,11 +39,7 @@ fn lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    let t = if text.ends_with('\n') {
-        &text[..text.len() - 1]
-    } else {
-        text
-    };
+    let t = text.strip_suffix('\n').unwrap_or(text);
     t.split('\n').map(str::to_string).collect()
 }
 
