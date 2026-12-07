@@ -249,7 +249,13 @@ impl EventSource {
             let chunk = tokio::select! {
                 r = self.body.next() => match r {
                     Some(Ok(b)) => b,
-                    Some(Err(e)) => return Err(anyhow!("stream error: {e}")),
+                    // Keep the error as the source, not flattened to its Display text: reqwest's
+                    // own message is only "error decoding response body", and the cause (a reset,
+                    // a truncated chunk, a TLS close) is in the chain that `{:#}` prints.
+                    Some(Err(e)) => {
+                        tracing::warn!("chat stream failed: {:?}", e);
+                        return Err(anyhow::Error::new(e).context("stream error"));
+                    }
                     None => {
                         // body finished (server may omit [DONE]) — drain pending first
                         self.done = true;
@@ -898,5 +904,48 @@ mod tests {
         let (base, _, token, _) = plain.route_for("gpt-4o");
         assert_eq!(base, "http://local.test:1234");
         assert_eq!(token, None);
+    }
+
+    /// A server that cuts the connection in the middle of a chunked answer. The user-visible
+    /// error must carry the cause, not only reqwest's "error decoding response body".
+    #[tokio::test]
+    async fn a_connection_cut_mid_stream_reports_its_cause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // headers, one complete SSE chunk, then a chunk that promises 100 bytes and stops
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let first = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes()).await;
+            let _ = sock.write_all(b"64\r\ndata: {\"cho").await;
+            let _ = sock.shutdown().await; // close with the chunk unfinished
+        });
+        let client = LlmClient::new(&format!("http://{addr}"), "");
+        let params = SamplingParams { temperature: 0.2, top_p: 0.9, top_k: None, max_tokens: None };
+        let mut src = client
+            .chat_stream("m", &[json!({"role":"user","content":"x"})], &[], &params, None)
+            .await
+            .expect("chat_stream");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut err = None;
+        loop {
+            match src.next_event(&cancel).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(format!("{e:#}"));
+                    break;
+                }
+            }
+        }
+        let err = err.expect("a cut connection must surface as an error");
+        println!("USER SEES: stream failed: {err}");
+        assert!(err.starts_with("stream error"), "{err}");
+        assert!(err.matches(": ").count() >= 2, "the cause is in the chain, not only the wrapper: {err}");
     }
 }
