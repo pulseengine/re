@@ -209,26 +209,8 @@ for the extension takes over, and the sidebar shows `name: failed to start — r
 retried until `re` restarts. `css`/`html` servers come from `npm i -g vscode-langservers-extracted`. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
-To install npm-based servers without `sudo`, first create a user-level global directory and
-point npm at it:
-
-```
-mkdir -p ~/.npm-global
-npm config set prefix '~/.npm-global'
-```
-
-Add the directory to your `$PATH` in `~/.bashrc` and reload it with `source`:
-
-```
-echo 'export PATH=~/.npm-global/bin:$PATH' >> ~/.bashrc
-source ~/.bashrc
-```
-
-Then install the server:
-
-```
-npm i -g vscode-langservers-extracted
-```
+For npm-based servers without `sudo`, see [Installing language servers without
+sudo](#installing-language-servers-without-sudo) below.
 
 After a successful `write` or `edit`, `re` waits up to 3 seconds for the server's answer about
 that file (it stops waiting as soon as the answer arrives) and adds the **errors** to the tool
@@ -262,10 +244,19 @@ With several languages active, each server gets its own row with independent cou
 ### Installing language servers without sudo
 
 All of the commands below install into directories you own — no root required. Put them on
-`$PATH` by adding one line to `~/.bashrc` (or your shell's equivalent):
+`$PATH` by adding one line to `~/.bashrc` (or your shell's equivalent), then reloading it with
+`source`:
 
 ```sh
-export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"
+echo 'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/go/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+For npm-based servers, first create a user-level global directory and point npm at it (once):
+
+```sh
+mkdir -p ~/.npm-global
+npm config set prefix '~/.npm-global'
 ```
 
 **Rust — rust-analyzer** (ships with rustup; no separate download):
@@ -280,9 +271,15 @@ it; `re` detects a failed start and shows it in the sidebar.
 **Python — pyright (or pylsp):**
 
 ```sh
-npm i -g pyright            # installs pyright-langserver into npm's global bin (~/.npm-global/bin)
+npm i -g pyright            # installs pyright-langserver into ~/.npm-global/bin (see prefix setup above)
 # or, without node:
 pip install --user 'python-lsp-server'   # gives you pylsp
+```
+
+**CSS / HTML — vscode-langservers-extracted:**
+
+```sh
+npm i -g vscode-langservers-extracted
 ```
 
 **Go — gopls** (needs the Go toolchain; any recent version works):
