@@ -234,6 +234,10 @@ Sidebar icons in the **LSP** section:
 
 ![LSP section in the sidebar](assets/lsp-sidebar.png)
 
+With several languages active, each server gets its own row with independent counts:
+
+![Multiple language servers running side by side](assets/lsp-servers.png)
+
 ### Installing language servers without sudo
 
 All of the commands below install into directories you own — no root required. Put them on
