@@ -177,6 +177,7 @@ status dot (`●` ok / `○` down) and a `⚠N` count of reported problems. Buil
 | `.py`, `.pyi` | `pyright-langserver --stdio` (falls back to `pylsp`) |
 | `.ts` `.tsx` `.js` `.jsx` `.mjs` `.cjs` | `tsc --lsp --stdio` (TypeScript 7's native server), else `typescript-language-server --stdio` |
 | `.go` | `gopls` |
+| `.java` | `jdtls` (Eclipse JDT LS; needs a JDK 17+ on `$PATH`) |
 | `.css` `.scss` `.less` | `vscode-css-language-server --stdio` |
 | `.html` `.htm` | `vscode-html-language-server --stdio` |
 
@@ -232,6 +233,74 @@ Sidebar icons in the **LSP** section:
 | `⚠ py: install pyright-langserver/pylsp` | a built-in server matches `.py`, but none of its candidate binaries are on `$PATH`; install one (or set `[lsp.commands.py]`) to enable diagnostics |
 
 ![LSP section in the sidebar](assets/lsp-sidebar.png)
+
+### Installing language servers without sudo
+
+All of the commands below install into directories you own — no root required. Put them on
+`$PATH` by adding one line to `~/.bashrc` (or your shell's equivalent):
+
+```sh
+export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"
+```
+
+**Rust — rust-analyzer** (ships with rustup; no separate download):
+
+```sh
+rustup component add rust-analyzer
+```
+
+If `rust-analyzer` is a rustup stub that exits immediately, the component install above fixes
+it; `re` detects a failed start and shows it in the sidebar.
+
+**Python — pyright (or pylsp):**
+
+```sh
+npm i -g pyright            # installs pyright-langserver into npm's global bin (~/.npm-global/bin)
+# or, without node:
+pip install --user 'python-lsp-server'   # gives you pylsp
+```
+
+**Go — gopls** (needs the Go toolchain; any recent version works):
+
+```sh
+go install golang.org/x/tools/gopls@latest   # lands in ~/go/bin/gopls
+```
+
+If Go itself is not installed system-wide, download the tarball and extract it to your home:
+
+```sh
+curl -LO https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz
+mkdir -p ~/.local
+tar -C ~/.local -xzf go1.27.4.linux-amd64.tar.gz   # → ~/.local/go/bin/go
+rm go1.27.4.linux-amd64.tar.gz
+```
+
+**Java — jdtls** (Eclipse JDT LS; needs a JDK 17+ on `$PATH`):
+
+```sh
+# Debian/Ubuntu without sudo: download the .deb and unpack it locally, or use sdkman
+sdk install java          # any 17+ JDK, installs under ~/.sdkman
+sdk install jdtls 2>/dev/null || \
+  curl -sL https://download.eclipse.org/jdtls/milestones/ \
+    | grep -o 'jdtls-[^"]*\.tar\.gz' | head -1   # pick the latest, then:
+# extract to ~/.local and symlink jdtls into ~/.local/bin
+```
+
+Simplest portable route for Java: grab a JDK tarball (e.g. [Adoptium](https://adoptium.net/))
+into `~/.local/jdk`, add it to `$PATH`, then install `jdtls` from your distro's package or the
+Eclipse milestone tarballs into `~/.local/bin`.
+
+**TypeScript / CSS / HTML** (npm-based, installs wherever npm's global bin points):
+
+```sh
+npm i -g typescript typescript-language-server vscode-langservers-extracted
+# → tsc, typescript-language-server, vscode-css-language-server, vscode-html-language-server
+```
+
+After installing, restart `re` so it sees the new `$PATH`; the sidebar hint (`⚠ py: install …`)
+disappears once a candidate binary resolves. Any server can also be pointed at a custom
+location per extension via `[lsp.commands.<ext>]` in the config — useful when a binary lives
+somewhere unusual (e.g. `command = "/home/you/.local/bin/jdtls"`).
 
 ## GitHub Copilot (provider, incl. GHE)
 

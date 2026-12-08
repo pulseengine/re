@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
+
+### Fixed
+
+- Language-server refresh after `bash` edits now covers every built-in extension: `.go`, `.java`, `.css`, `.scss`, `.less`, `.html`, `.htm`, `.mjs`, `.cjs` were missing from the mtime watch list, so servers never saw files changed via `sed`/code generators.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
