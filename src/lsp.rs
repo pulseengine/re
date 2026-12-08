@@ -252,16 +252,41 @@ async fn store_diags(inner: &Inner, uri: &str, items: Vec<Diag>) {
         let entry = diags.entry(uri.to_string()).or_default();
         entry.items = items;
         entry.generation += 1;
-        // Recompute the per-severity totals from scratch: file counts are small and this
-        // keeps the map exact (no drift when a publish replaces an older one).
-        let mut by_sev: std::collections::BTreeMap<u64, usize> = Default::default();
-        for p in diags.values() {
-            for d in &p.items {
-                *by_sev.entry(d.severity).or_default() += 1;
-            }
-        }
-        *crate::lock_unpoisoned(&inner.diags_by_sev) = by_sev;
+        recount_diags(inner, &diags);
     }
+    wake_diag_listeners(inner);
+}
+
+/// Drop everything stored for `uri` (the file was deleted) so its problems stop counting in
+/// the sidebar. Returns whether anything was removed.
+async fn forget_diags(inner: &Inner, uri: &str) -> bool {
+    let removed = {
+        let mut diags = inner.diags.lock().await;
+        let removed = diags.remove(uri).is_some();
+        if removed {
+            recount_diags(inner, &diags);
+        }
+        removed
+    };
+    if removed {
+        wake_diag_listeners(inner);
+    }
+    removed
+}
+
+/// Recompute the per-severity totals from scratch: file counts are small and this keeps the
+/// map exact (no drift when a publish replaces an older one or a file disappears).
+fn recount_diags(inner: &Inner, diags: &HashMap<String, Published>) {
+    let mut by_sev: std::collections::BTreeMap<u64, usize> = Default::default();
+    for p in diags.values() {
+        for d in &p.items {
+            *by_sev.entry(d.severity).or_default() += 1;
+        }
+    }
+    *crate::lock_unpoisoned(&inner.diags_by_sev) = by_sev;
+}
+
+fn wake_diag_listeners(inner: &Inner) {
     inner.diags_changed.notify_waiters();
     if let Ok(subs) = inner.ui_subs.lock() {
         for tx in subs.iter() {
@@ -478,6 +503,23 @@ impl LspClient {
         Ok(())
     }
 
+    /// The file was deleted from disk: close it in the server (when it was open), tell the
+    /// server it is gone, and forget its diagnostics so the sidebar counts stop including it.
+    pub async fn file_deleted(&self, path: &Path) {
+        let uri = path_to_uri(path);
+        let was_open = self.opened.lock().await.remove(&uri);
+        self.versions.lock().await.remove(&uri);
+        if was_open {
+            self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+            // type 3 = Deleted
+            self.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({ "changes": [{ "uri": uri, "type": 3 }] }),
+            );
+        }
+        forget_diags(&self.inner, &uri).await;
+    }
+
     /// Whether the server wants `didSave` (its `textDocumentSync.save` is `true` or an object),
     /// and if so whether it wants the text with it. `None` when it did not ask for saves.
     async fn save_support(&self) -> Option<bool> {
@@ -618,6 +660,15 @@ impl LspManager {
             if let Err(e) = client.sync_file(path).await {
                 tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
             }
+        }
+    }
+
+    /// `path` no longer exists on disk. Tells every running server that had it open; never
+    /// starts one. No-op when none knows the file.
+    pub async fn file_deleted(&self, path: &Path) {
+        let clients: Vec<Arc<LspClient>> = self.clients.lock().await.values().cloned().collect();
+        for c in clients {
+            c.file_deleted(path).await;
         }
     }
 

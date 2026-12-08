@@ -204,6 +204,12 @@ impl Registry {
             .into_iter()
             .filter(|(p, m)| before.get(p) != Some(m)) // new or changed file
             .collect();
+        // Files the command removed: in the pre-run snapshot, absent from the current one.
+        // Only a path that is really gone counts (the scan is bounded and skips some trees).
+        let deleted: Vec<_> = before.keys().filter(|p| !p.exists()).cloned().collect();
+        for path in deleted.iter().take(MAX_NOTIFY) {
+            mgr.file_deleted(path).await;
+        }
         if changed.is_empty() {
             return;
         }
@@ -223,6 +229,7 @@ impl Registry {
         let Ok(path_str) = arg_str(args, "path") else { return out };
         let path = resolve(&self.root, path_str);
         if !path.exists() {
+            mgr.file_deleted(&path).await; // drop any stale diagnostics for a vanished file
             return out; // write failed or file was deleted — nothing to sync
         }
         if !out.ok {
@@ -1488,6 +1495,122 @@ while True:
             }
         }
         panic!("bash-edited file never reached the language server");
+    }
+
+    #[tokio::test]
+    async fn deleted_files_clear_language_server_diagnostics() {
+        // Regression for the sed/edit-outside-tools gap: a bash command that rewrites a .rs
+        // file must notify the LSP manager even though no write/edit tool ran. Uses the same
+        // fake python server as tests/test_lsp.rs (pushes one diagnostic per didOpen).
+        let py = std::env::var_os("PATH")
+            .and_then(|paths| {
+                ["python3", "python"]
+                    .iter()
+                    .flat_map(|name| std::env::split_paths(&paths).map(move |d| d.join(name)))
+                    .find(|p| p.is_file())
+            });
+        let Some(py) = py else {
+            eprintln!("skipping deleted_files_clear_language_server_diagnostics: no python3");
+            return;
+        };
+
+        let dir = std::env::temp_dir().join("re-test-delete-lsp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Fake server: answers initialize, pushes one diagnostic per didOpen. The frame
+        // separators are built from chr() so no escape sequences can be mangled by tooling.
+        let script = dir.join("fake_ls.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+CRLF = bytes([13, 10])
+
+def read_msg():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line.strip() == b"":
+            break
+        k, _, v = line.decode().partition(":")
+        h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+
+def send(m):
+    b = json.dumps(m).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + CRLF + CRLF + b)
+    sys.stdout.buffer.flush()
+
+while True:
+    m = read_msg()
+    if m is None:
+        break
+    if m.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {}}})
+    elif m.get("method") == "textDocument/didOpen":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+              "params": {"uri": uri, "diagnostics": [{"message": "x", "severity": 1,
+                "range": {"start": {"line": 0, "character": 0},
+                          "end": {"line": 0, "character": 1}}}]}})
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#,
+        )
+        .unwrap();
+
+        let mut cmds = std::collections::BTreeMap::new();
+        cmds.insert(
+            "rs".to_string(),
+            crate::config::LspServerCmd {
+                command: py.to_str().unwrap().to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+            },
+        );
+        let cfg = crate::config::LspConfig { enabled: true, commands: cmds };
+        let mgr = std::sync::Arc::new(crate::lsp::LspManager::new(cfg, dir.clone()));
+
+        // Registry wired to the manager (same construction the TUI uses).
+        let mut reg = crate::tools::Registry::new(dir.clone(), &[]);
+        reg.set_lsp(Some(mgr.clone()));
+
+        // First touch via write tool: starts the server and gives it a document to track.
+        let f = dir.join("sample.rs");
+        let w = reg
+            .run(
+                "write",
+                &serde_json::json!({ "path": f.to_str().unwrap(), "content": "fn main() {}
+" }),
+            )
+            .await;
+        assert!(w.ok, "write tool failed: {}", w.output);
+
+        // Wait for the fake server to come up and publish its first diagnostic.
+        let mut started = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if mgr.status().await.iter().any(|(_n, alive, e, _w)| *alive && (*e + _w) >= 1) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "fake server never reported after write tool: {:?}", mgr.status().await);
+
+        // Delete the file via bash: its diagnostics must leave the sidebar counts.
+        let out = reg
+            .run("bash", &serde_json::json!({ "command": format!("rm {}", f.display()) }))
+            .await;
+        assert!(out.ok, "bash call failed: {}", out.output);
+        for _ in 0..50 {
+            let st = mgr.status().await;
+            if st.iter().all(|(_n, alive, e, w)| *alive && *e + *w == 0) && !st.is_empty() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("deleted file still counted: {:?}", mgr.status().await);
     }
 
     /// The mtime walk is synchronous file I/O. On the current-thread runtime it must run on the
