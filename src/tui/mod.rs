@@ -1727,12 +1727,16 @@ async fn reconnect_copilot(app: &mut App) {
     refresh_quota(app, false);
 }
 
-/// Billing settles some time after a turn ends, so the fetch right after it can still show
-/// the old figure. Follow-up fetches (delays after the turn) pick the settled value up.
-const QUOTA_FOLLOW_UPS: [std::time::Duration; 3] = [
+/// GitHub's usage API lags the reply by minutes (measured on a token-billing GHE tenant: still
+/// stale at 40 s, current about 2 min later), so the fetch right after a turn shows the old
+/// figure. Follow-up fetches, as delays after the previous one, pick the settled value up.
+/// The schedule is a first estimate — revisit once more lag measurements exist.
+const QUOTA_FOLLOW_UPS: [std::time::Duration; 5] = [
     std::time::Duration::from_secs(5),
     std::time::Duration::from_secs(15),
     std::time::Duration::from_secs(40),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(120),
 ];
 
 /// Stop following up once the figure moved off its pre-turn value and two fetches in a row

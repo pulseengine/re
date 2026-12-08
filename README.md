@@ -305,12 +305,14 @@ error from 95 %, dimmed when the last refresh failed (the previous figure stays)
 
 **When it updates.** There is no idle polling. It refreshes at startup, after `/login` or
 logout, on `/usage:on`, and after every completed reply. Billing is settled by GitHub
-*after* a reply ends, so the fetch made right at the end can still show the old figure.
-`re` therefore fetches again **5 s, 15 s and 40 s after the reply**, and stops as soon as the
-figure has moved off its pre-reply value and two fetches in a row agree. Expect the bar to
-catch up with the web page within about 40 seconds of a reply, not instantly. A model that costs
-nothing on your plan never changes the number, so those replies use all three follow-ups. A new
-reply cancels the pending follow-ups of the previous one.
+*after* a reply ends, and the usage API can lag by **minutes** (on a token-billing GHE tenant it
+was still stale after 40 s and current about two minutes later), so the fetch made right at the
+end usually shows the old figure. `re` therefore fetches again about **5 s, 20 s, 1 min, 2 min
+and 4 min after the reply** (cumulative), and stops as soon as the figure has moved off its
+pre-reply value and two fetches in a row agree. Expect the bar to trail the web page by a few
+minutes after a reply; it cannot be faster than the API. A model that costs nothing on your
+plan never changes the number, so those replies use all five follow-ups. A new reply cancels
+the pending follow-ups of the previous one. This schedule is a first estimate and may be tuned.
 
 Hidden when you are not logged in to Copilot, when the plan reports no quota, or when the
 terminal is too narrow (it shrinks to `T.U: 7449/50000` first); unlimited plans show `T.U: ∞`.
