@@ -93,6 +93,14 @@ const BUILTINS: &[LangServer] = &[
         command: "vscode-html-language-server",
         args: &["--stdio"],
     },
+    // Eclipse JDT LS: the de-facto Java server. It is a launcher script (often `jdtls`) that
+    // needs a JDK on `$PATH`; when absent its start fails and the sidebar says why.
+    LangServer {
+        name: "jdtls",
+        extensions: &["java"],
+        command: "jdtls",
+        args: &[],
+    },
 ];
 
 /// The LSP `languageId` for a file extension. Servers key their behaviour on it: the
@@ -107,6 +115,8 @@ fn language_id(ext: &str) -> &str {
         "js" | "mjs" | "cjs" => "javascript",
         "jsx" => "javascriptreact",
         "htm" => "html",
+        "go" => "go",
+        "java" => "java",
         other => other,
     }
 }
