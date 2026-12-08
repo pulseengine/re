@@ -307,12 +307,15 @@ error from 95 %, dimmed when the last refresh failed (the previous figure stays)
 logout, on `/usage:on`, and after every completed reply. Billing is settled by GitHub
 *after* a reply ends, and the usage API can lag by **minutes** (on a token-billing GHE tenant it
 was still stale after 40 s and current about two minutes later), so the fetch made right at the
-end usually shows the old figure. `re` therefore fetches again about **5 s, 20 s, 1 min, 2 min
-and 4 min after the reply** (cumulative), and stops as soon as the figure has moved off its
-pre-reply value and two fetches in a row agree. Expect the bar to trail the web page by a few
-minutes after a reply; it cannot be faster than the API. A model that costs nothing on your
-plan never changes the number, so those replies use all five follow-ups. A new reply cancels
-the pending follow-ups of the previous one. This schedule is a first estimate and may be tuned.
+end usually shows the old figure. Measured on one such tenant (three single replies, API polled
+every 5 s) the figure moved **156 s, 310 s and 311 s** after the reply, which looks like a
+refresh cycle of about 5 minutes. `re` therefore fetches again about **5 s, 20 s and 1 min after
+the reply, then every minute up to 7 min**, and stops as soon as the figure has moved off its
+pre-reply value and two fetches in a row agree. Expect the bar to trail the web page by up to
+about five minutes after a reply; it cannot be faster than the API. A model that costs nothing
+on your plan never changes the number, so those replies use all nine follow-ups. A new reply
+cancels the pending follow-ups of the previous one. Only one tenant was measured, so the
+schedule may need tuning elsewhere.
 
 Hidden when you are not logged in to Copilot, when the plan reports no quota, or when the
 terminal is too narrow (it shrinks to `T.U: 7449/50000` first); unlimited plans show `T.U: ∞`.

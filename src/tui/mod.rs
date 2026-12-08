@@ -1727,16 +1727,22 @@ async fn reconnect_copilot(app: &mut App) {
     refresh_quota(app, false);
 }
 
-/// GitHub's usage API lags the reply by minutes (measured on a token-billing GHE tenant: still
-/// stale at 40 s, current about 2 min later), so the fetch right after a turn shows the old
-/// figure. Follow-up fetches, as delays after the previous one, pick the settled value up.
-/// The schedule is a first estimate — revisit once more lag measurements exist.
-const QUOTA_FOLLOW_UPS: [std::time::Duration; 5] = [
+/// GitHub's usage API lags the reply by minutes. Measured on a token-billing GHE tenant (three
+/// single replies, polled every 5 s): the figure moved 156 s, 310 s and 311 s after the reply —
+/// it looks like a refresh cycle of about 5 minutes. The fetch right after a turn therefore
+/// shows the old figure. Follow-up fetches, as delays after the previous one (cumulative 5 s,
+/// 20 s, 1 min, then every minute up to 7 min), pick the settled value up; the early stop in
+/// `quota_settled` ends them as soon as it has.
+const QUOTA_FOLLOW_UPS: [std::time::Duration; 9] = [
     std::time::Duration::from_secs(5),
     std::time::Duration::from_secs(15),
     std::time::Duration::from_secs(40),
     std::time::Duration::from_secs(60),
-    std::time::Duration::from_secs(120),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(60),
 ];
 
 /// Stop following up once the figure moved off its pre-turn value and two fetches in a row
