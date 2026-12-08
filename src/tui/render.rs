@@ -313,7 +313,7 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         let short: String = s.meta.id.chars().take(8).collect();
         spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
-    // Premium-request usage right after the session id: `142 [=====     ] 300`.
+    // Premium-request usage right after the session id: `T.U: 142 [=====     ] 300`.
     if app.usage_bar && app.copilot_ctx.is_some() {
         if let Some(q) = &app.quota {
             let used_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -347,22 +347,25 @@ fn usage_bar_cells(used: u64, limit: u64, bar_w: usize) -> String {
     (0..bar_w).map(|i| if i < filled { '=' } else { ' ' }).collect()
 }
 
-/// Title-bar usage text for `room` columns: `  142 [=====     ] 300` when it fits, the
-/// bare `  142/300` when only that fits, nothing otherwise. Unlimited plans show `∞`.
+/// Short label in front of the usage figure (T.U = total usage).
+const USAGE_LABEL: &str = "T.U:";
+
+/// Title-bar usage text for `room` columns: `  T.U: 142 [=====     ] 300` when it fits, the
+/// bare `  T.U: 142/300` when only that fits, nothing otherwise. Unlimited plans show `∞`.
 /// Returns `(text, fraction used)`. Pure — unit-tested.
 fn usage_text(q: &crate::copilot::Quota, room: usize) -> Option<(String, f64)> {
     if q.unlimited {
-        let t = "  premium ∞".to_string();
+        let t = format!("  {USAGE_LABEL} ∞");
         return (t.chars().count() <= room).then_some((t, 0.0));
     }
     let frac = q.used as f64 / q.limit as f64;
     let (u, l) = (q.used.to_string(), q.limit.to_string());
     let bar_w = 13;
-    let full = format!("  {u} [{}] {l}", usage_bar_cells(q.used, q.limit, bar_w));
+    let full = format!("  {USAGE_LABEL} {u} [{}] {l}", usage_bar_cells(q.used, q.limit, bar_w));
     if full.chars().count() <= room {
         return Some((full, frac));
     }
-    let short = format!("  {u}/{l}");
+    let short = format!("  {USAGE_LABEL} {u}/{l}");
     (short.chars().count() <= room).then_some((short, frac))
 }
 
@@ -2325,11 +2328,11 @@ mod tests {
     #[test]
     fn usage_text_adapts_to_the_room() {
         let q = crate::copilot::Quota { used: 142, limit: 300, unlimited: false };
-        assert_eq!(usage_text(&q, 40).unwrap().0, "  142 [======       ] 300");
-        assert_eq!(usage_text(&q, 12).unwrap().0, "  142/300");
-        assert!(usage_text(&q, 5).is_none(), "too narrow: nothing rather than a clipped bar");
+        assert_eq!(usage_text(&q, 40).unwrap().0, "  T.U: 142 [======       ] 300");
+        assert_eq!(usage_text(&q, 15).unwrap().0, "  T.U: 142/300");
+        assert!(usage_text(&q, 8).is_none(), "too narrow: nothing rather than a clipped bar");
         let u = crate::copilot::Quota { used: 0, limit: 0, unlimited: true };
-        assert_eq!(usage_text(&u, 40).unwrap().0, "  premium ∞");
+        assert_eq!(usage_text(&u, 40).unwrap().0, "  T.U: ∞");
     }
 
     #[test]
