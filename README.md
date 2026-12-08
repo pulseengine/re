@@ -243,20 +243,20 @@ With several languages active, each server gets its own row with independent cou
 
 ### Installing language servers without sudo
 
-All of the commands below install into directories you own — no root required. Put them on
-`$PATH` by adding one line to `~/.bashrc` (or your shell's equivalent), then reloading it with
-`source`:
-
-```sh
-echo 'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/go/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc
-```
-
-For npm-based servers, first create a user-level global directory and point npm at it (once):
+All of the commands below install into directories you own — no root required. For npm-based
+servers, first create a user-level global directory and point npm at it (once):
 
 ```sh
 mkdir -p ~/.npm-global
 npm config set prefix '~/.npm-global'
+```
+
+Then put the install directories on `$PATH` by adding one line to `~/.bashrc` (or your shell's
+equivalent), and reload it with `source`:
+
+```sh
+echo 'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/go/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
 ```
 
 **Rust — rust-analyzer** (ships with rustup; no separate download):
