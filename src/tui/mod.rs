@@ -1732,7 +1732,7 @@ async fn reconnect_copilot(app: &mut App) {
 /// it looks like a refresh cycle of about 5 minutes. The fetch right after a turn therefore
 /// shows the old figure. Follow-up fetches, as delays after the previous one (cumulative 5 s,
 /// 20 s, 1 min, then every minute up to 7 min), pick the settled value up; the early stop in
-/// `quota_settled` ends them as soon as it has.
+/// `quota_settled` ends them once it has, but never before `QUOTA_MIN_FOLLOW`.
 const QUOTA_FOLLOW_UPS: [std::time::Duration; 9] = [
     std::time::Duration::from_secs(5),
     std::time::Duration::from_secs(15),
@@ -1745,14 +1745,21 @@ const QUOTA_FOLLOW_UPS: [std::time::Duration; 9] = [
     std::time::Duration::from_secs(60),
 ];
 
-/// Stop following up once the figure moved off its pre-turn value and two fetches in a row
-/// agree (a free model never moves; that case just runs out the short list).
+/// The follow-ups may not stop early before this long after the reply: the API updates in
+/// steps about 5 minutes apart, and an earlier reply's step landing first would otherwise look
+/// like "settled" while this reply's credits are still to come.
+const QUOTA_MIN_FOLLOW: std::time::Duration = std::time::Duration::from_secs(330);
+
+/// Stop following up once at least `QUOTA_MIN_FOLLOW` has passed since the reply, the figure
+/// moved off its pre-turn value, and two fetches in a row agree (a free model never moves; that
+/// case just runs out the list).
 fn quota_settled(
     baseline: Option<copilot::Quota>,
     prev: Option<copilot::Quota>,
     cur: Option<copilot::Quota>,
+    since_reply: std::time::Duration,
 ) -> bool {
-    cur.is_some() && cur == prev && cur != baseline
+    since_reply >= QUOTA_MIN_FOLLOW && cur.is_some() && cur == prev && cur != baseline
 }
 
 /// Fetch usage in the background from the account's own host. With `follow_up` (after a turn)
@@ -1770,6 +1777,7 @@ fn refresh_quota(app: &mut App, follow_up: bool) {
         old.abort();
     }
     let baseline = app.quota;
+    let started = Instant::now();
     app.quota_task = Some(tokio::spawn(async move {
         let mut prev = copilot::fetch_quota(&token, &github_api).await;
         let _ = tx.send(AgentEvent::Quota(prev));
@@ -1780,7 +1788,7 @@ fn refresh_quota(app: &mut App, follow_up: bool) {
             tokio::time::sleep(delay).await;
             let cur = copilot::fetch_quota(&token, &github_api).await;
             let _ = tx.send(AgentEvent::Quota(cur));
-            if quota_settled(baseline, prev, cur) {
+            if quota_settled(baseline, prev, cur, started.elapsed()) {
                 return;
             }
             prev = cur;
@@ -3037,11 +3045,25 @@ mod tests {
     #[test]
     fn quota_follow_up_stops_once_the_figure_moved_and_settled() {
         let q = |used| Some(copilot::Quota { used, limit: 100, unlimited: false });
-        assert!(!quota_settled(q(10), q(10), q(10)), "unchanged since before the turn: keep going");
-        assert!(!quota_settled(q(10), q(10), q(12)), "still moving");
-        assert!(quota_settled(q(10), q(12), q(12)), "moved and two fetches agree");
-        assert!(!quota_settled(q(10), None, None), "failed fetches never count as settled");
-        assert!(quota_settled(None, q(5), q(5)), "first ever figure counts as a change");
+        let late = QUOTA_MIN_FOLLOW;
+        assert!(!quota_settled(q(10), q(10), q(10), late), "unchanged since before the turn: keep going");
+        assert!(!quota_settled(q(10), q(10), q(12), late), "still moving");
+        assert!(quota_settled(q(10), q(12), q(12), late), "moved and two fetches agree");
+        assert!(!quota_settled(q(10), None, None, late), "failed fetches never count as settled");
+        assert!(quota_settled(None, q(5), q(5), late), "first ever figure counts as a change");
+    }
+    #[test]
+    fn quota_follow_up_never_stops_before_the_minimum_window() {
+        let q = |used| Some(copilot::Quota { used, limit: 100, unlimited: false });
+        let early = QUOTA_MIN_FOLLOW - std::time::Duration::from_secs(1);
+        // An earlier reply's step landed (moved + agreeing) but this reply's may still be due.
+        assert!(!quota_settled(q(10), q(12), q(12), early), "too early to trust a settled figure");
+        assert!(quota_settled(q(10), q(12), q(12), QUOTA_MIN_FOLLOW), "the floor itself is enough");
+        // The window must outlast the measured ~5 min API step (156-311 s).
+        assert!(QUOTA_MIN_FOLLOW.as_secs() > 311);
+        // And the follow-up list must run past the window, or it could never settle in time.
+        let total: u64 = QUOTA_FOLLOW_UPS.iter().map(|d| d.as_secs()).sum();
+        assert!(total > QUOTA_MIN_FOLLOW.as_secs());
     }
     #[test]
     fn url_host_extracts_display_hosts() {

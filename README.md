@@ -310,8 +310,11 @@ was still stale after 40 s and current about two minutes later), so the fetch ma
 end usually shows the old figure. Measured on one such tenant (three single replies, API polled
 every 5 s) the figure moved **156 s, 310 s and 311 s** after the reply, which looks like a
 refresh cycle of about 5 minutes. `re` therefore fetches again about **5 s, 20 s and 1 min after
-the reply, then every minute up to 7 min**, and stops as soon as the figure has moved off its
-pre-reply value and two fetches in a row agree. Expect the bar to trail the web page by up to
+the reply, then every minute up to 7 min**, and stops once the figure has moved off its
+pre-reply value and two fetches in a row agree, but never before **5½ minutes** have passed
+since the reply. That floor is longer than the API's step, so when you send replies close
+together, an earlier reply's credits landing first cannot end the follow-ups before the latest
+reply's credits arrive. Expect the bar to trail the web page by up to
 about five minutes after a reply; it cannot be faster than the API. A model that costs nothing
 on your plan never changes the number, so those replies use all nine follow-ups. A new reply
 cancels the pending follow-ups of the previous one. Only one tenant was measured, so the
