@@ -1727,13 +1727,27 @@ async fn reconnect_copilot(app: &mut App) {
     refresh_quota(app, false);
 }
 
-/// GitHub counts a request a moment after it finishes, so the fetch right after a turn can
-/// still show the old figure; the follow-up fetch picks the settled value up.
-const QUOTA_FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(5);
+/// Billing settles some time after a turn ends, so the fetch right after it can still show
+/// the old figure. Follow-up fetches (delays after the turn) pick the settled value up.
+const QUOTA_FOLLOW_UPS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(40),
+];
 
-/// Fetch premium-request usage in the background from the account's own host. With
-/// `follow_up` (after a turn) it fetches again `QUOTA_FOLLOW_UP` later. A newer refresh aborts
-/// the previous task. No-op when the bar is off or nobody is logged in to Copilot.
+/// Stop following up once the figure moved off its pre-turn value and two fetches in a row
+/// agree (a free model never moves; that case just runs out the short list).
+fn quota_settled(
+    baseline: Option<copilot::Quota>,
+    prev: Option<copilot::Quota>,
+    cur: Option<copilot::Quota>,
+) -> bool {
+    cur.is_some() && cur == prev && cur != baseline
+}
+
+/// Fetch usage in the background from the account's own host. With `follow_up` (after a turn)
+/// it fetches again after each `QUOTA_FOLLOW_UPS` delay until the figure settles. A newer
+/// refresh aborts the previous task. No-op when the bar is off or nobody is logged in to Copilot.
 fn refresh_quota(app: &mut App, follow_up: bool) {
     if !app.usage_bar {
         return;
@@ -1745,11 +1759,21 @@ fn refresh_quota(app: &mut App, follow_up: bool) {
     if let Some(old) = app.quota_task.take() {
         old.abort();
     }
+    let baseline = app.quota;
     app.quota_task = Some(tokio::spawn(async move {
-        let _ = tx.send(AgentEvent::Quota(copilot::fetch_quota(&token, &github_api).await));
-        if follow_up {
-            tokio::time::sleep(QUOTA_FOLLOW_UP).await;
-            let _ = tx.send(AgentEvent::Quota(copilot::fetch_quota(&token, &github_api).await));
+        let mut prev = copilot::fetch_quota(&token, &github_api).await;
+        let _ = tx.send(AgentEvent::Quota(prev));
+        if !follow_up {
+            return;
+        }
+        for delay in QUOTA_FOLLOW_UPS {
+            tokio::time::sleep(delay).await;
+            let cur = copilot::fetch_quota(&token, &github_api).await;
+            let _ = tx.send(AgentEvent::Quota(cur));
+            if quota_settled(baseline, prev, cur) {
+                return;
+            }
+            prev = cur;
         }
     }));
 }
@@ -2999,6 +3023,15 @@ mod tests {
         assert_eq!(e.row, 0);
         e.move_down_folded(0);
         assert_eq!(e.row, 1);
+    }
+    #[test]
+    fn quota_follow_up_stops_once_the_figure_moved_and_settled() {
+        let q = |used| Some(copilot::Quota { used, limit: 100, unlimited: false });
+        assert!(!quota_settled(q(10), q(10), q(10)), "unchanged since before the turn: keep going");
+        assert!(!quota_settled(q(10), q(10), q(12)), "still moving");
+        assert!(quota_settled(q(10), q(12), q(12)), "moved and two fetches agree");
+        assert!(!quota_settled(q(10), None, None), "failed fetches never count as settled");
+        assert!(quota_settled(None, q(5), q(5)), "first ever figure counts as a change");
     }
     #[test]
     fn url_host_extracts_display_hosts() {

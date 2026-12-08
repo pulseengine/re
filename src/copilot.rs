@@ -628,12 +628,17 @@ pub fn parse_quota(json: &Value) -> Option<Quota> {
         return Some(Quota { used: 0, limit: 0, unlimited: true });
     }
     let limit = q.get("entitlement").and_then(Value::as_f64)?;
-    let remaining = q.get("remaining").and_then(Value::as_f64)?;
     if limit <= 0.0 {
         return None;
     }
+    // `credits_used` (token-based billing tenants) is the exact figure the billing page shows;
+    // otherwise derive it from `remaining`.
+    let used = match q.get("credits_used").and_then(Value::as_f64) {
+        Some(c) => c,
+        None => limit - q.get("remaining").and_then(Value::as_f64)?,
+    };
     Some(Quota {
-        used: (limit - remaining).max(0.0).round() as u64,
+        used: used.max(0.0).round() as u64,
         limit: limit.round() as u64,
         unlimited: false,
     })
@@ -771,6 +776,10 @@ mod tests {
         assert_eq!(parse_quota(&j).map(|q| q.used), Some(312));
         let j = json!({"quota_snapshots":{"premium_interactions":{"unlimited":true}}});
         assert!(parse_quota(&j).unwrap().unlimited);
+        // token-based billing: the exact credits_used wins over the derived figure
+        let j = json!({"quota_snapshots":{"premium_interactions":
+            {"entitlement":50000,"remaining":42551,"credits_used":7449,"quota_remaining":42551.3}}});
+        assert_eq!(parse_quota(&j), Some(Quota { used: 7449, limit: 50000, unlimited: false }));
         // no quota / zero entitlement / missing fields → nothing to show
         assert_eq!(parse_quota(&json!({})), None);
         assert_eq!(parse_quota(&json!({"quota_snapshots":{"premium_interactions":{"entitlement":0,"remaining":0}}})), None);
