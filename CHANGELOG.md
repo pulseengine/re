@@ -6,9 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
 ### Added
 
-- **Copilot usage bar**: the title line shows premium-request consumption after the session id, e.g. `T.U: 142 [=====     ] 300` (label, used, bar, limit). Read from `copilot_internal/user` on the host of the account that serves the models (github.com, GHE Server `/api/v3`, or `api.<tenant>.ghe.com`). Refreshed at start, after login and after each turn (again at about 5 s, 20 s, 1 min and then every minute up to 7 min after the reply, until the figure settles (never before 5½ min, so back-to-back replies are all captured) — the usage API lags by up to ~5 min); a failed refresh keeps the last figure dimmed. `/usage:on` and `/usage:off` toggle it; `[ui] usage_bar` (default `true`) sets the startup state.
+- **Copilot usage bar**: the title line shows your Copilot consumption right after the session id, e.g. `T.U: 7449 [======       ] 50000` (label, used, bar, limit). It is read from `copilot_internal/user` on the host of the account that serves your models (github.com, GHE Server `/api/v3`, or `api.<tenant>.ghe.com`). The figure is `credits_used` when the tenant reports it (token-based billing, the number the billing page shows), otherwise `entitlement - remaining`. It turns yellow from 80 % and red from 95 %, shows `∞` on unlimited plans, shrinks to `T.U: 7449/50000` on narrow terminals, and is hidden when you are not logged in to Copilot.
+- **Usage refresh follows GitHub's lag**: the usage API updates in steps about five minutes apart (measured 156 s, 310 s and 311 s after a reply). After each reply the bar refetches at about 5 s, 20 s and 1 min, then every minute up to 7 min, and stops once the figure has moved and two fetches agree, but never before 5½ min, so back-to-back replies are all captured. A failed refresh keeps the last figure, dimmed. There is no idle polling.
+- **`/usage:on` and `/usage:off`** show or hide the bar for the current run; `[ui] usage_bar` (default `true`) sets the startup state.
 
 ## [0.6.0] - 2026-12-13
 
@@ -48,6 +52,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 First tagged release. See the git history for the full development log leading
 up to this point.
 
-[Unreleased]: https://github.com/vkanta/re/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/vkanta/re/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/vkanta/re/releases/tag/v0.7.0
 [0.6.0]: https://github.com/vkanta/re/releases/tag/v0.6.0
 [0.5.0]: https://github.com/vkanta/re/releases/tag/v0.5.0
