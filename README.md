@@ -89,7 +89,7 @@ shows `ctx N%`), and the status bar drops its lowest-priority hints instead of c
 | `/login` | GitHub account manager: see every stored login (host, endpoint, token prefix, ● in use), log in to github.com or a GHE tenant from the menu (device flow runs in the background), log out (`d`, twice) |
 | `/history` `/models` `/sessions` `/settings` `/diff` `/thinking` `/quit` `/model-suggestions:on` `/model-suggestions:off` | the same actions as the ctrl keys, discoverable with `tab` |
 | ghost text | while you type a word, the likeliest rest of it (learned from your prompt history) shows dimmed after the caret; `tab` or `→` accepts it. `[ui] suggest = false` turns it off |
-| `/usage:on` · `/usage:off` | show or hide the Copilot premium-request usage bar after the session id in the title (`T.U: 142 [=====     ] 300`). Read from the logged-in account's own host (github.com or your GHE tenant); hidden when not logged in to Copilot or the plan reports no quota; `∞` for unlimited plans |
+| `/usage:on` · `/usage:off` | show or hide the Copilot usage bar after the session id in the title (see [Usage bar](#usage-bar-tu)) (`T.U: 142 [=====     ] 300`). Read from the logged-in account's own host (github.com or your GHE tenant); hidden when not logged in to Copilot or the plan reports no quota; `∞` for unlimited plans |
 | `/model-suggestions:on` · `/model-suggestions:off` | let the connected model continue your prompt (a few words, from the conversation) after a 0.5 s typing pause; it replaces the word ghost while it is shown, `tab`/`→` accepts. **Sends what you type and the last few messages to the model**, so it is off by default (`[ui] model_suggestions = true` starts it on); the switch lasts for this run. Not asked while a turn runs, on `/commands`, or while browsing history |
 | `↑` / `↓` | prompt history (saved in `~/.local/state/re/history.jsonl`, newest 500): `↑` on the first row recalls, `↓` walks forward and restores what you were typing |
 | `ctrl+r` · `/history` | search past prompts: type words (all must appear, any order, any case; hits are underlined), `↑`/`↓`/`ctrl+r` select, `enter` puts it in the input, `del` removes it from history, `esc` closes. Cleared drafts are not searchable |
@@ -287,6 +287,34 @@ enterprise_domain = ""       # GHE host, e.g. "git.corp.example.com" (blank = gi
 # api_endpoint = ""          # explicit endpoint override (skips discovery)
 # token = ""                 # explicit GitHub token (else auth file → gh CLI → $GITHUB_TOKEN)
 ```
+
+### Usage bar (T.U)
+
+The first line of the screen shows your Copilot consumption right after the session id:
+
+```
+re  gpt-5 [gh] (high)  s:1a2b3c4d  T.U: 7449 [======       ] 50000
+```
+
+`T.U:` is the amount used so far this billing period, a bar, and the plan's allowance.
+It is read from `{github}/copilot_internal/user` on the host of the account that serves your
+models (github.com, a GHE Server `/api/v3`, or `api.<tenant>.ghe.com`). The number is
+`credits_used` when your tenant reports it (token-based billing, the same figure the billing
+page shows), otherwise `entitlement - remaining` (premium requests). Colour: warning from 80 %,
+error from 95 %, dimmed when the last refresh failed (the previous figure stays).
+
+**When it updates.** There is no idle polling. It refreshes at startup, after `/login` or
+logout, on `/usage:on`, and after every completed reply. Billing is settled by GitHub
+*after* a reply ends, so the fetch made right at the end can still show the old figure.
+`re` therefore fetches again **5 s, 15 s and 40 s after the reply**, and stops as soon as the
+figure has moved off its pre-reply value and two fetches in a row agree. Expect the bar to
+catch up with the web page within about 40 seconds of a reply, not instantly. A model that costs
+nothing on your plan never changes the number, so those replies use all three follow-ups. A new
+reply cancels the pending follow-ups of the previous one.
+
+Hidden when you are not logged in to Copilot, when the plan reports no quota, or when the
+terminal is too narrow (it shrinks to `T.U: 7449/50000` first); unlimited plans show `T.U: ∞`.
+Switch it with `/usage:on` / `/usage:off` (this run) or `[ui] usage_bar = false` (startup).
 
 ## MCP servers
 
