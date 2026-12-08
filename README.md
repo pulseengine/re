@@ -302,6 +302,26 @@ disappears once a candidate binary resolves. Any server can also be pointed at a
 location per extension via `[lsp.commands.<ext>]` in the config — useful when a binary lives
 somewhere unusual (e.g. `command = "/home/you/.local/bin/jdtls"`).
 
+### Using a different server for a language
+
+`[lsp.commands.<ext>]` does not replace the built-ins, it **prepends** to them: your command is
+tried first and the built-in table stays as fallback. A config entry whose binary is missing or
+fails to start costs nothing — the next candidate takes over on the following edit (the failure
+is shown in the sidebar). For example, to run a Java server of your choice while keeping
+`jdtls` as backup:
+
+```toml
+[lsp.commands.java]
+command = "my-java-language-server"
+args = ["--stdio"]
+```
+
+This is also how you pin an exact binary instead of whatever `$PATH` resolves, or add servers
+for languages `re` has no built-in for (any stdio server works — the extension only needs to be
+in `[lsp.commands]`). Note that IntelliJ IDEA itself has no standalone LSP server to point at;
+its language support lives inside the IDE. For Java outside JetBrains tooling, `jdtls` (built
+in) is the practical option.
+
 ## GitHub Copilot (provider, incl. GHE)
 
 `re` can use **GitHub Copilot as its model provider** instead of a local server — including
