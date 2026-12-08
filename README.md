@@ -209,6 +209,27 @@ for the extension takes over, and the sidebar shows `name: failed to start — r
 retried until `re` restarts. `css`/`html` servers come from `npm i -g vscode-langservers-extracted`. v1 is
 diagnostics-only (no hover/definition yet); LSP failures are logged and never affect tool calls.
 
+To install npm-based servers without `sudo`, first create a user-level global directory and
+point npm at it:
+
+```
+mkdir -p ~/.npm-global
+npm config set prefix '~/.npm-global'
+```
+
+Add the directory to your `$PATH` in `~/.bashrc` and reload it with `source`:
+
+```
+echo 'export PATH=~/.npm-global/bin:$PATH' >> ~/.bashrc
+source ~/.bashrc
+```
+
+Then install the server:
+
+```
+npm i -g vscode-langservers-extracted
+```
+
 After a successful `write` or `edit`, `re` waits up to 3 seconds for the server's answer about
 that file (it stops waiting as soon as the answer arrives) and adds the **errors** to the tool
 result the model sees, one `path:line:col: message` per line, ten at most with the rest counted:
