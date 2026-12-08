@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Copilot usage bar**: the title line shows premium-request consumption after the session id, e.g. `142 [=====     ] 300` (used, bar, limit). Read from `copilot_internal/user` on the host of the account that serves the models (github.com, GHE Server `/api/v3`, or `api.<tenant>.ghe.com`). Refreshed at start, after login and after each turn (at most every 30 s); a failed refresh keeps the last figure dimmed. `/usage:on` and `/usage:off` toggle it; `[ui] usage_bar` (default `true`) sets the startup state.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

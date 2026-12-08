@@ -347,6 +347,8 @@ pub struct UiConfig {
     /// Ask the connected model to continue the prompt while you type (`/model-suggestions:on`).
     /// Sends the typed text and the last few messages to the model, so it is off by default.
     pub model_suggestions: bool,
+    /// Premium-request usage bar in the title (`/usage:on`, `/usage:off`). Needs a Copilot login.
+    pub usage_bar: bool,
 }
 
 impl Default for UiConfig {
@@ -356,6 +358,7 @@ impl Default for UiConfig {
             sidebar: true,
             suggest: true,
             model_suggestions: false,
+            usage_bar: true,
         }
     }
 }
@@ -534,6 +537,9 @@ url = "http://a:1"
         assert!(!c.ui.model_suggestions, "model suggestions are opt-in");
         let on: Config = toml::from_str("[ui]\nmodel_suggestions = true\n").unwrap();
         assert!(on.ui.model_suggestions);
+        assert!(c.ui.usage_bar, "usage bar is on by default");
+        let off: Config = toml::from_str("[ui]\nusage_bar = false\n").unwrap();
+        assert!(!off.ui.usage_bar);
     }
 
     #[test]

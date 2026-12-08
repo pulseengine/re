@@ -93,6 +93,8 @@ pub enum AgentEvent {
     /// The model's continuation of the half-typed prompt `typed` (raw text, not yet cleaned).
     /// Stale when the input has moved on; the UI checks.
     PromptSuggestion { typed: String, completion: String },
+    /// Result of a background Copilot quota fetch (`None` = failed or no quota reported).
+    Quota(Option<crate::copilot::Quota>),
 }
 
 #[derive(Debug, Clone)]

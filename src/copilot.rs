@@ -92,12 +92,14 @@ pub fn copilot_base_url(domain: Option<&str>) -> String {
     }
 }
 
-/// GitHub REST API base for the account a token belongs to. GHE serves its REST
-/// API under `/api/v3` (best effort — `[copilot] api_endpoint` overrides the
+/// GitHub REST API base for the account a token belongs to. GHE Server serves its REST API
+/// under `/api/v3`; GHE Cloud tenants (`<tenant>.ghe.com`, data residency) use
+/// `https://api.<tenant>.ghe.com` (best effort — `[copilot] api_endpoint` overrides the
 /// discovered Copilot endpoint when auto-detection fails).
 pub fn github_api_base(domain: Option<&str>) -> String {
     match domain.map(str::trim).filter(|d| !d.is_empty() && !is_public_github(d)) {
         None => "https://api.github.com".into(),
+        Some(d) if d.ends_with(".ghe.com") && !d.starts_with("api.") => format!("https://api.{d}"),
         Some(d) => format!("https://{d}/api/v3"),
     }
 }
@@ -385,6 +387,8 @@ pub async fn resolve_token(cfg_token: &str, domain: Option<&str>) -> Result<Stri
 pub struct Connection {
     pub token: String,
     pub api_base: String,
+    /// GitHub REST base of the same account/tenant (`copilot_internal/user` lives here).
+    pub github_api: String,
 }
 
 /// Resolve the token **and** endpoint together — the host matters to both, so they cannot be
@@ -430,7 +434,8 @@ pub async fn connect(
             }
         }
     };
-    Ok(Connection { token, api_base })
+    let github_api = github_api_base(domain.as_deref());
+    Ok(Connection { token, api_base, github_api })
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +609,53 @@ pub async fn detect_api_endpoint(token: &str, github_api: &str) -> Option<String
     parse_account_endpoint(&body)
 }
 
+/// Premium-request consumption for the billing period, from `copilot_internal/user`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quota {
+    /// Requests consumed so far (`entitlement - remaining`; may exceed `limit` on overage).
+    pub used: u64,
+    /// The plan's allowance. Meaningless when `unlimited`.
+    pub limit: u64,
+    pub unlimited: bool,
+}
+
+/// Read `quota_snapshots.premium_interactions`. None when the account reports no such
+/// quota (e.g. org-managed seats) or the shape is unexpected — the caller hides the bar
+/// rather than inventing a limit.
+pub fn parse_quota(json: &Value) -> Option<Quota> {
+    let q = json.pointer("/quota_snapshots/premium_interactions")?;
+    if q.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return Some(Quota { used: 0, limit: 0, unlimited: true });
+    }
+    let limit = q.get("entitlement").and_then(Value::as_f64)?;
+    let remaining = q.get("remaining").and_then(Value::as_f64)?;
+    if limit <= 0.0 {
+        return None;
+    }
+    Some(Quota {
+        used: (limit - remaining).max(0.0).round() as u64,
+        limit: limit.round() as u64,
+        unlimited: false,
+    })
+}
+
+/// `GET {github_api}/copilot_internal/user` → premium quota. Best effort: None on any failure.
+pub async fn fetch_quota(token: &str, github_api: &str) -> Option<Quota> {
+    let resp = http()
+        .get(format!("{}/copilot_internal/user", github_api.trim_end_matches('/')))
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", format!("copilot/{CLI_VERSION}"))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    parse_quota(&resp.json::<Value>().await.ok()?)
+}
+
 /// List Copilot models (`GET {api_base}/models`) with the CLI discovery identity.
 pub async fn list_models(api_base: &str, token: &str) -> Result<Vec<ModelInfo>> {
     let mut req = http()
@@ -705,6 +757,24 @@ mod tests {
         );
         assert_eq!(github_api_base(None), "https://api.github.com");
         assert_eq!(github_api_base(Some("ghe.corp.io")), "https://ghe.corp.io/api/v3");
+        assert_eq!(github_api_base(Some("acme.ghe.com")), "https://api.acme.ghe.com");
+        assert_eq!(github_api_base(Some("api.acme.ghe.com")), "https://api.acme.ghe.com/api/v3");
+    }
+
+    #[test]
+    fn quota_is_parsed_defensively() {
+        let j = json!({"quota_snapshots":{"premium_interactions":
+            {"entitlement":300,"remaining":158,"unlimited":false}}});
+        assert_eq!(parse_quota(&j), Some(Quota { used: 142, limit: 300, unlimited: false }));
+        // overage: remaining below zero → used above the limit
+        let j = json!({"quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":-12}}});
+        assert_eq!(parse_quota(&j).map(|q| q.used), Some(312));
+        let j = json!({"quota_snapshots":{"premium_interactions":{"unlimited":true}}});
+        assert!(parse_quota(&j).unwrap().unlimited);
+        // no quota / zero entitlement / missing fields → nothing to show
+        assert_eq!(parse_quota(&json!({})), None);
+        assert_eq!(parse_quota(&json!({"quota_snapshots":{"premium_interactions":{"entitlement":0,"remaining":0}}})), None);
+        assert_eq!(parse_quota(&json!({"quota_snapshots":{"premium_interactions":{"entitlement":10}}})), None);
     }
 
     #[test]

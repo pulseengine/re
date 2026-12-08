@@ -201,6 +201,17 @@ pub struct App {
     /// Copilot provider context (api base, token) when `[copilot] enabled` and logged in;
     /// used to refresh the model list from the Copilot `/models` endpoint.
     pub copilot_ctx: Option<(String, String)>,
+    /// GitHub REST base of the logged-in account (host of `copilot_internal/user`).
+    pub copilot_github_api: Option<String>,
+    /// Latest premium-request usage; kept (shown stale) when a refresh fails.
+    pub quota: Option<copilot::Quota>,
+    /// The last quota fetch failed, so `quota` may be out of date.
+    pub quota_stale: bool,
+    /// Usage bar visible (`[ui] usage_bar`; `/usage:on|off` change it for this run).
+    pub usage_bar: bool,
+    /// When the last quota fetch started (throttle) and whether one is in flight.
+    pub quota_fetched_at: Option<Instant>,
+    pub quota_inflight: bool,
     /// Thinking level applied to requests (ctrl+t cycles it); shown next to the model in
     /// the sidebar. `None` = field not sent, server default applies.
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -373,6 +384,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     let mut models: Vec<ModelInfo> = Vec::new();
     let mut active_model: Option<String> = None;
     let mut copilot_ctx: Option<(String, String)> = None;
+    let mut copilot_github_api: Option<String> = None;
     let mut copilot_warn: Option<String> = None;
 
     // Local server list (always attempted; its absence is not fatal when Copilot works).
@@ -398,6 +410,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         {
             Ok(conn) => {
                 let (api_base, token) = (conn.api_base.clone(), conn.token);
+                copilot_github_api = Some(conn.github_api.clone());
                 match copilot::list_models(&api_base, &token).await {
                     Ok(list) => {
                         let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
@@ -474,6 +487,12 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         models,
         active_model,
         copilot_ctx,
+        copilot_github_api,
+        quota: None,
+        quota_stale: false,
+        usage_bar: cfg.ui.usage_bar,
+        quota_fetched_at: None,
+        quota_inflight: false,
         reasoning_effort,
         branch_cache: None,
         mcp_status,
@@ -662,6 +681,7 @@ async fn run_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     // Replace the startup placeholder sender with this long-lived pair.
     app.agent_tx = tx;
+    refresh_quota(app, true);
 
     loop {
         render::draw(term, app)?;
@@ -1121,6 +1141,8 @@ fn slash_command(app: &mut App) -> Option<Action> {
         "thinking" => cycle_reasoning_effort(app),
         "model-suggestions:on" => note = Some(set_model_suggestions(app, true)),
         "model-suggestions:off" => note = Some(set_model_suggestions(app, false)),
+        "usage:on" => note = Some(set_usage_bar(app, true)),
+        "usage:off" => note = Some(set_usage_bar(app, false)),
         "quit" => return Some(Action::Quit),
         _ => {}
     }
@@ -1677,6 +1699,10 @@ async fn reconnect_copilot(app: &mut App) {
     let mut llm = LlmClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
     app.models.retain(|m| !m.via_copilot); // the old account's models go away with it
     app.copilot_ctx = None;
+    app.copilot_github_api = None;
+    app.quota = None; // belongs to the old account
+    app.quota_stale = false;
+    app.quota_fetched_at = None;
     match copilot::connect(
         &app.cfg.copilot.token,
         Some(&app.cfg.copilot.enterprise_domain),
@@ -1693,6 +1719,7 @@ async fn reconnect_copilot(app: &mut App) {
                     }
                 }
                 llm = llm.add_copilot_backend(&conn.api_base, &conn.token, &ids);
+                app.copilot_github_api = Some(conn.github_api);
                 app.copilot_ctx = Some((conn.api_base, conn.token));
             }
             Err(e) => tracing::warn!("copilot reconnect: listing failed: {e:#}"),
@@ -1700,6 +1727,45 @@ async fn reconnect_copilot(app: &mut App) {
         Err(e) => tracing::warn!("copilot reconnect: {e:#}"),
     }
     app.agent.set_llm(llm);
+    refresh_quota(app, true);
+}
+
+/// Minimum gap between quota fetches (the figure only moves per premium request).
+const QUOTA_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fetch premium-request usage in the background from the account's own host. `force` skips
+/// the throttle (startup, login, `/usage:on`). No-op when the bar is off, nobody is logged
+/// in to Copilot, or a fetch is already running.
+fn refresh_quota(app: &mut App, force: bool) {
+    if !app.usage_bar || app.quota_inflight {
+        return;
+    }
+    let (Some((_, token)), Some(github_api)) = (&app.copilot_ctx, &app.copilot_github_api) else {
+        return;
+    };
+    if !force && app.quota_fetched_at.is_some_and(|t| t.elapsed() < QUOTA_REFRESH_GAP) {
+        return;
+    }
+    let (token, github_api, tx) = (token.clone(), github_api.clone(), app.agent_tx.clone());
+    app.quota_fetched_at = Some(Instant::now());
+    app.quota_inflight = true;
+    tokio::spawn(async move {
+        let _ = tx.send(AgentEvent::Quota(copilot::fetch_quota(&token, &github_api).await));
+    });
+}
+
+/// `/usage:on|off`: show or hide the title-bar usage bar for this run; returns the status line.
+fn set_usage_bar(app: &mut App, on: bool) -> String {
+    app.usage_bar = on;
+    if !on {
+        return "usage bar off".into();
+    }
+    refresh_quota(app, true);
+    if app.copilot_ctx.is_some() {
+        "usage bar on".into()
+    } else {
+        "usage bar on — shows once you are logged in to GitHub Copilot (/login)".into()
+    }
 }
 
 /// Drop the current conversation and start a fresh one (the file is created lazily on
@@ -2016,6 +2082,16 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 }
             }
         }
+        AgentEvent::Quota(q) => {
+            app.quota_inflight = false;
+            match q {
+                Some(q) => {
+                    app.quota = Some(q);
+                    app.quota_stale = false;
+                }
+                None => app.quota_stale = true, // keep the last good figure, dimmed
+            }
+        }
         AgentEvent::ContextEstimate(est) => {
             // A new model call started inside this turn (tool round): the bar snaps to
             // the real prompt size; streamed-token counting restarts from zero.
@@ -2111,6 +2187,7 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                     .then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
             }));
             app.generating = false;
+            refresh_quota(app, false);
             // The last thinking block folds now that it's no longer live: heights changed.
             app.measure_width = 0;
             app.turn_start_for_footer = app.turn_start.take();

@@ -313,6 +313,15 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         let short: String = s.meta.id.chars().take(8).collect();
         spans.push(Span::styled(format!("  s:{short}"), theme.muted_style()));
     }
+    // Premium-request usage right after the session id: `142 [=====     ] 300`.
+    if app.usage_bar && app.copilot_ctx.is_some() {
+        if let Some(q) = &app.quota {
+            let used_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            // Keep room for the right-edge context number (worst case "ctx 999% ").
+            let room = (width as usize).saturating_sub(used_w + 10);
+            spans.extend(usage_spans(q, app.quota_stale, room, theme));
+        }
+    }
     // Right edge: the context number when the sidebar (and its CONTEXT meter) is hidden. The
     // spinner is not here: it lives on the status bar, which adapts to the width, so it is
     // never pushed off the end of a long title.
@@ -328,6 +337,48 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         spans.push(Span::styled(right, theme.base().fg(theme.warning)));
     }
     spans
+}
+
+/// The usage bar cells: `bar_w` wide, `=` consumed, space remaining (clamped at full on
+/// overage). Pure — unit-tested.
+fn usage_bar_cells(used: u64, limit: u64, bar_w: usize) -> String {
+    let frac = if limit == 0 { 0.0 } else { (used as f64 / limit as f64).clamp(0.0, 1.0) };
+    let filled = (frac * bar_w as f64).round() as usize;
+    (0..bar_w).map(|i| if i < filled { '=' } else { ' ' }).collect()
+}
+
+/// Title-bar usage text for `room` columns: `  142 [=====     ] 300` when it fits, the
+/// bare `  142/300` when only that fits, nothing otherwise. Unlimited plans show `∞`.
+/// Returns `(text, fraction used)`. Pure — unit-tested.
+fn usage_text(q: &crate::copilot::Quota, room: usize) -> Option<(String, f64)> {
+    if q.unlimited {
+        let t = "  premium ∞".to_string();
+        return (t.chars().count() <= room).then_some((t, 0.0));
+    }
+    let frac = q.used as f64 / q.limit as f64;
+    let (u, l) = (q.used.to_string(), q.limit.to_string());
+    let bar_w = 10;
+    let full = format!("  {u} [{}] {l}", usage_bar_cells(q.used, q.limit, bar_w));
+    if full.chars().count() <= room {
+        return Some((full, frac));
+    }
+    let short = format!("  {u}/{l}");
+    (short.chars().count() <= room).then_some((short, frac))
+}
+
+/// Styled spans for [`usage_text`]: warning from 80 %, error from 95 %, muted when stale.
+fn usage_spans(q: &crate::copilot::Quota, stale: bool, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let Some((text, frac)) = usage_text(q, room) else { return Vec::new() };
+    let color = if stale {
+        theme.muted
+    } else if frac >= 0.95 {
+        theme.error
+    } else if frac >= 0.80 {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    vec![Span::styled(text, theme.base().fg(color))]
 }
 
 /// Current context occupancy estimate for display: the last turn boundary's figure plus a
@@ -1706,6 +1757,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/help /history /models", "same as F1 · ctrl+r · ctrl+l"),
             ("/sessions /settings", "same as ctrl+o · ctrl+s"),
             ("/diff /thinking /quit", "same as ctrl+d · ctrl+t · ctrl+q"),
+            ("/usage:on /usage:off", "Copilot premium-request usage bar after the session id: used [=====     ] limit"),
             ("/model-suggestions:on /model-suggestions:off", "the model continues your prompt as you type (sends it and recent messages to the model); Tab or → accepts"),
         ],
     ),
@@ -2259,6 +2311,38 @@ mod tests {
         assert_eq!(fmt_tokens(950), "950");
         assert_eq!(fmt_tokens(3_200), "3.2k");
         assert_eq!(fmt_tokens(16_384), "16k");
+    }
+
+    #[test]
+    fn usage_bar_cells_scale_and_clamp() {
+        assert_eq!(usage_bar_cells(0, 300, 10), "          ");
+        assert_eq!(usage_bar_cells(150, 300, 10), "=====     ");
+        assert_eq!(usage_bar_cells(300, 300, 10), "==========");
+        assert_eq!(usage_bar_cells(450, 300, 10), "==========", "overage stays inside the bar");
+        assert_eq!(usage_bar_cells(5, 0, 4), "    ", "no limit never divides by zero");
+    }
+
+    #[test]
+    fn usage_text_adapts_to_the_room() {
+        let q = crate::copilot::Quota { used: 142, limit: 300, unlimited: false };
+        assert_eq!(usage_text(&q, 40).unwrap().0, "  142 [=====     ] 300");
+        assert_eq!(usage_text(&q, 12).unwrap().0, "  142/300");
+        assert!(usage_text(&q, 5).is_none(), "too narrow: nothing rather than a clipped bar");
+        let u = crate::copilot::Quota { used: 0, limit: 0, unlimited: true };
+        assert_eq!(usage_text(&u, 40).unwrap().0, "  premium ∞");
+    }
+
+    #[test]
+    fn usage_color_warns_then_errors_and_mutes_when_stale() {
+        let theme = Theme::by_name("dark");
+        let at = |used, stale| {
+            let q = crate::copilot::Quota { used, limit: 100, unlimited: false };
+            usage_spans(&q, stale, 40, &theme)[0].style.fg
+        };
+        assert_eq!(at(50, false), Some(theme.accent));
+        assert_eq!(at(80, false), Some(theme.warning));
+        assert_eq!(at(95, false), Some(theme.error));
+        assert_eq!(at(95, true), Some(theme.muted));
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("sessions", "resume, start or delete sessions (ctrl+o)"),
     ("settings", "server, sampling, theme (ctrl+s)"),
     ("thinking", "cycle the thinking level (ctrl+t)"),
+    ("usage:off", "hide the Copilot usage bar in the title"),
+    ("usage:on", "show Copilot premium-request usage in the title"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
