@@ -357,7 +357,7 @@ fn usage_text(q: &crate::copilot::Quota, room: usize) -> Option<(String, f64)> {
     }
     let frac = q.used as f64 / q.limit as f64;
     let (u, l) = (q.used.to_string(), q.limit.to_string());
-    let bar_w = 10;
+    let bar_w = 13;
     let full = format!("  {u} [{}] {l}", usage_bar_cells(q.used, q.limit, bar_w));
     if full.chars().count() <= room {
         return Some((full, frac));
@@ -2325,7 +2325,7 @@ mod tests {
     #[test]
     fn usage_text_adapts_to_the_room() {
         let q = crate::copilot::Quota { used: 142, limit: 300, unlimited: false };
-        assert_eq!(usage_text(&q, 40).unwrap().0, "  142 [=====     ] 300");
+        assert_eq!(usage_text(&q, 40).unwrap().0, "  142 [======       ] 300");
         assert_eq!(usage_text(&q, 12).unwrap().0, "  142/300");
         assert!(usage_text(&q, 5).is_none(), "too narrow: nothing rather than a clipped bar");
         let u = crate::copilot::Quota { used: 0, limit: 0, unlimited: true };

@@ -377,7 +377,7 @@ suggest = true     # ghost-text word completion from your prompt history (tab / 
 model_suggestions = false  # let the model continue your prompt as you type; sends the typed
                            # text + recent messages to the model. /model-suggestions:on|off
                            # switches it for the current run
-usage_bar = true   # Copilot premium-request usage in the title: used [=====   ] limit.
+usage_bar = true   # Copilot premium-request usage in the title: used [======     ] limit.
                    # /usage:on|off switches it for the current run
 ```
 
