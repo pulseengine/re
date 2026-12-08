@@ -664,7 +664,7 @@ fn first_line_capped(s: &str, max_chars: usize) -> String {
 }
 
 /// Source-file extensions worth syncing to a language server after a bash edit.
-const LSP_WATCH_EXTS: &[&str] = &["rs", "py", "pyi", "ts", "tsx", "js", "jsx"];
+const LSP_WATCH_EXTS: &[&str] = &["rs", "py", "pyi", "ts", "tsx", "js", "jsx", "go"];
 
 /// (mtime nanos, size) per source file — size catches same-instant rewrites that mtime alone
 /// can miss on coarse filesystem clocks.
