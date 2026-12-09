@@ -1248,6 +1248,7 @@ fn open_settings(app: &mut App) {
             },
             on_off(app.cfg.context.auto_compact).into(),
             app.cfg.context.threshold.label(),
+            app.cfg.agent.max_parallel.to_string(),
             app.cfg.ui.theme.clone(),
         ],
     };
@@ -2477,7 +2478,7 @@ fn maybe_auto_compact(app: &mut App) {
 // Settings view keys + save
 // ---------------------------------------------------------------------------
 
-pub const SETTINGS_FIELDS: [&str; 9] = [
+pub const SETTINGS_FIELDS: [&str; 10] = [
     "server.url",
     "server.api_token",
     "model.temperature",
@@ -2486,11 +2487,12 @@ pub const SETTINGS_FIELDS: [&str; 9] = [
     "model.max_tokens",
     "context.auto_compact (←/→)",
     "context.threshold",
+    "agent.max_parallel",
     "ui.theme (←/→ toggles)",
 ];
 
 /// One line of help under the page for the selected row (same order as `SETTINGS_FIELDS`).
-pub const SETTINGS_HINTS: [&str; 9] = [
+pub const SETTINGS_HINTS: [&str; 10] = [
     "base URL of the OpenAI-compatible server",
     "bearer token sent to the server (leave empty for none)",
     "sampling temperature, a number",
@@ -2499,11 +2501,12 @@ pub const SETTINGS_HINTS: [&str; 9] = [
     "`auto` = no per-response cap, budget from the model's window; or a number of tokens",
     "summarize older messages automatically when the context fills up (←/→ toggles)",
     "`auto` = 75% of the model's context window; or a custom fraction like 0.50 / 50%",
+    "most `task`-tool subagents that may run at once, 1-8",
     "dark or light (←/→ toggles)",
 ];
 
 /// Section heading shown above a field (`None` = same section as the row above).
-pub const SETTINGS_SECTIONS: [Option<&str>; 9] = [
+pub const SETTINGS_SECTIONS: [Option<&str>; 10] = [
     Some("Server"),
     None,
     Some("Model"),
@@ -2512,13 +2515,15 @@ pub const SETTINGS_SECTIONS: [Option<&str>; 9] = [
     None,
     Some("Context"),
     None,
+    None,
     Some("UI & prompt"),
 ];
 
 /// Field indices into `SETTINGS_FIELDS` / `SettingsState::edits`.
 const F_AUTO_COMPACT: usize = 6;
 const F_THRESHOLD: usize = 7;
-const F_THEME: usize = 8;
+const F_MAX_PARALLEL: usize = 8;
+const F_THEME: usize = 9;
 /// The `[system] prompt` pseudo-row sits after the text fields.
 pub const PROMPT_ROW: usize = SETTINGS_FIELDS.len();
 
@@ -2630,6 +2635,16 @@ fn save_settings(app: &mut App) {
         Ok(t) => t,
         Err(why) => return fail("context.threshold", why),
     };
+    let max_parallel: usize = match e[F_MAX_PARALLEL].trim().parse() {
+        Ok(v) if (1..=crate::tools::subagent::MAX_PARALLEL).contains(&v) => v,
+        Ok(_) => {
+            return fail(
+                "agent.max_parallel",
+                format!("must be 1-{}", crate::tools::subagent::MAX_PARALLEL),
+            );
+        }
+        Err(_) => return fail("agent.max_parallel", "not a number".into()),
+    };
     let theme = e[F_THEME].trim().to_lowercase();
     if theme != "dark" && theme != "light" {
         return fail("ui.theme", "`dark` or `light`".into());
@@ -2643,6 +2658,7 @@ fn save_settings(app: &mut App) {
     app.cfg.model.max_tokens = max_tokens;
     app.cfg.context.auto_compact = auto_compact;
     app.cfg.context.threshold = threshold;
+    app.cfg.agent.max_parallel = max_parallel;
     app.cfg.ui.theme = theme;
 
     match Config::save(&app.cfg_path, &app.cfg) {

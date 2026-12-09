@@ -148,7 +148,7 @@ the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff vi
 
 `task` lets the model fan out independent pieces of work to run **in parallel** instead of
 doing them one at a time, then collapses the results into a single compact answer. Each
-call takes a list of `{task, agent}` entries (up to `[agent].max_parallel`, default 4):
+call takes a list of `{task, agent}` entries (up to `[agent].max_parallel`, default 2):
 
 - **`scout`** — read-only (`search`/`read`/`web_fetch`), no file edits, no shell. Cheap by
   default: pointed at `[agent].scout_model` when set, otherwise the parent's model. Use it
@@ -520,7 +520,8 @@ prompt = """You are re, a terminal coding agent ..."""   # editable in-app via c
 [agent]
 allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch", "task"]
 # subagents = true      # the `task` tool; set false to remove it even if listed above
-# max_parallel = 4      # most subagents one `task` call may spawn at once (cap 8)
+max_parallel = 2       # most subagents one `task` call may spawn at once (hard cap 8); also
+                        # editable from the in-app Settings page (ctrl+s)
 # scout_model = ""      # model for read-only `scout` subagents; "" = same as the parent
 
 # [[mcp]]                        # see MCP section above

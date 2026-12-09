@@ -14,9 +14,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the full tool set (minus `task` — no recursive spawning) and edit files/run commands.
   Each subagent starts from a clean slate (its `task` text + `AGENTS.md` only, never the
   parent's conversation) and returns a single capped final answer, keeping token cost down
-  on both ends. Bounded by `[agent].max_parallel` (default 4) and a 5-minute per-subagent
-  timeout; cancelled along with the rest of the turn on Esc. New config: `[agent].subagents`,
-  `[agent].max_parallel`, `[agent].scout_model`.
+  on both ends. Bounded by `[agent].max_parallel` (default 2, hard cap 8) and a 5-minute
+  per-subagent timeout; cancelled along with the rest of the turn on Esc. New config:
+  `[agent].subagents`, `[agent].max_parallel`, `[agent].scout_model` — `max_parallel` is
+  also editable from the in-app Settings page (ctrl+s), validated against the hard cap.
 - **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
 
 ### Fixed

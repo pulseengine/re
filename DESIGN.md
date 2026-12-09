@@ -96,7 +96,8 @@ prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 [agent]
 allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch", "task"]
 subagents = true     # the `task` tool; false removes it even if listed above
-max_parallel = 4     # most subagents one `task` call may spawn at once (hard cap 8)
+max_parallel = 2     # most subagents one `task` call may spawn at once (hard cap 8);
+                     # also editable from the in-app Settings page (agent.max_parallel row)
 scout_model = ""     # model for read-only `scout` subagents; "" = same as the parent
 
 [[mcp]]            # repeatable; stdio servers only in v1
@@ -163,7 +164,7 @@ models must cope, so caps are stated in tool descriptions.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
 | `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints fetched via **curl** (its browser-like TLS fingerprint passes bot checks that embedded clients fail), no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; 30 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
-| `task` | `tasks: [{task, agent?}]` (1..=`max_parallel`, default cap 4, hard cap 8) | spawns one throwaway [`Agent`] per entry, all run concurrently (`join_all`); see "Subagents" below |
+| `task` | `tasks: [{task, agent?}]` (1..=`max_parallel`, default cap 2, hard cap 8) | spawns one throwaway [`Agent`] per entry, all run concurrently (`join_all`); see "Subagents" below |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a
@@ -180,7 +181,8 @@ re's existing `Agent`/`Registry` types instead of introducing a second agent run
 Mechanics:
 - `SubagentRunner` owns the pieces needed to build a child agent: workspace root, a cloned
   `LlmClient`, the parent's enabled tool names (for `worker`), parent model id, optional
-  scout model id, and `max_parallel`.
+  scout model id, and `max_parallel` (also surfaced as an editable row in the Settings
+  page, `agent.max_parallel`, validated against `MAX_PARALLEL` on save).
 - Each `task` call builds one fresh `Agent` per entry — own `Registry`, own (empty) history
   — and drives it with `Agent::run_turn` exactly like a normal top-level turn, just with a
   short, role-specific system prompt instead of the user's configured one.
@@ -219,7 +221,7 @@ Safety/liveness:
   wrapper that passes a fresh always-false flag.
 - Config: `[agent].subagents` (default true) disables the tool outright when false —
   `Registry.subagents` stays `None` and dispatch returns a clear error instead of a panic;
-  `[agent].max_parallel` (default 4, hard cap `MAX_PARALLEL=8`) bounds one call's fan-out.
+  `[agent].max_parallel` (default 2, hard cap `MAX_PARALLEL=8`) bounds one call's fan-out.
 
 ## MCP client
 

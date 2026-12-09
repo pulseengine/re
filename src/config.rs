@@ -306,7 +306,8 @@ pub struct AgentConfig {
     pub allow_tools: Vec<String>,
     /// Parallel subagents via the `task` tool. On by default; set false to disable entirely.
     pub subagents: bool,
-    /// Most subagents running at once per `task` call.
+    /// Most subagents running at once per `task` call. Default 2; hard cap 8
+    /// ([`crate::tools::subagent::MAX_PARALLEL`]) regardless of what is configured here.
     pub max_parallel: usize,
     /// Model for read-only scouts ("" = same model as the parent). Workers always use the
     /// parent model — they may edit files and need full capability.
@@ -326,7 +327,7 @@ impl Default for AgentConfig {
                 "task".into(),
             ],
             subagents: true,
-            max_parallel: 4,
+            max_parallel: 2,
             scout_model: String::new(),
         }
     }

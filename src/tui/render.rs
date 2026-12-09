@@ -1866,7 +1866,7 @@ mod tests {
 
     fn settings_state(sel: usize) -> SettingsState {
         let mut st = SettingsState { sel, ..Default::default() };
-        for (i, v) in ["http://a:1", "", "0.7", "0.8", "20", "auto", "on", "auto", "dark"].iter().enumerate() {
+        for (i, v) in ["http://a:1", "", "0.7", "0.8", "20", "auto", "on", "auto", "2", "dark"].iter().enumerate() {
             st.edits[i] = v.to_string();
         }
         st
