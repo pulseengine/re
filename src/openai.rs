@@ -508,6 +508,15 @@ fn parse_chunk(data: &str) -> Result<Vec<ChunkEvent>> {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         if p + c > 0 {
+            // Prompt-cache hits, when the server reports them (OpenAI/Copilot: nested
+            // `prompt_tokens_details.cached_tokens`; some servers: top-level `cached_tokens`).
+            let cached = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| usage.get("cached_tokens"))
+                .and_then(Value::as_u64);
+            if let Some(n) = cached {
+                tracing::info!(prompt = p, cached = n, "prompt cache: {n}/{p} prompt tokens cached");
+            }
             out.push(ChunkEvent::Done {
                 finish_reason: None,
                 usage: Some((p, c)),
@@ -710,6 +719,17 @@ mod tests {
         ]);
         assert_eq!(turn.tool_calls.len(), 4);
         assert_eq!(turn.tool_calls[3].name, "x");
+    }
+
+    #[test]
+    fn cached_token_fields_do_not_change_the_reported_usage() {
+        for usage in [
+            r#"{"prompt_tokens":2000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":1800}}"#,
+            r#"{"prompt_tokens":2000,"completion_tokens":7,"cached_tokens":1800}"#,
+        ] {
+            let turn = feed(&[&format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{usage}}}"#)]);
+            assert_eq!(turn.usage, Some((2000, 7)), "{usage}");
+        }
     }
 
     #[test]

@@ -134,6 +134,16 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_is_byte_identical_between_turns_so_a_provider_can_cache_it() {
+        let dir = temp("stable");
+        std::fs::write(dir.join(FILE_NAME), "Use edit.").unwrap();
+        let first = system_prompt("base", &dir, "FORMAT");
+        let second = system_prompt("base", &dir, "FORMAT");
+        assert_eq!(first, second, "nothing volatile (time, counters) may enter the system prompt");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn the_output_contract_stays_last() {
         let with = compose("base  \n", Some("Use edit."), "FORMAT");
         assert_eq!(with, "base\n\n# Project instructions (AGENTS.md)\n\nUse edit.\n\nFORMAT");
