@@ -192,12 +192,14 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// After a bash command, sync any source files whose mtime changed (the command edited
-    /// them outside the write/edit tools). Bounded to a handful of files per call so a bulk
-    /// operation cannot flood the language servers.
+    /// After a bash command, tell the language servers what it changed on disk. Every new,
+    /// changed or removed file goes to all servers in one `workspace/didChangeWatchedFiles`
+    /// (cheap, so a bulk change is never cut off). Opening files is the costly part, so a
+    /// source file is opened/updated only when it is already open in a server (always) or
+    /// among the first few new ones (bounded, so a generator cannot start a flood of opens).
     async fn notify_lsp_bash_edits(&self, before: &FileStamp) {
         let Some(mgr) = self.lsp.as_ref() else { return };
-        const MAX_NOTIFY: usize = 20;
+        const MAX_OPEN: usize = 20;
         let mut changed: Vec<_> = self
             .snapshot_blocking()
             .await
@@ -207,15 +209,28 @@ impl Registry {
         // Files the command removed: in the pre-run snapshot, absent from the current one.
         // Only a path that is really gone counts (the scan is bounded and skips some trees).
         let deleted: Vec<_> = before.keys().filter(|p| !p.exists()).cloned().collect();
-        for path in deleted.iter().take(MAX_NOTIFY) {
+        for path in &deleted {
             mgr.file_deleted(path).await;
         }
-        if changed.is_empty() {
+        if changed.is_empty() && deleted.is_empty() {
             return;
         }
         changed.sort_by_key(|(p, _)| p.clone());
-        for (path, _) in changed.into_iter().take(MAX_NOTIFY) {
-            mgr.file_changed(&path).await;
+        let mut batch: Vec<(PathBuf, u8)> = deleted.iter().map(|p| (p.clone(), 3)).collect();
+        batch.extend(changed.iter().map(|(p, _)| (p.clone(), if before.contains_key(p) { 2 } else { 1 })));
+        mgr.watched_batch(&batch).await;
+
+        let mut newly_opened = 0;
+        for (path, _) in &changed {
+            if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e)) {
+                continue; // manifest: the notification above was all it needed
+            }
+            if mgr.is_open_anywhere(path).await {
+                mgr.file_changed(path).await; // already open: keep its content in step, no cap
+            } else if newly_opened < MAX_OPEN {
+                newly_opened += 1;
+                mgr.file_changed(path).await;
+            }
         }
     }
 
@@ -676,6 +691,18 @@ const LSP_WATCH_EXTS: &[&str] = &[
     "less", "html", "htm",
 ];
 
+/// Manifest/config files that change what language servers see (package graph, settings) even
+/// though they are not source files: servers are told via `workspace/didChangeWatchedFiles`.
+const LSP_WATCH_NAMES: &[&str] = &[
+    "go.mod", "go.sum", "go.work", "Cargo.toml", "Cargo.lock", "pyproject.toml",
+    "pyrightconfig.json", "tsconfig.json", "jsconfig.json", "package.json",
+];
+
+fn is_lsp_watched(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| LSP_WATCH_NAMES.contains(&n))
+        || path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
+}
+
 /// (mtime nanos, size) per source file — size catches same-instant rewrites that mtime alone
 /// can miss on coarse filesystem clocks.
 pub(crate) type FileStamp = std::collections::HashMap<std::path::PathBuf, (u64, u64)>;
@@ -702,8 +729,7 @@ fn snapshot_mtimes(root: &Path) -> FileStamp {
                     continue;
                 }
                 stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
-            {
+            } else if is_lsp_watched(&path) {
                 if let Ok(m) = entry.metadata() {
                     if let Some(ns) = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
                         out.insert(path, (ns.as_nanos() as u64, m.len()));
@@ -1050,6 +1076,16 @@ fn rel(root: &Path, p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifests_and_sources_are_watched_for_bash_edits() {
+        for f in ["go.mod", "go.sum", "Cargo.toml", "pyproject.toml", "tsconfig.json", "a/b.go", "x.py", "y.ts"] {
+            assert!(super::is_lsp_watched(std::path::Path::new(f)), "{f}");
+        }
+        for f in ["notes.txt", "README.md", "image.png"] {
+            assert!(!super::is_lsp_watched(std::path::Path::new(f)), "{f}");
+        }
+    }
+
     use super::*;
 
     /// Unique temp directory that removes itself on drop (no `tempfile` dependency).

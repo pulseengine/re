@@ -520,6 +520,50 @@ impl LspClient {
         forget_diags(&self.inner, &uri).await;
     }
 
+    /// Tell the server a file it may care about (a source file or a manifest such as `go.mod`)
+    /// was created (`created`) or changed on disk. Fire-and-forget; works for unopened files.
+    pub fn watched_changed(&self, path: &Path, created: bool) {
+        self.watched_batch(&[(path.to_path_buf(), if created { 1 } else { 2 })]);
+    }
+
+    /// One `workspace/didChangeWatchedFiles` for many files: `(path, type)` with LSP
+    /// FileChangeType 1 = Created, 2 = Changed, 3 = Deleted. A single message however long the
+    /// list, so a bulk change (code generator, branch switch) costs one notification.
+    pub fn watched_batch(&self, changes: &[(PathBuf, u8)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let list: Vec<Value> = changes
+            .iter()
+            .map(|(p, t)| json!({ "uri": path_to_uri(p), "type": t }))
+            .collect();
+        self.notify("workspace/didChangeWatchedFiles", json!({ "changes": list }));
+    }
+
+    /// Whether this client has `path` open (it got a `didOpen` and no `didClose`).
+    pub async fn is_open(&self, path: &Path) -> bool {
+        self.opened.lock().await.contains(&path_to_uri(path))
+    }
+
+    /// Pull fresh diagnostics for the other open files (at most `limit`): an edit in one file
+    /// changes the problems of its neighbours, and a pull-only server (rust-analyzer) never
+    /// says so by itself. Servers that push (gopls, pyright) republish on their own.
+    pub async fn refresh_open_except(&self, path: &Path, limit: usize) {
+        let me = path_to_uri(path);
+        let others: Vec<String> = self
+            .opened
+            .lock()
+            .await
+            .iter()
+            .filter(|u| **u != me)
+            .take(limit)
+            .cloned()
+            .collect();
+        for uri in others {
+            self.pull_diagnostics(&uri).await;
+        }
+    }
+
     /// Whether the server wants `didSave` (its `textDocumentSync.save` is `true` or an object),
     /// and if so whether it wants the text with it. `None` when it did not ask for saves.
     async fn save_support(&self) -> Option<bool> {
@@ -659,8 +703,43 @@ impl LspManager {
         if let Some(client) = self.client_for(path).await {
             if let Err(e) = client.sync_file(path).await {
                 tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
+            } else {
+                self.refresh_siblings(client, path);
             }
         }
+    }
+
+    /// `path` (a manifest or source file) was created or changed on disk: tell every running
+    /// server via `workspace/didChangeWatchedFiles`. Never starts a server.
+    pub async fn watched_changed(&self, path: &Path, created: bool) {
+        self.watched_batch(&[(path.to_path_buf(), if created { 1 } else { 2 })]).await;
+    }
+
+    /// As [`LspManager::watched_changed`] for many files at once, one notification per server
+    /// (FileChangeType 1 = Created, 2 = Changed, 3 = Deleted).
+    pub async fn watched_batch(&self, changes: &[(PathBuf, u8)]) {
+        let clients: Vec<Arc<LspClient>> = self.clients.lock().await.values().cloned().collect();
+        for c in clients {
+            c.watched_batch(changes);
+        }
+    }
+
+    /// Whether any running server has `path` open.
+    pub async fn is_open_anywhere(&self, path: &Path) -> bool {
+        let clients: Vec<Arc<LspClient>> = self.clients.lock().await.values().cloned().collect();
+        for c in clients {
+            if c.is_open(path).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// After `path` was synced, refresh the diagnostics of the other files its server has open
+    /// in the background (the caller does not wait for it).
+    fn refresh_siblings(&self, client: Arc<LspClient>, path: &Path) {
+        let path = path.to_path_buf();
+        tokio::spawn(async move { client.refresh_open_except(&path, 20).await });
     }
 
     /// `path` no longer exists on disk. Tells every running server that had it open; never
@@ -681,7 +760,10 @@ impl LspManager {
             return Vec::new();
         };
         match client.sync_and_report(path, wait).await {
-            Ok(errors) => errors,
+            Ok(errors) => {
+                self.refresh_siblings(client, path);
+                errors
+            }
             Err(e) => {
                 tracing::debug!(server = %client.name(), path = %path.display(), "lsp sync failed: {e:#}");
                 Vec::new()
@@ -913,6 +995,10 @@ async fn start_server(
             // rust-analyzer gates its analysis on these; harmless for servers that ignore them.
             "workspace": {
                 "advanced": { "parentProcess": {} },
+                // Servers (gopls, pyright, tsserver, rust-analyzer) ask to be told about
+                // on-disk changes to manifests and unopened files; `re` sends them after
+                // every edit. The registrations they send back are answered with null.
+                "didChangeWatchedFiles": { "dynamicRegistration": true },
             },
             // Lets the server report what it is doing (indexing, `cargo check`) via `$/progress`;
             // the sidebar shows it, so a quiet server is told apart from a busy one.

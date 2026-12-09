@@ -663,7 +663,10 @@ while True:
     if m is None: break
     method = m.get("method")
     if method: log(method)
+    if method == "workspace/didChangeWatchedFiles":
+        log("watched=" + ",".join(str(c["type"]) for c in m["params"]["changes"]))
     if method == "initialize":
+        log("watched-cap=" + str(m["params"]["capabilities"].get("workspace", {}).get("didChangeWatchedFiles")))
         log("progress-cap=" + str(m["params"]["capabilities"].get("window", {}).get("workDoneProgress")))
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {
             "textDocumentSync": {"openClose": True, "change": 1, "save": {"includeText": False}}}}})
@@ -821,5 +824,52 @@ fn a_server_that_did_not_ask_for_saves_gets_none() {
     let seen = std::fs::read_to_string(dir.join("seen.log")).unwrap();
     assert!(seen.contains("textDocument/didOpen"), "{seen}");
     assert!(!seen.contains("didSave"), "no save was asked for: {seen}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A bulk change reaches the server as ONE `didChangeWatchedFiles` carrying every file with its
+/// type (created / changed / deleted), however many there are, and the capability is declared.
+#[test]
+fn a_bulk_change_is_sent_as_one_watched_files_batch() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-watched-batch");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("batch_ls.py");
+    std::fs::write(&script, FAKE_SAVE_SERVER).unwrap();
+    std::fs::write(dir.join("release"), "").unwrap();
+    let source = dir.join("sample.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig { enabled: true, commands: cmds };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        re::lsp::file_changed(&mgr, &source).await; // starts the server
+        let batch: Vec<(std::path::PathBuf, u8)> = (0..50)
+            .map(|i| (dir.join(format!("f{i}.go")), if i == 0 { 3 } else if i < 10 { 1 } else { 2 }))
+            .collect();
+        mgr.watched_batch(&batch).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+    let seen = std::fs::read_to_string(dir.join("seen.log")).unwrap();
+    assert!(seen.contains("watched-cap=Some") || seen.contains("watched-cap={"), "{seen}");
+    let lines: Vec<&str> = seen.lines().filter(|l| l.starts_with("watched=")).collect();
+    assert_eq!(lines.len(), 1, "one message for all 50 files: {seen}");
+    let types: Vec<&str> = lines[0]["watched=".len()..].split(',').collect();
+    assert_eq!(types.len(), 50, "{}", lines[0]);
+    assert_eq!(types[0], "3", "deleted");
+    assert_eq!(types[1], "1", "created");
+    assert_eq!(types[49], "2", "changed");
     std::fs::remove_dir_all(&dir).ok();
 }
