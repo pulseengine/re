@@ -121,7 +121,7 @@ into the field, so tokens and URLs containing `j` or `k` work as-is.
 
 ## Tools
 
-The model can call six built-in tools (all paths resolve against the directory
+The model can call seven built-in tools (all paths resolve against the directory
 you launched `re` from):
 
 | tool | what it does |
@@ -132,6 +132,7 @@ you launched `re` from):
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 | `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
 | `web_fetch` | keyless web search (Bing with DuckDuckGo fallback, fetched via curl); numbered title/url/snippet results, no API key needed |
+| `task` | spawn parallel subagents for independent research or edits — see below |
 
 Commands run with your permissions in the launch directory — the same trust model as any
 coding agent. Every built-in is toggled via `[agent].allow_tools` (remove `"bash"` to
@@ -143,7 +144,29 @@ to fall back to all defaults.
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
 
-## Project instructions (AGENTS.md)
+### Subagents (`task`)
+
+`task` lets the model fan out independent pieces of work to run **in parallel** instead of
+doing them one at a time, then collapses the results into a single compact answer. Each
+call takes a list of `{task, agent}` entries (up to `[agent].max_parallel`, default 4):
+
+- **`scout`** — read-only (`search`/`read`/`web_fetch`), no file edits, no shell. Cheap by
+  default: pointed at `[agent].scout_model` when set, otherwise the parent's model. Use it
+  for "where is X", "what does this file do", "find every caller of Y" style research.
+- **`worker`** — the full tool set (minus `task` itself — no recursive spawning), always on
+  the parent's model since it may edit files and run commands.
+
+Each subagent is a *fresh* agent: it sees only its own `task` instruction plus the
+workspace's `AGENTS.md`, never the parent conversation. That is deliberate — it keeps
+subagent prompts small (no inherited transcript to pay tokens for) and forces the caller to
+hand over every fact the subagent needs up front. A subagent's final answer is capped to
+4000 characters before it reaches the parent's history, so a long worker run never turns
+into a second full transcript sitting in context — only the verdict comes back.
+
+A subagent run is capped at 5 minutes wall-clock and is cancelled along with the rest of
+the turn if you press Esc. Disable the tool entirely with `[agent].subagents = false`.
+
+
 
 Put rules that belong to a repository in an `AGENTS.md` at the directory you launch `re` from:
 how the code is formatted, what to run before a commit, which tool to use for what. Its text is
@@ -495,7 +518,10 @@ top_p = 0.95       # nucleus sampling (settings page)
 prompt = """You are re, a terminal coding agent ..."""   # editable in-app via ctrl+s → prompt row
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch", "task"]
+# subagents = true      # the `task` tool; set false to remove it even if listed above
+# max_parallel = 4      # most subagents one `task` call may spawn at once (cap 8)
+# scout_model = ""      # model for read-only `scout` subagents; "" = same as the parent
 
 # [[mcp]]                        # see MCP section above
 

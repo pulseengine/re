@@ -8,11 +8,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Parallel subagents (`task` tool)**: the model can fan independent work out to run
+  concurrently instead of serially. `scout` subagents are read-only (`search`/`read`/
+  `web_fetch`) and can use a cheaper model (`[agent].scout_model`); `worker` subagents get
+  the full tool set (minus `task` — no recursive spawning) and edit files/run commands.
+  Each subagent starts from a clean slate (its `task` text + `AGENTS.md` only, never the
+  parent's conversation) and returns a single capped final answer, keeping token cost down
+  on both ends. Bounded by `[agent].max_parallel` (default 4) and a 5-minute per-subagent
+  timeout; cancelled along with the rest of the turn on Esc. New config: `[agent].subagents`,
+  `[agent].max_parallel`, `[agent].scout_model`.
 - **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
 
 ### Fixed
 
 - Language-server refresh after `bash` edits now covers every built-in extension: `.go`, `.java`, `.css`, `.scss`, `.less`, `.html`, `.htm`, `.mjs`, `.cjs` were missing from the mtime watch list, so servers never saw files changed via `sed`/code generators.
+- A dropped network connection (VPN disconnect, laptop sleep, Wi-Fi switch) could take the OS up to ~15 minutes to notice (`os error 110`, ETIMEDOUT) before the stream errored. The HTTP client now sets a 15 s TCP keepalive, and the error note explains the cause instead of looking like a server failure.
 
 ## [0.7.0] - 2026-12-08
 

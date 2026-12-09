@@ -94,7 +94,10 @@ top_k = 20         # passed through in the request body; servers ignore unknown 
 prompt = "You are re, ...see DEFAULT_SYSTEM_PROMPT"
 
 [agent]
-allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch"]
+allow_tools = ["search", "read", "write", "edit", "bash", "web_fetch", "task"]
+subagents = true     # the `task` tool; false removes it even if listed above
+max_parallel = 4     # most subagents one `task` call may spawn at once (hard cap 8)
+scout_model = ""     # model for read-only `scout` subagents; "" = same as the parent
 
 [[mcp]]            # repeatable; stdio servers only in v1
 name = "myserver"
@@ -160,10 +163,63 @@ models must cope, so caps are stated in tool descriptions.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
 | `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints fetched via **curl** (its browser-like TLS fingerprint passes bot checks that embedded clients fail), no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; 30 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
+| `task` | `tasks: [{task, agent?}]` (1..=`max_parallel`, default cap 4, hard cap 8) | spawns one throwaway [`Agent`] per entry, all run concurrently (`join_all`); see "Subagents" below |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for
 `write`. Diff text is stored on the transcript block, summarized as `+N −M`, viewable in a
 full-screen color viewer (`ctrl+d`).
+
+### Subagents (`task`, `src/tools/subagent.rs`)
+
+Design goal: let the model fan independent work out in parallel (research, multi-file
+edits) without paying for it in the parent's context the way a serial chain of tool calls
+would. Modeled loosely on the "scout vs. worker" split used by other multi-agent TUI
+coding tools (read-only cheap research agents vs. full-capability edit agents), adapted to
+re's existing `Agent`/`Registry` types instead of introducing a second agent runtime.
+
+Mechanics:
+- `SubagentRunner` owns the pieces needed to build a child agent: workspace root, a cloned
+  `LlmClient`, the parent's enabled tool names (for `worker`), parent model id, optional
+  scout model id, and `max_parallel`.
+- Each `task` call builds one fresh `Agent` per entry — own `Registry`, own (empty) history
+  — and drives it with `Agent::run_turn` exactly like a normal top-level turn, just with a
+  short, role-specific system prompt instead of the user's configured one.
+- `scout` gets a fixed read-only tool list (`search`, `read`, `web_fetch`) and, when
+  configured, a cheaper model (`[agent].scout_model`); `worker` gets the parent's full tool
+  list minus `task` itself (depth-1 only — no recursive spawning) and always the parent
+  model, since it may edit files.
+- All entries in one call run concurrently via `futures_util::future::join_all`; the tool
+  call returns once every subagent has finished (or timed out / been cancelled).
+
+Token-consumption choices (the actual point of the feature, not just an implementation
+detail):
+- **No shared history.** A subagent sees only its `task` text plus `AGENTS.md` — never the
+  parent's transcript. This keeps the per-subagent prompt tiny and forces the caller to
+  state every needed fact explicitly, instead of silently re-sending the whole
+  conversation N times (the dominant cost of naive multi-agent fan-out).
+- **Compressed return, not a transcript.** Only the subagent's last assistant message
+  reaches the parent (via the tool result), capped at `RESULT_CAP_CHARS` (4000 chars) with
+  a truncation marker — the parent's history never contains a subagent's intermediate tool
+  calls/results, only its verdict.
+- **Cheaper research by default.** `scout`'s smaller tool list means fewer tool-spec tokens
+  per request; `reasoning_effort: Low` is forced for all subagents (they are meant to be
+  quick, bounded tasks, not deep multi-step reasoning).
+- **Parent prompt stays byte-stable.** The parent's own system prompt/tool specs are
+  unaffected by which subagents ran — nothing about `task` execution leaks into the
+  parent's next-request cache key.
+
+Safety/liveness:
+- `SUBAGENT_TIMEOUT` (300 s) wraps each subagent's `run_turn` in `tokio::time::timeout`; on
+  expiry the shared cancel flag is flipped (so the in-flight stream unwinds instead of
+  being dropped mid-write) and that one entry is reported as failed — siblings are
+  unaffected.
+- `Registry::run_with_cancel` threads the parent turn's own cancel `AtomicBool` through to
+  every subagent, so pressing Esc during a `task` call stops the whole tree, not just the
+  parent's own request. `Registry::run` (used by tests and one-off callers) is a thin
+  wrapper that passes a fresh always-false flag.
+- Config: `[agent].subagents` (default true) disables the tool outright when false —
+  `Registry.subagents` stays `None` and dispatch returns a clear error instead of a panic;
+  `[agent].max_parallel` (default 4, hard cap `MAX_PARALLEL=8`) bounds one call's fan-out.
 
 ## MCP client
 

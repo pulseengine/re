@@ -343,7 +343,10 @@ impl LlmClient {
     fn build(base_url: &str, token: &str) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            // no overall read timeout: inference can take minutes; idle guard is per-chunk
+            // no overall read timeout: inference can take minutes; idle guard is per-chunk.
+            // TCP keepalive so a silently dead link (VPN drop, sleep, Wi-Fi switch) surfaces as
+            // an error in seconds instead of the OS-level ~15 min ETIMEDOUT (os error 110).
+            .tcp_keepalive(Duration::from_secs(15))
             .build()
             .expect("reqwest client");
         Self {

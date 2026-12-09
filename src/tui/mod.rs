@@ -454,6 +454,20 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
     }
     let builtin_tools = registry.builtin_names();
     let unknown_tools = Registry::unknown_allowed(&cfg.agent.allow_tools);
+    if cfg.agent.subagents {
+        // Workers get every built-in tool except `task` itself (no recursive spawning).
+        let worker_tools: Vec<String> =
+            builtin_tools.iter().filter(|t| *t != "task").cloned().collect();
+        let model = active_model.clone().unwrap_or_default();
+        registry.set_subagents(Arc::new(crate::tools::subagent::SubagentRunner::new(
+            root.clone(),
+            llm.clone(),
+            worker_tools,
+            model,
+            cfg.agent.scout_model.clone(),
+            cfg.agent.max_parallel,
+        )));
+    }
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
     let (agent_tx, _rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();

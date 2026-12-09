@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 mod websearch;
 
+pub mod subagent;
+
 use crate::diff;
 use crate::mcp::McpServer;
 use websearch::{collapse_ws, html_to_text, is_public_ip, parse_bing_results, parse_ddg_results, percent_encode, split_http_url, WebResult};
@@ -75,6 +77,9 @@ pub struct Registry {
     mcp_servers: HashMap<String, Arc<McpServer>>,
     /// LSP manager; `None` when disabled or unavailable. Set once at startup via `set_lsp`.
     lsp: Option<Arc<crate::lsp::LspManager>>,
+    /// Subagent runner (model + tools for spawned agents); set from the TUI after the agent
+    /// is built. `None` disables the `task` tool entirely.
+    subagents: Option<Arc<subagent::SubagentRunner>>,
 }
 
 impl Registry {
@@ -93,7 +98,13 @@ impl Registry {
             mcp_tools: Vec::new(),
             mcp_servers: HashMap::new(),
             lsp: None,
+            subagents: None,
         }
+    }
+
+    /// Attach the subagent runner (called once from startup after the agent is built).
+    pub fn set_subagents(&mut self, runner: Arc<subagent::SubagentRunner>) {
+        self.subagents = Some(runner);
     }
 
     /// Entries of `allow` that match no built-in tool (typos, tools from other versions).
@@ -143,8 +154,22 @@ impl Registry {
         out
     }
 
-    /// Execute a tool call. `args` is the parsed JSON object from the model.
+    /// Execute a tool call. `args` is the parsed JSON object from the model. Equivalent to
+    /// `run_with_cancel` with an always-false flag — used by callers (tests, one-off scripts)
+    /// that have no cancellation source of their own.
     pub async fn run(&self, name: &str, args: &Value) -> ToolOutcome {
+        self.run_with_cancel(name, args, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+    }
+
+    /// Execute a tool call with a shared cancellation flag. `task` forwards it to every
+    /// subagent it spawns so Esc during a parent turn stops them too, instead of leaving
+    /// orphaned model calls running after the tool result is already (forcibly) returned.
+    pub async fn run_with_cancel(
+        &self,
+        name: &str,
+        args: &Value,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> ToolOutcome {
         if let Some((server, mcp_tool_name)) = split_mcp_name(name) {
             return self.run_mcp(server, mcp_tool_name, args).await;
         }
@@ -179,6 +204,10 @@ impl Registry {
                 out
             }
             "web_fetch" => self.run_web_fetch(&args).await,
+            "task" => match &self.subagents {
+                Some(runner) => runner.run(&args, cancel).await,
+                None => ToolOutcome::err("subagents are not available in this session"),
+            },
             other => ToolOutcome::err(format!("unknown tool `{other}`")),
         }
     }
@@ -843,6 +872,32 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     "query": {"type": "string", "description": "Search query (use instead of url)."},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": WEB_FETCH_MAX_RESULTS_CAP, "description": "Search only: number of results."}
                 },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "task".into(),
+            description: subagent::TOOL_DESCRIPTION.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "One entry per subagent. All entries run in parallel; the tool returns when every one has finished.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string", "description": "Self-contained instructions for the subagent: what to do, which files are involved, what result you expect. The subagent sees ONLY this text plus AGENTS.md — include every fact it needs."},
+                                "agent": {"type": "string", "enum": ["scout", "worker"], "description": "scout: read-only research (search/read/web_fetch), cheap model. worker: may edit files and run commands, full tool set. Default: scout for questions, worker for changes."}
+                            },
+                            "required": ["task"],
+                            "additionalProperties": false
+                        },
+                        "minItems": 1,
+                        "maxItems": subagent::MAX_PARALLEL
+                    }
+                },
+                "required": ["tasks"],
                 "additionalProperties": false
             }),
         },

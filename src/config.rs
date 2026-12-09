@@ -304,6 +304,13 @@ impl Default for SystemConfig {
 pub struct AgentConfig {
     /// Built-in tools enabled for the model (others are silently dropped).
     pub allow_tools: Vec<String>,
+    /// Parallel subagents via the `task` tool. On by default; set false to disable entirely.
+    pub subagents: bool,
+    /// Most subagents running at once per `task` call.
+    pub max_parallel: usize,
+    /// Model for read-only scouts ("" = same model as the parent). Workers always use the
+    /// parent model — they may edit files and need full capability.
+    pub scout_model: String,
 }
 
 impl Default for AgentConfig {
@@ -316,7 +323,11 @@ impl Default for AgentConfig {
                 "edit".into(),
                 "bash".into(),
                 "web_fetch".into(),
+                "task".into(),
             ],
+            subagents: true,
+            max_parallel: 4,
+            scout_model: String::new(),
         }
     }
 }

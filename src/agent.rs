@@ -222,9 +222,16 @@ impl Agent {
 
             if let Some(err) = stream_err {
                 self.abort(&mut history, start_len);
+                // os error 110/104: the TCP link died silently (VPN drop, sleep, Wi-Fi switch)
+                // and only the OS noticed. Say so — it is not a server or model failure.
+                let hint = if err.contains("os error 110") || err.contains("os error 104") {
+                    " — connection lost (network dropped; retry the prompt)"
+                } else {
+                    ""
+                };
                 let _ = tx.send(AgentEvent::Note(
                     NoteKind::Error,
-                    format!("stream failed: {err}"),
+                    format!("stream failed: {err}{hint}"),
                 ));
                 return Ok((history, last_usage, None));
             }
@@ -265,7 +272,7 @@ impl Agent {
                     });
 
                     let outcome = match serde_json::from_str::<Value>(call_args) {
-                        Ok(args) => self.tools.run(call_name, &args).await,
+                        Ok(args) => self.tools.run_with_cancel(call_name, &args, cancel.clone()).await,
                         Err(e) => crate::tools::ToolOutcome {
                             ok: false,
                             output: format!("error: tool arguments are not valid JSON ({e})"),
