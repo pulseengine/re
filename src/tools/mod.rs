@@ -725,7 +725,7 @@ fn snapshot_mtimes(root: &Path) -> FileStamp {
                 // Skip heavy/irrelevant trees.
                 let name = entry.file_name();
                 let n = name.to_string_lossy();
-                if matches!(n.as_ref(), ".git" | "target" | "node_modules" | ".venv" | "dist") {
+                if matches!(n.as_ref(), ".git" | "target" | "node_modules" | ".venv" | "dist" | "vendor" | "build" | "__pycache__" | ".next" | ".tox") {
                     continue;
                 }
                 stack.push(path);
@@ -1372,6 +1372,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor/x")).unwrap();
+        std::fs::write(dir.join("vendor/x/v.go"), "package x").unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn main() {}").unwrap();
         std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
         std::fs::write(dir.join("target/b.rs"), "not scanned").unwrap();
@@ -1383,6 +1385,7 @@ mod tests {
             !snap.keys().any(|p| p.starts_with(dir.join("target"))),
             "target/ skipped"
         );
+        assert!(!snap.contains_key(&dir.join("vendor/x/v.go")), "vendor/ skipped");
 
         // Modify the file: a fresh snapshot must differ (mtime changed or file replaced).
         std::fs::write(dir.join("src/a.rs"), "fn main() { let x = 1; }").unwrap();

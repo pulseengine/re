@@ -225,6 +225,14 @@ The model can fix a mistake in the next step instead of finding it in a build. W
 hints stay in the sidebar count only. Nothing is added when the file has no errors, no server
 matches it, the server is missing, down or slower than the wait, or the edit itself failed.
 
+Servers are also told about changes they cannot see themselves. After a `bash` command, every
+created, changed or deleted source file and manifest (`go.mod`, `Cargo.toml`, `pyproject.toml`,
+`tsconfig.json`, `package.json`, …) goes to all running servers in one
+`workspace/didChangeWatchedFiles` notification, so a `go mod tidy`, a code generator or a branch
+switch is picked up. After a `write`/`edit`, the diagnostics of the other files the server has
+open are refreshed in the background. When the server reports prompt-cache hits, `re.log`
+records `prompt cache: N/M prompt tokens cached` for each model call.
+
 Sidebar icons in the **LSP** section:
 
 | icon | meaning |

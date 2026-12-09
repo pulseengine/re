@@ -873,3 +873,70 @@ fn a_bulk_change_is_sent_as_one_watched_files_batch() {
     assert_eq!(types[49], "2", "changed");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// After one file is synced, the server's OTHER open files are pulled again in the background:
+/// an edit in a.rs changes the problems of b.rs, and a pull-only server never says so itself.
+#[test]
+fn syncing_a_file_refreshes_the_diagnostics_of_the_other_open_files() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join("re-test-lsp-sibling-refresh");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("pull_ls.py");
+    // pull-only server that logs the uri of every textDocument/diagnostic request
+    std::fs::write(
+        &script,
+        r#"
+import json, os, sys
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulls.log")
+def read_msg():
+    h = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"): break
+        k, _, v = line.decode().partition(":"); h[k.strip().lower()] = v.strip()
+    n = int(h.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n)) if n else None
+def send(m):
+    b = json.dumps(m).encode(); sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    if m.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"capabilities": {"diagnosticProvider": {}}}})
+    elif m.get("method") == "textDocument/diagnostic":
+        open(LOG, "a").write(m["params"]["textDocument"]["uri"].rsplit("/", 1)[-1] + "\n")
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"kind": "full", "items": []}})
+    elif "id" in m:
+        send({"jsonrpc": "2.0", "id": m["id"], "result": None})
+"#,
+    )
+    .unwrap();
+    let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    let mut cmds = BTreeMap::new();
+    cmds.insert(
+        "rs".to_string(),
+        re::config::LspServerCmd {
+            command: py.to_str().unwrap().to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let cfg = re::config::LspConfig { enabled: true, commands: cmds };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mgr = re::lsp::LspManager::new(cfg, dir.clone());
+        re::lsp::file_changed(&mgr, &b).await; // b is open now
+        std::fs::remove_file(dir.join("pulls.log")).ok();
+        re::lsp::file_changed(&mgr, &a).await; // editing a must refresh b
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    });
+    let pulls = std::fs::read_to_string(dir.join("pulls.log")).unwrap_or_default();
+    assert!(pulls.lines().any(|l| l == "a.rs"), "the edited file is pulled: {pulls:?}");
+    assert!(pulls.lines().any(|l| l == "b.rs"), "the sibling is refreshed too: {pulls:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
