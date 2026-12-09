@@ -156,6 +156,17 @@ All paths resolve relative to the app's working directory unless absolute. Outpu
 text for the model, capped (~8 KB search, ~30 KB read) with an explicit truncation note —
 models must cope, so caps are stated in tool descriptions.
 
+`DEFAULT_SYSTEM_PROMPT` (`src/config.rs`) states an explicit tool priority ahead of the
+rules list: search/read for inspection and write/edit for changes, bash only for what those
+cannot do (builds, tests, git, package managers). This is not stylistic — `write`/`edit`
+report the language server's diagnostics on the new content directly in the tool result and
+keep LSP clients' open buffers in sync (`with_lsp_errors`, `LSP_REPORT_WAIT`); a file
+changed via `bash` only gets a best-effort, delayed `didChangeWatchedFiles` refresh with no
+diagnostics returned to the model (`notify_lsp_bash_edits`). A model that defaults to
+`bash cat`/`sed`/`grep` for in-workspace files pays for that in both tokens (unstructured,
+uncapped-by-design output) and in losing the actual-time diagnostics loop; the prompt says
+so plainly because models otherwise default to shell habits learned elsewhere.
+
 | tool | args | behavior / diff rule |
 |---|---|---|
 | `search` | `pattern`, `path?`, `glob?`, `max_results?≤500` | regex over files via `ignore::WalkBuilder` (respects `.gitignore`); skips >1 MB and binary; emits `rel/path:LINE:text`; default 200 results |

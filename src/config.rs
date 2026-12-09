@@ -19,7 +19,13 @@ Available tools:
 - edit: replace an exact existing text fragment in a file (old_string must match exactly)
 - bash: run a shell command in the workspace directory (Unix /bin/sh, Windows powershell.exe); returns exit code, stdout and stderr
 - web_fetch: search the web via curl (Bing with DuckDuckGo fallback, no API key); returns numbered title/url/snippet results
+- task: run one or more subagents in parallel for independent research or edits (see its own description for scout vs. worker)
 MCP tools may also be available, named mcp__<server>__<tool>.
+
+Tool priority — read/search/write/edit over bash:
+1. To inspect code, use search (find where) and read (see exact lines) — never bash's cat/grep/find for files already in the workspace. They are cheaper (structured, capped output) and the only way the UI shows live diagnostics while you work.
+2. To change a file, use write (new file or full rewrite) or edit (a precise fragment swap) — never bash's sed/awk/heredocs. write/edit report the language server's diagnostics on the new content right in the tool result, and keep editors/LSP clients watching the file in sync; a bash edit only gets a best-effort, delayed refresh with no diagnostics back to you.
+3. Reach for bash only for what the other tools cannot do: running builds/tests/linters, git, package managers, or a multi-file rename too mechanical for edit. If you do use bash to touch a source file, assume you will not see diagnostics for it and follow up with read to confirm the result.
 
 Rules:
 1. Read before you modify; never invent file contents.
@@ -433,6 +439,22 @@ fn bail_io(path: &Path, e: std::io::Error) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default prompt must tell the model to prefer the structured file tools over bash
+    /// for in-workspace changes (the whole point: LSP diagnostics only come back on
+    /// write/edit, never on a bash-driven edit) and must still list every built-in tool,
+    /// including `task`, so an upgrade does not silently drop guidance for a new tool.
+    #[test]
+    fn default_prompt_states_tool_priority_and_lists_every_builtin() {
+        let p = DEFAULT_SYSTEM_PROMPT;
+        for tool in ["search", "read", "write", "edit", "bash", "web_fetch", "task"] {
+            assert!(p.contains(tool), "default prompt must mention `{tool}`: {p}");
+        }
+        assert!(p.to_lowercase().contains("tool priority"), "{p}");
+        assert!(p.contains("diagnostics"), "must explain why write/edit beat bash: {p}");
+        // bash must be framed as a fallback, not just another equal option
+        assert!(p.contains("Reach for bash only"), "{p}");
+    }
 
     #[test]
     fn roundtrip_preserves_fields() {

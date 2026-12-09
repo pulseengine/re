@@ -20,6 +20,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   also editable from the in-app Settings page (ctrl+s), validated against the hard cap.
 - **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
 
+### Changed
+
+- **Default system prompt now states an explicit tool priority**: use `search`/`read` to
+  inspect and `write`/`edit` to change files already in the workspace; reach for `bash`
+  only for what those cannot do (builds, tests, git, package managers). `write`/`edit`
+  report LSP diagnostics on the new content directly in the tool result and keep open
+  editors in sync — a `bash` edit (`sed`, heredocs, …) only gets a delayed, best-effort
+  refresh with no diagnostics handed back. `re init` writes this updated prompt into every
+  new `config.toml`; existing configs with a custom `[system].prompt` are unaffected.
+
 ### Fixed
 
 - Language-server refresh after `bash` edits now covers every built-in extension: `.go`, `.java`, `.css`, `.scss`, `.less`, `.html`, `.htm`, `.mjs`, `.cjs` were missing from the mtime watch list, so servers never saw files changed via `sed`/code generators.

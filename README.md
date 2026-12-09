@@ -144,6 +144,14 @@ to fall back to all defaults.
 Every `write`/`edit` produces a unified diff (3 lines of context) shown inline in
 the transcript with a `+N −M` summary; press `ctrl+d` to open the full diff viewer.
 
+The default system prompt tells the model to prefer `search`/`read`/`write`/`edit` over
+`bash` for anything already in the workspace: `write`/`edit` report LSP diagnostics on the
+new content right in the tool result and keep open editors in sync, while a file changed
+via `bash` (`sed`, heredocs, …) only gets a delayed, best-effort refresh with no
+diagnostics handed back. `bash` stays for what the other tools cannot do — builds, tests,
+git, package managers. Edit `[system].prompt` (ctrl+s → prompt row) if you want different
+guidance.
+
 ### Subagents (`task`)
 
 `task` lets the model fan out independent pieces of work to run **in parallel** instead of
