@@ -28,6 +28,7 @@ cargo build --release   # → target/release/re
 
 ```sh
 re init         # write a default config to ~/.config/re/config.toml (never overwrites)
+re init --upgrade  # migrate an existing config: fix renamed tools, add new built-ins (e.g. task)
 re probe        # check the server: lists models, shows which one re will use
 re              # launch the TUI
 ```

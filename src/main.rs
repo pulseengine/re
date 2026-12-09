@@ -34,8 +34,13 @@ struct Cli {
 enum Command {
     /// Check connectivity to the llmster server and list models (no TUI)
     Probe,
-    /// Create a default config file at the resolved path (and exit)
-    Init,
+    /// Create a default config file at the resolved path (and exit). With `--upgrade`, migrate
+    /// an existing one instead: canonicalize renamed tool names and add built-ins introduced
+    /// since it was generated (e.g. `task`), preserving everything else in the file.
+    Init {
+        #[arg(long)]
+        upgrade: bool,
+    },
     /// Show where re looks for its config
     ConfigPath,
     /// List sessions for this directory; `--rm <id>` deletes one
@@ -87,10 +92,14 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Probe) => probe(cli.config).await,
         Some(Command::Sessions { rm }) => sessions_cli(rm),
         Some(Command::Auth { cmd }) => auth_cli(cmd).await,
-        Some(Command::Init) => {
+        Some(Command::Init { upgrade }) => {
             let path = config::config_path(cli.config.as_deref())?;
-            init_config(&path)?;
-            println!("wrote default config to {}", path.display());
+            if !upgrade || !path.exists() {
+                init_config(&path)?;
+                println!("wrote default config to {}", path.display());
+            } else {
+                upgrade_config(&path)?;
+            }
             Ok(())
         }
         Some(Command::ConfigPath) => {
@@ -460,5 +469,26 @@ fn init_config(path: &std::path::Path) -> Result<()> {
     }
     let cfg = config::Config::default();
     config::Config::save(path, &cfg).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Migrate an existing config in place (`re init --upgrade`): canonicalize renamed tool names
+/// and append built-ins added since the file was generated. Everything else is preserved as-is;
+/// each change is printed so the user can trim `agent.allow_tools` afterwards (an upgrade adds
+/// every current built-in, including ones that may have been deliberately removed before).
+fn upgrade_config(path: &std::path::Path) -> Result<()> {
+    let mut cfg = config::Config::load(path)?;
+    let (tools, changes) = re::tools::upgrade_allow_tools(&cfg.agent.allow_tools);
+    if changes.is_empty() {
+        println!("{} is already up to date", path.display());
+        return Ok(());
+    }
+    println!("upgrading {}:", path.display());
+    for c in &changes {
+        println!("  agent.allow_tools: {c}");
+    }
+    cfg.agent.allow_tools = tools;
+    config::Config::save(path, &cfg).with_context(|| format!("writing {}", path.display()))?;
+    println!("saved — remove any added tool you don't want enabled");
     Ok(())
 }

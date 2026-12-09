@@ -18,6 +18,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per-subagent timeout; cancelled along with the rest of the turn on Esc. New config:
   `[agent].subagents`, `[agent].max_parallel`, `[agent].scout_model` — `max_parallel` is
   also editable from the in-app Settings page (ctrl+s), validated against the hard cap.
+- **`re init --upgrade`**: migrates an existing config in place instead of refusing — renamed
+  tool names are canonicalized (`web_search` → `web_fetch`), duplicates that collapse after a
+  rename are dropped, and built-ins added since the file was generated (e.g. `task`) are
+  appended to `[agent].allow_tools`. Every change is printed; everything else in the file is
+  preserved. Running it on a current config reports "already up to date" and writes nothing.
 - **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
 
 ### Changed
