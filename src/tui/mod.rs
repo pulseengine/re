@@ -2045,11 +2045,11 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
         }
     }
     app.active_model = Some(model_id.clone());
-    // Keep the sidebar in sync with what resolve picked (pinned model, refresh, etc.).
+    // Keep the sidebar in sync with what resolve picked (pinned model, refresh, etc.). An entry
+    // already listed is *replaced*, not skipped: a reloaded LM Studio instance or updated Copilot
+    // capabilities report a different window than the stale list entry.
     if let Some(info) = resolved_info {
-        if !app.models.iter().any(|m| m.id == info.id) {
-            app.models.push(info);
-        }
+        merge_model_info(&mut app.models, info);
     }
 
     app.prompt_history.push(&text);
@@ -2392,6 +2392,74 @@ fn budget_from(cfg_max_tokens: Option<u32>, models: &[ModelInfo], active_id: Opt
     gh_context_window(models, active_id)
         .or_else(|| local_context_window(models, active_id))
         .unwrap_or(0)
+}
+
+/// Merge freshly fetched model info into the picker list in place: an entry for the same id is
+/// replaced (so a reloaded LM Studio instance's new `context_length`, or a Copilot capabilities
+/// update, lands immediately), an unknown one is appended. Local entries keep their position —
+/// the merged-list order (local first) is what startup and `r` both produce.
+fn merge_model_info(models: &mut Vec<ModelInfo>, info: ModelInfo) {
+    match models.iter().position(|m| m.id == info.id && m.via_copilot == info.via_copilot) {
+        Some(i) => models[i] = info,
+        None => models.push(info),
+    }
+}
+
+/// Apply a model-selection change to the app state: make `id` active and adopt the provider's
+/// fresh entry for it. Returns false when nothing changed (same model, no new information).
+fn apply_model_selection(app: &mut App, id: impl Into<String>, info: Option<ModelInfo>) -> bool {
+    let id = id.into();
+    let mut changed = false;
+    if app.active_model.as_deref() != Some(id.as_str()) {
+        app.active_model = Some(id.clone());
+        changed = true;
+    }
+    // A provider that just described the model knows its window better than whatever the list
+    // held (or nothing at all, for an id resolved without a listing) — adopt it.
+    if let Some(info) = info {
+        merge_model_info(&mut app.models, info);
+        changed = true;
+    }
+    changed
+}
+
+/// Re-resolve the pinned model against BOTH providers and apply what came back (id + its window).
+/// Used right after a pin so the sidebar, title bar and context meter follow the new selection at
+/// once instead of only when the next turn resolves it. Best effort: a failed lookup keeps the
+/// old state and says why in the status line.
+async fn refresh_active_model(app: &mut App) {
+    let pinned = app.cfg.model.name.clone();
+    if pinned.is_empty() {
+        return; // auto-detect: leave resolution to `start_turn` (the server decides what is loaded)
+    }
+    let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
+    match server.resolve_model(&pinned).await {
+        Ok((id, info)) => {
+            apply_model_selection(app, id.clone(), info.clone());
+            // A Copilot model is never described by the local server's listing; ask it too.
+            if let Some((api_base, token)) = &app.copilot_ctx {
+                if let Ok(list) = copilot::list_models(api_base, token).await {
+                    if let Some(cp_info) = list.into_iter().find(|m| m.id == id) {
+                        apply_model_selection(app, id.clone(), Some(cp_info));
+                    }
+                }
+            }
+        }
+        // The local server is dark (or does not know the id): a Copilot pin still resolves there.
+        Err(e) => {
+            tracing::warn!("model refresh after pin failed ({e:#})");
+            let via_copilot = app.models.iter().any(|m| m.via_copilot && m.id == pinned);
+            if !via_copilot {
+                app.status_msg = Some((format!("could not refresh model info: {e:#}"), MsgKind::Error));
+                return;
+            }
+        }
+    }
+    // Not listed locally and no Copilot context either: trust the pinned id as-is (the server
+    // validates it on the next turn) rather than blanking the selection.
+    if app.active_model.is_none() {
+        app.active_model = Some(pinned);
+    }
 }
 
 /// Threshold in tokens for auto-compaction (0 when disabled or no budget).
@@ -2765,7 +2833,7 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
                 View::Models(st) => st.sel,
                 _ => 0,
             };
-            if let Some(m) = app.models.get(sel) {
+            if let Some(m) = app.models.get(sel).cloned() {
                 // Refuse to pin a Copilot model that doesn't serve /chat/completions —
                 // every turn would 400 ("not accessible via the /chat/completions endpoint").
                 if m.via_copilot && !m.chat_completions {
@@ -2777,12 +2845,17 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
                         MsgKind::Error,
                     ));
                 } else {
-                    app.cfg.model.name = m.id.clone();
+                    // The pin is live the moment it is chosen: switch to it now (the sidebar,
+                    // title bar and context meter follow) instead of waiting for the next turn's
+                    // resolve. `start_turn` re-resolves anyway, so this only ever leads.
+                    let id = m.id.clone();
+                    let tag = if m.via_copilot { " [gh]" } else { "" };
+                    app.cfg.model.name = id.clone();
+                    apply_model_selection(app, &id, Some(m));
                     match Config::save(&app.cfg_path, &app.cfg) {
                         Ok(()) => {
                             // [gh] tag confirms a Copilot pin at a glance (also in title bar).
-                            let tag = if m.via_copilot { " [gh]" } else { "" };
-                            app.status_msg = Some((format!("pinned model {}{tag}", m.id), MsgKind::Info))
+                            app.status_msg = Some((format!("pinned model {}{tag}", id), MsgKind::Info))
                         }
                         Err(e) => {
                             app.status_msg = Some((format!("save failed: {e:#}"), MsgKind::Error))
@@ -2828,6 +2901,9 @@ async fn models_keys(app: &mut App, k: KeyEvent) -> Result<Action> {
             }
             if !fresh.is_empty() {
                 app.models = fresh;
+                // The pinned model's own entry may have changed underneath us (a reloaded LM
+                // Studio instance reports a different window): keep the selection in step.
+                refresh_active_model(app).await;
                 app.status_msg = Some(("model list refreshed".into(), MsgKind::Info));
             } else if failed {
                 app.status_msg = Some((
@@ -2893,6 +2969,38 @@ mod tests {
         assert_eq!(budget_from(None, &models, None), 0);
         // An explicit config value overrides auto-discovery entirely.
         assert_eq!(budget_from(Some(4096), &models, Some("qwen4")), 4096);
+    }
+
+    #[test]
+    fn merge_model_info_replaces_a_stale_entry_instead_of_duplicating() {
+        // The bug this guards: a model already in the list kept its old window because the
+        // resolved entry was only appended when absent — so switching to a bigger-window model
+        // (or reloading an LM Studio instance) left the context bar on the previous figure.
+        let mut models = vec![mi("qwen4", false, Some(16_384)), mi("gpt-4o", true, Some(128_000))];
+        merge_model_info(&mut models, mi("qwen4", false, Some(262_144))); // reloaded instance
+        assert_eq!(models.len(), 2, "replaced in place, not appended");
+        assert_eq!(gh_context_window(&models, None), None);
+        assert_eq!(local_context_window(&models, Some("qwen4")), Some(262_144));
+        // A Copilot id is never confused with a same-named local one.
+        merge_model_info(&mut models, mi("gpt-4o", true, Some(200_000)));
+        assert_eq!(models.len(), 2);
+        assert_eq!(gh_context_window(&models, Some("gpt-4o")), Some(200_000));
+        // An id no provider listed yet is appended (start_turn's resolved-only info).
+        merge_model_info(&mut models, mi("sonnet-5.5", true, Some(1_000_000)));
+        assert_eq!(models.len(), 3);
+        assert_eq!(gh_context_window(&models, Some("sonnet-5.5")), Some(1_000_000));
+    }
+
+    #[test]
+    fn budget_follows_the_selection_after_a_pin() {
+        // Pinning a model must move the context bar to that model's window immediately: the
+        // selection change carries the fresh entry, and the budget is read off it.
+        let models = vec![mi("qwen4", false, Some(16_384))];
+        assert_eq!(budget_from(None, &models, Some("qwen4")), 16_384);
+        // The pin arrives with Copilot's own description of the new model.
+        let mut models = models;
+        merge_model_info(&mut models, mi("claude-sonnet-5.5", true, Some(200_000)));
+        assert_eq!(budget_from(None, &models, Some("claude-sonnet-5.5")), 200_000);
     }
 
     #[test]

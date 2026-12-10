@@ -27,3 +27,6 @@ RULES:
 FUTURE NOTES (improve later, if ever): richer progress rendering (per-task lines, spinners),
 showing completed-task summaries, or surfacing activity outside the sidebar. None of these
 should change what is displayed today without explicit discussion.
+
+CODE QUALITY :
+1. Each file must contain at most 800 lines (without tests of course), at most 60 lines per function, nested levels at most 4.
