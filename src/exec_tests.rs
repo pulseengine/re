@@ -556,3 +556,14 @@ fn a_user_or_a_password_alone_is_refused_in_the_url() {
         assert!(e.contains("must not carry credentials"), "{u}: {e}");
     }
 }
+
+#[test]
+fn a_failed_turn_reports_its_reason() {
+    let mut t = tally(None);
+    t.fail("agent task failed: boom".into());
+    let o = t.into_outcome(&[]);
+    assert_eq!(
+        (o.status, o.error.as_deref()),
+        ("error", Some("agent task failed: boom"))
+    );
+}
