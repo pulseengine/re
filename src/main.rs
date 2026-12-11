@@ -51,6 +51,9 @@ enum Command {
     /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
     /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
     Exec(re::exec::ExecArgs),
+    /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
+    /// send_message, receive, cancel. Each message runs as one `re exec` turn
+    McpServe(re::mcp_serve::McpServeArgs),
     /// GitHub Copilot credentials (login / status / logout)
     Auth {
         #[command(subcommand)]
@@ -80,7 +83,11 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    init_logging(matches!(cli.command, Some(Command::Exec(_))));
+    // exec and mcp-serve: stdout is the protocol, logs go to stderr
+    init_logging(matches!(
+        cli.command,
+        Some(Command::Exec(_) | Command::McpServe(_))
+    ));
 
     if let Err(e) = run(cli).await {
         eprintln!("re: error: {e:#}");
@@ -97,6 +104,7 @@ async fn run(cli: Cli) -> Result<()> {
             let code = re::exec::run(args, cli.config, std::io::stdout().lock()).await;
             std::process::exit(code);
         }
+        Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,
         Some(Command::Sessions { rm }) => sessions_cli(rm),
         Some(Command::Auth { cmd }) => auth_cli(cmd).await,
         Some(Command::Init { upgrade }) => {
