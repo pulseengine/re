@@ -76,16 +76,33 @@ fn nested_git(root: &Path) -> Option<PathBuf> {
         };
         for e in entries.flatten() {
             let path = e.path();
-            if e.file_name() == ".git" && dir != root {
+            let own = dir == root && e.file_name() == ".git";
+            if !own && is_git_name(&e.file_name()) {
                 return Some(path);
             }
             let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            if is_dir && !(dir == root && e.file_name() == ".git") {
+            if is_dir && !own {
                 stack.push(path);
             }
         }
     }
     None
+}
+
+/// True for any name a case-insensitive file system, or HFS+ (which also drops some
+/// invisible code points), would resolve to `.git`.
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    const IGNORED: &[char] = &[
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}',
+        '\u{202c}', '\u{202d}', '\u{202e}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}',
+        '\u{206e}', '\u{206f}', '\u{feff}',
+    ];
+    let s: String = name
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !IGNORED.contains(c))
+        .collect();
+    s.eq_ignore_ascii_case(".git")
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {

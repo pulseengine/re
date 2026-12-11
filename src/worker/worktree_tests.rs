@@ -212,3 +212,25 @@ async fn repository_hooks_do_not_run_when_the_parent_commits() {
     assert!(wt.commit("worker w7").await.unwrap().sha.is_some());
     assert!(!marker.exists(), "a hook ran");
 }
+
+#[test]
+fn every_spelling_that_resolves_to_dot_git_counts() {
+    use std::ffi::OsStr;
+    for name in [".git", ".GIT", ".Git", ".g\u{200c}it", "\u{feff}.git"] {
+        assert!(is_git_name(OsStr::new(name)), "{name:?}");
+    }
+    for name in [".gitx", "git", ".gi", ".github"] {
+        assert!(!is_git_name(OsStr::new(name)), "{name:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_nested_repository_in_another_case_is_refused() {
+    let (repo, parent) = repo("nestcase");
+    let wt = Worktree::create(&repo, &parent, "w9", "main")
+        .await
+        .unwrap();
+    std::fs::create_dir_all(wt.path.join("sub/.GIT")).unwrap();
+    let e = wt.commit("worker w9").await.unwrap_err();
+    assert!(e.to_string().contains("nested git"), "{e}");
+}

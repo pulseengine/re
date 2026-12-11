@@ -31,6 +31,11 @@ exec "$@"
 const FAKE_RE: &str = r#"
 p=$(cat)
 case "$p" in
+linger*)
+  m=${p#linger }
+  (sleep 1; touch "$m") </dev/null >/dev/null 2>&1 &
+  echo '{"type":"final","status":"answered","exit_code":0,"answer":"bye"}'
+  exit 0 ;;
 env*)
   env > env.txt
   echo '{"type":"final","status":"answered","exit_code":0,"answer":"env"}'
@@ -198,4 +203,16 @@ async fn the_spawned_worker_sees_only_the_clean_environment() {
         .unwrap();
     assert_eq!(token.len(), 32, "the relay secret, not a provider token");
     assert!(env.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), "{env}");
+}
+
+#[tokio::test]
+async fn processes_the_worker_left_behind_die_before_the_parent_commits() {
+    let mut spec = setup("linger", "");
+    let marker = spec.workers_dir.join("late-write");
+    spec.prompt = format!("linger {}", marker.display());
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.stopped, None, "the worker ended by itself: {r:?}");
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(!marker.exists(), "a background process outlived the worker");
 }

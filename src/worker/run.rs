@@ -214,6 +214,7 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Child, ChildStdout)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
         .kill_on_drop(true)
+        .process_group(0)
         .spawn()
         .context("worker: cannot start zwinger")?;
     let mut stdin = child.stdin.take().context("worker: no stdin")?;
@@ -247,7 +248,12 @@ async fn watch(
             o.error = Some("killed after the stop grace period".into());
         }
     }
+    let pid = child.id();
     o.exit_code = child.wait().await.ok().and_then(|s| s.code());
+    // Anything the worker left running in its group goes too, before the parent commits.
+    if let Some(pid) = pid {
+        signal_group(pid, "-KILL");
+    }
     o
 }
 
@@ -279,10 +285,15 @@ async fn read_until(
 /// Ask the process to wind down: SIGTERM, which re exec answers with its final record.
 fn terminate(child: &Child) {
     if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        signal_group(pid, "-TERM");
     }
+}
+
+/// Signal the worker's whole process group (it was started as a group leader).
+fn signal_group(pid: u32, sig: &str) {
+    let _ = std::process::Command::new("/bin/kill")
+        .args([sig, "--", &format!("-{pid}")])
+        .status();
 }
 
 /// Commit what the worker left, remove its worktree, and build the report.
