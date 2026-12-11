@@ -37,5 +37,10 @@ path = "src/lib.rs"
 
 # rust-version 1.89 (for rivet-yaml) makes clippy suggest let-chains for 34 nested `if let`
 # sites in upstream code. Rewriting them is churn against upstream, so the lint stays off.
+[target.'cfg(unix)'.dev-dependencies]
+# waitpid and kill(pid, 0) in tests: whether a child is gone, without /bin/ps (setuid, refused
+# in sandboxes). Already in the lock file through tokio.
+libc = "0.2"
+
 [lints.clippy]
 collapsible_if = "allow"
