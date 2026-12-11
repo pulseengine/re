@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Gate for re's AADL model (architecture/re.aadl). Runs spar on Re::Host.Worker and fails unless:
-#   1. the vendored zwinger model is the one from the pinned zwinger tag (sha256 below);
+#   1. the vendored zwinger model is the one from the pinned zwinger commit (sha256 below);
 #   2. spar reports no errors, and the instance has the expected 15 components;
 #   3. every EMV2 flow is analysed: 8 from zwinger's node and 7 from re. A lower count means a
 #      claim dropped out of the analysis (as `extends` does today, pulseengine/spar#742);
@@ -11,9 +11,10 @@
 #      (supervisor's model_word path and its out propagation on report_out). spar ignores
 #      sinks, so closing it means removing that out propagation; that flips this check;
 #   7. known gap, pinned: spar's zwinger-profile emitter cannot express the relay's loopback
-#      port (Zwinger_Profile has no property for allow_loopback_ports), so the worker's network
-#      section stays hand-written in src/worker/profile.rs. Once it can, this fails, and the
-#      emitted fragment replaces the hand-written one.
+#      port. Zwinger_Profile has Loopback_Port since zwinger#122, but the emitter does not read
+#      it yet (pulseengine/spar#743), so the worker's network section stays hand-written in
+#      src/worker/profile.rs. Once it can, this fails, and the emitted fragment replaces the
+#      hand-written one.
 #
 # Usage: architecture/check.sh   (needs spar 0.50 or later and jq; SPAR overrides the binary)
 set -euo pipefail
@@ -23,13 +24,13 @@ spar="${SPAR:-spar}"
 files=("$dir/zwinger/zwinger.aadl" "$dir/zwinger/zwinger_profile.aadl" "$dir/re.aadl")
 fail=0
 
-# zwinger v0.1.6 (68a90dce3fed6751ff7476298dda951764d27991), architecture/*.aadl.
+# zwinger main 23942eabb2bd5c0a57506aa97be77645c5af131c (v0.1.6 plus zwinger#122), architecture/*.aadl.
 pins="75e9ab7ef0cd31a8be2cfe793b2bb3f96093955cb2d3f1f5e5bcdd95a7fbaf4b  zwinger.aadl
-69268956de2bd59417f9a8cb48b040b3e89eeb5784f4886d825b6aea804e1aae  zwinger_profile.aadl"
+d0015ecfde6d148b0126552d8ee612988926eb24114f6f92edec08a758f5fb04  zwinger_profile.aadl"
 if (cd "$dir/zwinger" && shasum -a 256 -c - >/dev/null <<<"$pins"); then
-  echo "ok   vendor: zwinger model matches zwinger v0.1.6"
+  echo "ok   vendor: zwinger model matches zwinger 23942ea"
 else
-  echo "FAIL vendor: architecture/zwinger/ differs from zwinger v0.1.6"; fail=1
+  echo "FAIL vendor: architecture/zwinger/ differs from zwinger 23942ea"; fail=1
 fi
 
 json="$("$spar" analyze --root Re::Host.Worker --format json "${files[@]}" 2>/dev/null)" || {

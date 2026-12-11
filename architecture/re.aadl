@@ -8,7 +8,7 @@
 -- artifacts/stpa-control-structure.yaml.
 --
 -- zwinger's own model is reused unchanged (architecture/zwinger/, vendored from zwinger
--- v0.1.6): `worker` is a Zwinger::Node.Confined, so zwinger's fail-closed claims are part of
+-- main 23942ea): `worker` is a Zwinger::Node.Confined, so zwinger's fail-closed claims are part of
 -- this model. re's part of the confined run, the `re exec` process, is the separate component
 -- `agent`: it is the command that runs as worker.session. It is not declared as an extension of
 -- Zwinger::Session, because spar does not carry EMV2 annexes through `extends`

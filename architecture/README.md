@@ -1,6 +1,6 @@
 # re architecture model
 
-`re.aadl` models a confined worker run as it is merged on `main`, in AADL v2.3. spar analyses it, and `check.sh` gates it. zwinger's model is reused unchanged: `zwinger/` holds `zwinger.aadl` and `zwinger_profile.aadl` from zwinger v0.1.6, pinned by sha256 in `check.sh`. The worker's sandbox is a `Zwinger::Node.Confined`, so zwinger's fail-closed claims are part of re's analysis.
+`re.aadl` models a confined worker run as it is merged on `main`, in AADL v2.3. spar analyses it, and `check.sh` gates it. zwinger's model is reused unchanged: `zwinger/` holds `zwinger.aadl` and `zwinger_profile.aadl` from zwinger main 23942ea (v0.1.6 plus zwinger#122, which adds `Zwinger_Profile::Loopback_Port`), pinned by sha256 in `check.sh`. The worker's sandbox is a `Zwinger::Node.Confined`, so zwinger's fail-closed claims are part of re's analysis.
 
 ```mermaid
 flowchart TD
@@ -36,7 +36,7 @@ The diagram is `spar emit --format mermaid --root Re::Host.Worker --max-depth 1`
 | `repo` | the repository the worktree belongs to | |
 
 ## What `check.sh` holds
-- The vendored zwinger model is zwinger v0.1.6.
+- The vendored zwinger model is zwinger main 23942ea. spar's emitter does not read `Loopback_Port` yet (pulseengine/spar#743).
 - The model instantiates 15 components with no spar errors.
 - All 15 EMV2 flows are analysed: 8 from zwinger and 7 from re. A lower count means a claim dropped out of the analysis.
 - No ItemCommission propagates. Nothing a confined session or a worker's worktree does becomes an action on the host that the profile or the parent did not grant.
