@@ -308,6 +308,8 @@ pub struct LlmClient {
     extra_headers: Vec<(String, String)>,
     /// Skip non-standard fields (`top_k`, `reasoning_effort`) the Copilot surface rejects.
     minimal_params: bool,
+    /// Optional request fields this endpoint accepts (see `crate::provider::Caps`).
+    caps: crate::provider::Caps,
     /// Optional GitHub Copilot backend for models that only exist there (merged model
     /// picker). When set and the requested model id is in `models`, the request goes to
     /// this base with Copilot identity headers instead of the local server.
@@ -362,8 +364,21 @@ impl LlmClient {
             chat_path: String::new(),
             extra_headers: Vec::new(),
             minimal_params: false,
+            caps: crate::provider::Caps::default(),
             copilot_backend: None,
         }
+    }
+
+    /// Chat path under the base URL (default `/v1/chat/completions`).
+    pub fn with_chat_path(mut self, path: &str) -> Self {
+        self.chat_path = path.to_string();
+        self
+    }
+
+    /// Optional request fields to send (named providers; the default sends all).
+    pub fn with_caps(mut self, caps: crate::provider::Caps) -> Self {
+        self.caps = caps;
+        self
     }
 
     /// Attach a GitHub Copilot backend so model ids listed here route to `api_base` with
@@ -414,10 +429,6 @@ impl LlmClient {
             "model": model,
             "messages": messages,
             "stream": true,
-            // Standard OpenAI field: ask for a final usage chunk with exact token counts.
-            // LM Studio/llmster and llama.cpp support it; servers that don't ignore unknown
-            // fields. Without it many servers omit `usage` entirely in streaming mode.
-            "stream_options": { "include_usage": true },
             "temperature": params.temperature,
             "top_p": params.top_p,
         });
@@ -426,17 +437,23 @@ impl LlmClient {
             body["max_tokens"] = serde_json::json!(mt);
         }
         let (base, path, token, minimal) = self.route_for(model);
+        // Standard OpenAI field: ask for a final usage chunk with exact token counts.
+        // LM Studio/llmster and llama.cpp support it; without it many servers omit `usage` in
+        // streaming mode. A provider with `stream_usage = false` does not get it.
+        if minimal || self.caps.stream_usage {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
 
         if let Some(k) = params.top_k {
             // Copilot's OpenAI-compatible surface rejects non-standard fields.
-            if !minimal {
+            if !minimal && self.caps.top_k {
                 body["top_k"] = serde_json::json!(k);
             }
         }
         // Qwen4 thinking control: top-level field, validated server-side (llmster 400s on an
         // unknown value listing the supported set). chat_template_kwargs variants are ignored.
         if let Some(e) = effort {
-            if !minimal {
+            if !minimal && self.caps.reasoning_effort {
                 body["reasoning_effort"] = serde_json::json!(e.as_str());
             }
         }
