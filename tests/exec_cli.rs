@@ -179,3 +179,63 @@ fn exec_writes_no_log_file_into_the_working_directory() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Accepts one request and never answers, so the turn waits until it is stopped.
+fn hanging_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let held = listener.accept();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        drop(held);
+    });
+    url
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_still_writes_the_final_record() {
+    let dir = temp("sigterm");
+    let url = hanging_server();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "[model]\nname = \"stub-model\"\n").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_re"))
+        .current_dir(&dir)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "exec",
+            "--server-url",
+            &url,
+        ])
+        .args(["--prompt", "wait", "--timeout", "30"])
+        .arg("--root")
+        .arg(dir.join("ws"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let t0 = std::time::Instant::now();
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "budget exit, not killed by the signal"
+    );
+    let last = json_lines(&out).last().unwrap().clone();
+    assert_eq!(
+        (last["type"].as_str(), last["budget"].as_str()),
+        (Some("final"), Some("stopped"))
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(8),
+        "{:?}",
+        t0.elapsed()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

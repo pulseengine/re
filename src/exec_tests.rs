@@ -380,6 +380,31 @@ async fn the_timeout_stops_a_hanging_server() {
 }
 
 #[tokio::test]
+async fn a_stop_request_ends_the_turn_with_a_final_record() {
+    let w = ws("stop");
+    let s = stub(vec![Reply::Hang]).await;
+    let a = args(&w, &s.url);
+    let t0 = Instant::now();
+    let stop = tokio::time::sleep(Duration::from_millis(200));
+    let mut buf = Vec::new();
+    let code = run_until(a, Some(w.config.clone()), &mut buf, stop).await;
+    let lines: Vec<Value> = String::from_utf8(buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let fin = lines.last().unwrap();
+    assert_eq!((code, fin["type"].as_str()), (EXIT_BUDGET, Some("final")));
+    assert_eq!(fin["budget"], "stopped");
+    assert_eq!(of_type(&lines, "budget")[0]["reason"], "stopped");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "stopped within the poll interval, not the grace: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_server_error_exits_one_with_the_reason() {
     let w = ws("error");
     let s = stub(vec![Reply::Status(500)]).await;

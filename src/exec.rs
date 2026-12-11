@@ -7,12 +7,14 @@
 //! written to stdout; logs go to stderr.
 //!
 //! Exit codes: 0 answered, 1 model or transport error, 2 bad arguments or configuration,
-//! 3 stopped by a budget (`--max-steps`, `--max-tokens`, `--timeout`), 4 the model asked
+//! 3 stopped by a budget (`--max-steps`, `--max-tokens`, `--timeout`) or by SIGTERM or
+//! SIGINT (budget `stopped`; the turn is cancelled and the final record still written), 4 the model asked
 //! for a tool outside `--tools` (the answer, if any, is still in the final record).
 //!
 //! Tools are only the built-ins named with `--tools` (none by default), every path they
 //! take must resolve inside `--root`, and no MCP server or subagent is started.
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,6 +82,47 @@ pub struct ExecArgs {
 /// Run `re exec` and return the process exit code. Every path, including bad arguments,
 /// ends with exactly one `final` record on `out`.
 pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i32 {
+    // Installed before anything else, so a signal during setup is not the default kill.
+    let stop = stop_signal();
+    run_until(args, config, out, stop).await
+}
+
+/// SIGTERM or SIGINT, whichever comes first. The handlers are installed when this is called,
+/// not when the future is first polled. A handler that cannot be installed never fires.
+#[cfg(unix)]
+fn stop_signal() -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let handlers = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
+    async move {
+        if let (Ok(mut term), Ok(mut int)) = handlers {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = int.recv() => return,
+            }
+        }
+        std::future::pending::<()>().await
+    }
+}
+
+#[cfg(not(unix))]
+fn stop_signal() -> impl Future<Output = ()> {
+    async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await
+        }
+    }
+}
+
+/// [`run`], stopping the turn when `stop` completes, as a budget named `stopped`.
+pub async fn run_until<W: Write>(
+    args: ExecArgs,
+    config: Option<PathBuf>,
+    out: W,
+    stop: impl Future<Output = ()>,
+) -> i32 {
     let mut out = Emitter { w: out };
     let started = Instant::now();
     let setup = match Setup::build(&args, config.as_deref()) {
@@ -101,7 +144,7 @@ pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i
         "tools": setup.allowed,
         "root": setup.root.display().to_string(),
     }));
-    let outcome = drive(&setup, &mut out).await;
+    let outcome = drive(&setup, &mut out, stop).await;
     out.emit(&outcome.final_record(started));
     outcome.exit_code
 }
@@ -321,7 +364,12 @@ fn check_tools(tools: &[String]) -> Result<Vec<String>> {
     Ok(names)
 }
 
-async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
+async fn drive<W: Write>(
+    s: &Setup,
+    out: &mut Emitter<W>,
+    stop: impl Future<Output = ()>,
+) -> Outcome {
+    tokio::pin!(stop);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
     let (agent, turn, prompt, c2) = (
@@ -330,13 +378,22 @@ async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
         s.prompt.clone(),
         cancel.clone(),
     );
-    let mut handle =
+    let handle =
         tokio::spawn(async move { agent.run_turn(Vec::new(), &prompt, &turn, tx, c2).await });
 
     let mut tally = Tally::new(s.allowed.clone(), s.max_tokens, s.turn.model.clone());
     let deadline = tokio::time::Instant::now() + s.timeout;
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        let next = tokio::select! {
+            r = tokio::time::timeout_at(deadline, rx.recv()) => r,
+            () = &mut stop => {
+                tally.budget = Some("stopped".into());
+                out.emit(&json!({ "type": "budget", "reason": "stopped" }));
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
+        };
+        match next {
             Ok(Some(ev)) => {
                 if let Some(line) = tally.on_event(ev) {
                     out.emit(&line);
@@ -356,7 +413,19 @@ async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
             }
         }
     }
-    let history = match tokio::time::timeout(CANCEL_GRACE, &mut handle).await {
+    let history = wind_down(handle, &mut tally).await;
+    tally.into_outcome(&history)
+}
+
+/// What `Agent::run_turn` returns: history, usage, timing.
+type TurnResult = anyhow::Result<(Vec<Value>, Option<(u64, u64)>, Option<(u64, f64)>)>;
+
+/// The turn's history once its task ends, waiting at most [`CANCEL_GRACE`] after a cancel.
+async fn wind_down(
+    mut handle: tokio::task::JoinHandle<TurnResult>,
+    tally: &mut Tally,
+) -> Vec<Value> {
+    match tokio::time::timeout(CANCEL_GRACE, &mut handle).await {
         Ok(Ok(Ok((history, _, _)))) => history,
         // A failed turn has no history: the outcome comes from the recorded errors.
         Ok(Ok(Err(e))) => {
@@ -372,8 +441,7 @@ async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
             tally.fail("agent task did not stop after cancel".into());
             Vec::new()
         }
-    };
-    tally.into_outcome(&history)
+    }
 }
 
 /// What the event stream has said so far, and the JSONL line each event becomes.
