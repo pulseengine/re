@@ -384,6 +384,8 @@ impl Registry {
         let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
+            // Never re's own stdin: under a worker it carries the model channel.
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -1471,6 +1473,36 @@ mod tests {
         // missing argument → clean error
         let o = reg.run("bash", &json!({})).await;
         assert!(!o.ok && o.output.contains("command"), "{}", o.output);
+    }
+
+    /// re's stdin is a pipe here, kept open, as under a worker where it carries the model
+    /// channel. A command that reads stdin must see it closed, not block on that pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_commands_never_read_res_stdin() {
+        let dir = tmpdir("sh-stdin");
+        let reg = Registry::new(dir.path.clone(), &["bash".into()]);
+        let mut fds = [0i32; 2];
+        // SAFETY: plain libc calls on descriptors this test owns; fd 0 is restored below.
+        let saved = unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let saved = libc::dup(0);
+            assert_eq!(libc::dup2(fds[0], 0), 0);
+            saved
+        };
+        let o = tokio::time::timeout(
+            Duration::from_secs(5),
+            reg.run("bash", &json!({"command":"cat; echo read-done"})),
+        )
+        .await;
+        unsafe {
+            libc::dup2(saved, 0);
+            libc::close(saved);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let o = o.expect("the command blocked on re's stdin");
+        assert!(o.ok && o.output.contains("read-done"), "{}", o.output);
     }
 
     #[tokio::test]
