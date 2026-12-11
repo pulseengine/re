@@ -283,7 +283,7 @@ async fn a_restricted_run_fetches_only_prompt_and_result_urls() {
     let json = r#"{"results":[{"type":"organic","title":"R","url":"http://127.0.0.1:1/result","snippet":""}]}"#;
     let base = server(vec![("/s?text=q&limit=8", "200 OK", json.into())]).await;
     let mut reg = registry_with(vec![configured(EngineKind::Openserp, format!("{base}/s"))]);
-    reg.restrict_fetches_to_urls_in("Read http://127.0.0.1:1/doc and report.");
+    reg.confine_web("Read http://127.0.0.1:1/doc and report.");
     let fetch = |u: &str| serde_json::json!({ "url": u });
 
     // Not in the prompt: refused before any connection.

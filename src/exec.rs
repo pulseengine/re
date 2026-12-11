@@ -97,7 +97,11 @@ pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i
         "root": setup.root.display().to_string(),
     }));
     let outcome = drive(&setup, &mut out).await;
-    out.emit(&outcome.final_record(started));
+    let mut record = outcome.final_record(started);
+    // Every search query and page fetch, sent or refused, in full (tool_start events carry
+    // only a preview of the arguments).
+    record["web"] = json!(setup.registry.web_log().unwrap_or_default());
+    out.emit(&record);
     outcome.exit_code
 }
 
@@ -116,6 +120,8 @@ impl<W: Write> Emitter<W> {
 
 struct Setup {
     agent: Arc<Agent>,
+    /// Kept for the web log in the final record.
+    registry: Arc<Registry>,
     turn: TurnConfig,
     prompt: String,
     allowed: Vec<String>,
@@ -157,11 +163,13 @@ impl Setup {
         let mut registry = Registry::confined(root.clone(), &allowed);
         cfg.web.validate().map_err(anyhow::Error::msg)?;
         registry.set_web(cfg.web.clone());
-        registry.restrict_fetches_to_urls_in(&prompt);
-        let mut agent = Agent::new(client, Arc::new(registry));
+        registry.confine_web(&prompt);
+        let registry = Arc::new(registry);
+        let mut agent = Agent::new(client, registry.clone());
         agent.set_max_steps(Some(args.max_steps));
         Ok(Self {
             agent: Arc::new(agent),
+            registry,
             turn,
             prompt,
             allowed,

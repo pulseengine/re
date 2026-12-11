@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 mod confine;
 pub mod engines;
+mod headless_web;
+mod query_guard;
 mod seen;
 #[cfg(any(test, kani))]
 mod address_spec;
@@ -91,8 +93,9 @@ pub struct Registry {
     confined: bool,
     /// Search engines for `web_fetch` queries (`[web]`; default Bing, then DuckDuckGo).
     web: engines::WebConfig,
-    /// Headless runs: the only URLs `web_fetch` may open (`seen.rs`); `None` = any.
-    seen: Option<seen::SeenUrls>,
+    /// Headless runs: which URLs `web_fetch` may open and which queries it may send, with a
+    /// record of both (`headless_web.rs`); `None` = no limits (the TUI).
+    headless: Option<headless_web::HeadlessWeb>,
 }
 
 impl Registry {
@@ -114,7 +117,7 @@ impl Registry {
             subagents: None,
             confined: false,
             web: engines::WebConfig::default(),
-            seen: None,
+            headless: None,
         }
     }
 
@@ -141,10 +144,15 @@ impl Registry {
     }
 
     /// Attach the LSP manager (called once from startup after config is loaded).
-    /// From now on `web_fetch` opens only URLs written in `text` (the task prompt) or shown
-    /// in a search result since (`seen.rs`).
-    pub fn restrict_fetches_to_urls_in(&mut self, text: &str) {
-        self.seen = Some(seen::SeenUrls::from_text(text));
+    /// Headless web rules (`headless_web.rs`): `web_fetch` opens only URLs written in
+    /// `prompt` or shown in a search result since, and queries pass the query guard.
+    pub fn confine_web(&mut self, prompt: &str) {
+        self.headless = Some(headless_web::HeadlessWeb::new(prompt, &self.root));
+    }
+
+    /// Every query and fetch of a headless run with its outcome; `None` outside one.
+    pub fn web_log(&self) -> Option<Vec<Value>> {
+        self.headless.as_ref().map(headless_web::HeadlessWeb::log)
     }
 
     /// Search engines for `web_fetch` queries, from `[web]` in the config.
@@ -436,14 +444,8 @@ impl Registry {
             if args.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
                 return ToolOutcome::err("give exactly one of `url` or `query`, not both");
             }
-            if let Some(seen) = &self.seen {
-                if !seen.allows(url) {
-                    return ToolOutcome::err(format!(
-                        "not fetched: {} did not appear in the task or in a search result in this run; \
-                         only those URLs can be fetched",
-                        first_line_capped(url.trim(), 200)
-                    ));
-                }
+            if let Some(Err(e)) = self.headless.as_ref().map(|h| h.check_fetch(url)) {
+                return ToolOutcome::err(e);
             }
             return self.fetch_page(url.trim()).await;
         }
@@ -453,6 +455,9 @@ impl Registry {
         };
         if query.trim().is_empty() {
             return ToolOutcome::err("query is empty");
+        }
+        if let Some(Err(e)) = self.headless.as_ref().map(|h| h.check_query(&query)) {
+            return ToolOutcome::err(e);
         }
         // Invalid `[web]` refuses rather than falling back to the default engines, so a query
         // meant for a self-hosted service never goes to Bing.
@@ -536,8 +541,8 @@ impl Registry {
         let mut out = String::new();
         for (i, r) in results.iter().take(shown).enumerate() {
             out.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            if let Some(seen) = &self.seen {
-                seen.add(&r.url);
+            if let Some(h) = &self.headless {
+                h.shown(&r.url);
             }
             if !r.snippet.is_empty() {
                 let s: String = r.snippet.chars().take(WEB_SNIPPET_CAP_CHARS).collect();
