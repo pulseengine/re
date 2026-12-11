@@ -16,4 +16,4 @@ prefixes = ["artifacts/", "ci-controls/"]
 [workflows]
 
 [workflows.job_outputs]     # HAND-MAINTAINED: job -> the classes it reads
-test = ["build"]
+ci = ["build"]

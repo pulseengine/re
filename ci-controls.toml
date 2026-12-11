@@ -14,10 +14,25 @@ stderr_or_stdout_matches = "H-999"
 
 [[control]]
 id = "cargo-test-red-on-failing-test"
-check = "Build and test"
+check = "ci / cargo test"
 run = "cargo test --locked --no-fail-fast"
 plant = "ci-controls/cargo-test-planted-failure"
 stderr_or_stdout_matches = "planted_failure"
+timeout = 1800
+
+[[control]]
+id = "cargo-fmt-red-on-unformatted-file"
+check = "ci / cargo fmt"
+run = "cargo fmt --check"
+plant = "ci-controls/cargo-fmt-planted-unformatted"
+stderr_or_stdout_matches = "zz_planted_unformatted"
+
+[[control]]
+id = "cargo-clippy-red-on-warning"
+check = "ci / cargo clippy"
+run = "cargo clippy --locked --all-targets -- -D warnings"
+plant = "ci-controls/cargo-clippy-planted-lint"
+stderr_or_stdout_matches = "manual_contains"
 timeout = 1800
 
 # A missing Cargo.lock is the stale lock the baseline's supply job must refuse.
@@ -39,13 +54,13 @@ stderr_or_stdout_matches = "is not pinned"
 [[control]]
 id = "required-sees-failure"
 check = "aggregator: required / verdict"
-run = "varve run jig verdict --needs ci-controls/fixtures/needs.json --workflow .github/workflows/ci.yml --never-skip 'rivet controls'"
+run = "varve run jig verdict --needs ci-controls/fixtures/needs.json --workflow .github/workflows/pulseengine.yml --never-skip 'rivet controls'"
 plant = "ci-controls/required-sees-failure"
-stderr_or_stdout_matches = "job .test. result is failure"
+stderr_or_stdout_matches = "job .ci. result is failure"
 
 [[control]]
 id = "required-sees-selected-skip"
 check = "aggregator: required / verdict"
-run = "varve run jig verdict --needs ci-controls/fixtures/needs.json --workflow .github/workflows/ci.yml --never-skip 'rivet controls'"
+run = "varve run jig verdict --needs ci-controls/fixtures/needs.json --workflow .github/workflows/pulseengine.yml --never-skip 'rivet controls'"
 plant = "ci-controls/required-sees-selected-skip"
 stderr_or_stdout_matches = "class .build. was selected"
