@@ -890,7 +890,7 @@ pub fn upgrade_allow_tools(allow: &[String]) -> (Vec<String>, Vec<String>) {
         }
     }
     for spec in builtin_specs() {
-        if !out.iter().any(|t| *t == spec.name) {
+        if !out.contains(&spec.name) {
             changes.push(format!("added `{}`", spec.name));
             out.push(spec.name);
         }
