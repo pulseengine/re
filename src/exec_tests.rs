@@ -621,3 +621,27 @@ async fn a_run_without_web_has_an_empty_web_log() {
     let (_, _, last) = exec(args(&w, &model.url), &w).await;
     assert_eq!(last["web"], json!([]));
 }
+
+#[test]
+fn web_with_tools_that_change_things_is_warned_about() {
+    let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(web_with_effects(&t(&["read", "web_fetch"])), None);
+    assert_eq!(web_with_effects(&t(&["write", "bash"])), None);
+    let w = web_with_effects(&t(&["web_fetch", "read", "bash", "edit"])).unwrap();
+    assert!(w.starts_with("web_fetch together with edit, bash:"), "{w}");
+}
+
+#[tokio::test]
+async fn the_start_record_carries_the_warning() {
+    let w = ws("warn");
+    let model = stub(vec![text("done", (1, 1))]).await;
+    let mut a = args(&w, &model.url);
+    a.tools = vec!["web_fetch".into(), "write".into()];
+    let (_, events, _) = exec(a, &w).await;
+    let start = of_type(&events, "start")[0];
+    assert!(start["warning"].as_str().unwrap().contains("together with write"), "{start}");
+    let w2 = ws("nowarn");
+    let model2 = stub(vec![text("done", (1, 1))]).await;
+    let (_, events2, _) = exec(args(&w2, &model2.url), &w2).await;
+    assert!(of_type(&events2, "start")[0].get("warning").is_none());
+}

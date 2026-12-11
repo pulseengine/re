@@ -90,12 +90,16 @@ pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i
             return outcome.exit_code;
         }
     };
-    out.emit(&json!({
+    let mut start = json!({
         "type": "start",
         "model": setup.turn.model,
         "tools": setup.allowed,
         "root": setup.root.display().to_string(),
-    }));
+    });
+    if let Some(w) = web_with_effects(&setup.allowed) {
+        start["warning"] = json!(w);
+    }
+    out.emit(&start);
     let outcome = drive(&setup, &mut out).await;
     let mut record = outcome.final_record(started);
     // Every search query and page fetch, sent or refused, in full (tool_start events carry
@@ -103,6 +107,21 @@ pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i
     record["web"] = json!(setup.registry.web_log().unwrap_or_default());
     out.emit(&record);
     outcome.exit_code
+}
+
+/// Web content and tools with effects in one run: a page the model reads can steer what it
+/// writes or runs. Allowed (the caller chose the tools), but said at the start of the record.
+fn web_with_effects(tools: &[String]) -> Option<String> {
+    let effects: Vec<&str> = ["write", "edit", "bash"]
+        .into_iter()
+        .filter(|t| tools.iter().any(|x| x == t))
+        .collect();
+    (tools.iter().any(|t| t == "web_fetch") && !effects.is_empty()).then(|| {
+        format!(
+            "web_fetch together with {}: text from the web can steer what this run changes",
+            effects.join(", ")
+        )
+    })
 }
 
 struct Emitter<W: Write> {

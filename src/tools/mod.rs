@@ -150,6 +150,14 @@ impl Registry {
         self.headless = Some(headless_web::HeadlessWeb::new(prompt, &self.root));
     }
 
+    /// `text` framed as untrusted web content in a headless run, unchanged otherwise.
+    fn framed(&self, source: &str, text: String) -> String {
+        match &self.headless {
+            Some(h) => h.frame(source, &text),
+            None => text,
+        }
+    }
+
     /// Every query and fetch of a headless run with its outcome; `None` outside one.
     pub fn web_log(&self) -> Option<Vec<Value>> {
         self.headless.as_ref().map(headless_web::HeadlessWeb::log)
@@ -523,7 +531,7 @@ impl Registry {
         let text = if is_html { html_to_text(&body) } else { body };
         ToolOutcome {
             ok: true,
-            output: cap(&format!("{url}\n\n{text}")),
+            output: self.framed(&url, cap(&format!("{url}\n\n{text}"))),
             diff: None,
             summary: format!("web_fetch: {url}"),
             lsp_before: None,
@@ -551,7 +559,7 @@ impl Registry {
         }
         ToolOutcome {
             ok: true,
-            output: cap(&out),
+            output: self.framed("a web search", cap(&out)),
             diff: None,
             summary: format!(
                 "web_fetch: {} result{} for `{}`",
