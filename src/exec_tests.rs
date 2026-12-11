@@ -39,15 +39,21 @@ fn tool_call(name: &str, args: Value, usage: (u64, u64)) -> Reply {
 struct Stub {
     url: String,
     bodies: Arc<Mutex<Vec<String>>>,
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Stub {
     fn requests(&self) -> Vec<String> {
         self.bodies.lock().unwrap().clone()
     }
+
+    /// Request heads (request line and headers), in arrival order.
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
 }
 
-async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+async fn read_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
     loop {
         let n = sock.read(&mut chunk).await.unwrap_or(0);
@@ -68,10 +74,10 @@ async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
             })
             .unwrap_or(0usize);
         if buf.len() >= split + 4 + len {
-            return text[split + 4..].to_string();
+            return (text[..split].to_string(), text[split + 4..].to_string());
         }
     }
-    String::new()
+    (String::new(), String::new())
 }
 
 /// Serves `script` one reply per request; requests past the end get a 500.
@@ -80,9 +86,12 @@ async fn stub(script: Vec<Reply>) -> Stub {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let seen = bodies.clone();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen_heads = heads.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let body = read_request(&mut sock).await;
+            let (head, body) = read_request(&mut sock).await;
+            seen_heads.lock().unwrap().push(head);
             let n = {
                 let mut b = seen.lock().unwrap();
                 b.push(body);
@@ -105,7 +114,7 @@ async fn stub(script: Vec<Reply>) -> Stub {
             });
         }
     });
-    Stub { url, bodies }
+    Stub { url, bodies, heads }
 }
 
 struct Ws {
@@ -631,4 +640,49 @@ async fn provider_selection_errors_are_bad_arguments() {
         let err = fin["error"].as_str().unwrap_or_default();
         assert!(err.contains(want), "want {want:?}, got {err:?}");
     }
+}
+
+#[tokio::test]
+async fn a_token_file_reaches_the_server_and_never_the_run_record() {
+    let w = ws("prov-tokfile");
+    let key = w.base.join("key-dir-7731").join("mistral.key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "sk-from-file-5521\n").unwrap();
+    let s = stub(vec![text("ok", (5, 1))]).await;
+    let entry = format!(
+        "[[provider]]\nname = \"m\"\nurl = \"URL\"\ntoken_file = \"{}\"\n",
+        key.display()
+    );
+    provider_config(&w, &s.url, &entry);
+    let mut buf = Vec::new();
+    let code = run(with_provider(&w, "m"), Some(w.config.clone()), &mut buf).await;
+    let record = String::from_utf8(buf).unwrap();
+    assert_eq!(code, EXIT_ANSWERED, "{record}");
+    assert!(
+        s.heads()[0]
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer sk-from-file-5521")),
+        "{:?}",
+        s.heads()
+    );
+    for secret in ["sk-from-file-5521", "key-dir-7731", "mistral.key"] {
+        assert!(
+            !record.contains(secret),
+            "{secret} in the run record:\n{record}"
+        );
+    }
+    // A missing file: bad arguments, a message a person can act on, and still no path.
+    std::fs::remove_file(&key).unwrap();
+    let (code, ev, fin) = exec(with_provider(&w, "m"), &w).await;
+    assert_eq!(code, EXIT_BAD_ARGS, "{fin}");
+    let err = fin["error"].as_str().unwrap_or_default();
+    assert!(
+        err.starts_with("provider m: cannot read token_file: "),
+        "{err}"
+    );
+    let all = serde_json::to_string(&ev).unwrap();
+    assert!(
+        !all.contains("key-dir-7731"),
+        "path in the run record: {all}"
+    );
 }
