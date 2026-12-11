@@ -305,6 +305,7 @@ async fn watch(
         .serve(&mut reader, &mut input, no_progress, Some(until))
         .await;
     if end == Ok(End::Silent) {
+        host.stop_sent();
         o.stopped = Some(if Instant::now() >= until {
             "past its time limit".into()
         } else {

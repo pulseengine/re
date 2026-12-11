@@ -80,6 +80,8 @@ pub struct Host {
     pub refused: u64,
     /// A line read in part, kept across reads that a timeout or a stop cut off.
     lines: LineReader,
+    /// Set once the worker was told to stop: from then on only its final record is accepted.
+    stopping: bool,
 }
 
 impl Host {
@@ -94,7 +96,13 @@ impl Host {
             forwarded: 0,
             refused: 0,
             lines: LineReader::default(),
+            stopping: false,
         })
+    }
+
+    /// The worker was told to stop: any further request is a violation.
+    pub fn stop_sent(&mut self) {
+        self.stopping = true;
     }
 
     /// Serve the worker until it sends its final record, closes stdout, stays silent for
@@ -147,6 +155,7 @@ impl Host {
             let (status, text) = tokio::select! {
                 biased;
                 extra = lines.read(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
+                () = until(deadline) => return Ok(End::Silent),
                 answer = self.forward(body) => answer,
             };
             let msg = ParentMsg::Response {
@@ -155,9 +164,10 @@ impl Host {
                 status,
                 body: text,
             };
-            let by = Instant::now() + gap;
+            let by = deadline.map_or(Instant::now() + gap, |d| d.min(Instant::now() + gap));
             match timeout_at(by, channel::write_line(w, &msg)).await {
                 Ok(Ok(())) => {}
+                Err(_) if deadline.is_some_and(|d| Instant::now() >= d) => return Ok(End::Silent),
                 _ => return Err(self.violation("the worker does not read its answers".into())),
             }
         }
@@ -178,6 +188,9 @@ impl Host {
 
     /// The body to forward for request `id`, or the violation it is.
     fn admit(&mut self, id: u64, mut body: Value) -> Result<Value, Violation> {
+        if self.stopping {
+            return Err(self.violation("a request after the stop".into()));
+        }
         if id != self.next_id {
             return Err(self.violation(format!("request {id}, expected {}", self.next_id)));
         }
@@ -254,6 +267,14 @@ impl Host {
             buf.extend_from_slice(&chunk);
         }
         (status, String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// Resolves at `deadline`, never without one.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
     }
 }
 

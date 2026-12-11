@@ -432,3 +432,47 @@ async fn a_line_cut_off_by_a_timeout_is_continued_not_dropped() {
     );
     assert!(seen.lock().unwrap().is_empty());
 }
+
+/// The deadline holds while a request waits on a slow provider, not only between lines.
+#[tokio::test]
+async fn the_deadline_ends_a_pending_request() {
+    let (url, _seen) = upstream(Duration::from_secs(5)).await;
+    let mut host = Host::new(up(url, "", 5)).unwrap();
+    let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+    let mut r = BufReader::new(host_in);
+    let mut out = Vec::new();
+    to_host
+        .write_all(request(1, WORKER_MODEL).as_bytes())
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let by = Some(Instant::now() + Duration::from_millis(300));
+    let end = host.serve(&mut r, &mut out, GAP, by).await;
+    assert_eq!(end, Ok(End::Silent));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// After the stop only the final record counts: a new request is a violation, not forwarded.
+#[tokio::test]
+async fn a_request_after_the_stop_is_a_violation() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut host = Host::new(up(url, "", 5)).unwrap();
+    host.stop_sent();
+    let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+    let mut r = BufReader::new(host_in);
+    let mut out = Vec::new();
+    to_host
+        .write_all(request(1, WORKER_MODEL).as_bytes())
+        .await
+        .unwrap();
+    let end = host.serve(&mut r, &mut out, GAP, None).await;
+    assert!(
+        matches!(&end, Err(Violation(why)) if why.contains("after the stop")),
+        "{end:?}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}

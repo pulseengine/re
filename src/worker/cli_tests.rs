@@ -134,3 +134,26 @@ fn the_token_file_is_a_secret_the_worker_is_denied() {
             .is_empty()
     );
 }
+
+/// Every configured provider's token file is denied, not only the task's, and a linked token
+/// file is denied under the path it points to as well.
+#[cfg(unix)]
+#[test]
+fn every_providers_token_file_is_denied_also_behind_a_link() {
+    let d = dir("secrets-all");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::write(d.join("real-tok"), "other\n").unwrap();
+    let link = d.join("link-tok");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(d.join("real-tok"), &link).unwrap();
+    let mut cfg = config();
+    let mut other = cfg.providers[0].clone();
+    other.name = "other".into();
+    other.token_file = link.display().to_string();
+    cfg.providers.push(other);
+    let task = task_at(&d, TASK).unwrap();
+    let s = spec(task, &d, &cfg, PathBuf::new()).unwrap();
+    assert!(s.secrets.contains(&link), "{:?}", s.secrets);
+    let real = d.join("real-tok").canonicalize().unwrap();
+    assert!(s.secrets.contains(&real), "{:?}", s.secrets);
+}
