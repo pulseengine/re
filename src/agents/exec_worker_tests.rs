@@ -140,13 +140,24 @@ mod child {
     async fn dropping_the_turn_kills_the_child() {
         let (dir, w) = script("kill", "echo $$ > \"$(dirname \"$0\")/pid\"; exec sleep 30");
         let pidfile = dir.0.join("pid");
-        let turn = w.run_turn("x".into());
-        let r = tokio::time::timeout(Duration::from_millis(500), turn).await;
-        assert!(r.is_err(), "the stand-in should still be running: {r:?}");
+        let mut turn = Box::pin(w.run_turn("x".into()));
+        // Wait until the stand-in has started (a loaded machine may take a while).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&pidfile).map_or(true, |p| p.trim().is_empty()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in never started"
+            );
+            tokio::select! {
+                r = &mut turn => panic!("the stand-in should still be running: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        drop(turn);
         let pid = std::fs::read_to_string(&pidfile).unwrap();
         let pid = pid.trim();
         let mut ok = false;
-        for _ in 0..40 {
+        for _ in 0..100 {
             if stopped(pid) {
                 ok = true;
                 break;
