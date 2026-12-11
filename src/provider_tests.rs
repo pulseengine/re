@@ -101,3 +101,76 @@ fn chat_path_cannot_move_the_request_to_another_host() {
     p.chat_path = "/v1/chat/completions".into();
     assert!(p.client(None).is_ok());
 }
+
+fn temp_file(tag: &str, content: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("re-token-{tag}-{}", std::process::id()));
+    std::fs::write(&p, content).unwrap();
+    p
+}
+
+#[test]
+fn a_token_file_is_read_from_the_path_or_the_named_variable() {
+    let f = temp_file("ok", "sk-test-1\n");
+    let path = f.display().to_string();
+    let direct = read_token_file("p", &path, |_| None).unwrap();
+    assert_eq!(direct, "sk-test-1", "trimmed");
+    let via_var = read_token_file("p", "$KEY_FILE", |v| {
+        (v == "KEY_FILE").then(|| path.clone())
+    });
+    assert_eq!(via_var.unwrap(), "sk-test-1");
+    std::fs::remove_file(f).ok();
+}
+
+#[test]
+fn token_file_errors_name_the_variable_never_the_path() {
+    let missing = std::env::temp_dir().join("re-token-missing-41/key");
+    let missing = missing.display().to_string();
+    let empty = temp_file("empty", " \n");
+    let empty_path = empty.display().to_string();
+    let cases = [
+        ("$KEY_FILE", None, "provider p: $KEY_FILE is not set"),
+        (
+            "$KEY_FILE",
+            Some(missing.clone()),
+            "provider p: cannot read the file named by $KEY_FILE: ",
+        ),
+        (
+            "$KEY_FILE",
+            Some(empty_path.clone()),
+            "provider p: the file named by $KEY_FILE is empty",
+        ),
+    ];
+    for (spec, value, want) in cases {
+        let err = read_token_file("p", spec, |_| value.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with(want), "want {want:?}, got {err:?}");
+        assert!(
+            !err.contains(&missing) && !err.contains(&empty_path),
+            "path leaked: {err}"
+        );
+    }
+    let err = read_token_file("p", &missing, |_| None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("provider p: cannot read token_file: "),
+        "{err}"
+    );
+    assert!(!err.contains(&missing), "path leaked: {err}");
+    std::fs::remove_file(empty).ok();
+}
+
+#[test]
+fn token_env_and_token_file_exclude_each_other() {
+    let p = ProviderConfig {
+        name: "p".into(),
+        token_env: "PATH".into(),
+        token_file: "$KEY_FILE".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        p.token().unwrap_err().to_string(),
+        "provider p: set token_env or token_file, not both"
+    );
+}
