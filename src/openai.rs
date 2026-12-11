@@ -211,13 +211,15 @@ impl AssistantTurn {
     /// `apply()` (synthetic when the provider omits them), so echoed calls and `tool_call_id`
     /// results always pair up — strict servers reject unmatched ids.
     pub fn real_tool_calls(&self) -> Vec<&ToolCallPart> {
-        self.tool_calls.iter().filter(|t| !t.name.is_empty()).collect()
+        self.tool_calls
+            .iter()
+            .filter(|t| !t.name.is_empty())
+            .collect()
     }
 
     /// `true` when the server asked us to run tools.
     pub fn wants_tools(&self) -> bool {
-        !self.real_tool_calls().is_empty()
-            || self.finish_reason.as_deref() == Some("tool_calls")
+        !self.real_tool_calls().is_empty() || self.finish_reason.as_deref() == Some("tool_calls")
     }
 }
 
@@ -367,7 +369,12 @@ impl LlmClient {
     /// Attach a GitHub Copilot backend so model ids listed here route to `api_base` with
     /// Copilot identity headers while everything else keeps using the local server. Used by
     /// the merged model picker (local + Copilot models in one list).
-    pub fn add_copilot_backend(mut self, api_base: &str, token: &str, model_ids: &[String]) -> Self {
+    pub fn add_copilot_backend(
+        mut self,
+        api_base: &str,
+        token: &str,
+        model_ids: &[String],
+    ) -> Self {
         self.copilot_backend = Some(CopilotBackend {
             base_url: api_base.trim().trim_end_matches('/').to_string(),
             token: token.to_string(),
@@ -518,7 +525,11 @@ fn parse_chunk(data: &str) -> Result<Vec<ChunkEvent>> {
                 .or_else(|| usage.get("cached_tokens"))
                 .and_then(Value::as_u64);
             if let Some(n) = cached {
-                tracing::info!(prompt = p, cached = n, "prompt cache: {n}/{p} prompt tokens cached");
+                tracing::info!(
+                    prompt = p,
+                    cached = n,
+                    "prompt cache: {n}/{p} prompt tokens cached"
+                );
             }
             out.push(ChunkEvent::Done {
                 finish_reason: None,
@@ -710,9 +721,15 @@ mod tests {
 
         // Placeholder parts (no name) are never executed or echoed.
         let mut t3 = AssistantTurn::default();
-        t3.apply(&ChunkEvent::Done { finish_reason: Some("tool_calls".into()), usage: None });
+        t3.apply(&ChunkEvent::Done {
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        });
         assert!(t3.wants_tools()); // finish_reason says tools…
-        assert!(t3.real_tool_calls().is_empty(), "…but there is nothing to run");
+        assert!(
+            t3.real_tool_calls().is_empty(),
+            "…but there is nothing to run"
+        );
     }
 
     #[test]
@@ -730,7 +747,9 @@ mod tests {
             r#"{"prompt_tokens":2000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":1800}}"#,
             r#"{"prompt_tokens":2000,"completion_tokens":7,"cached_tokens":1800}"#,
         ] {
-            let turn = feed(&[&format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{usage}}}"#)]);
+            let turn = feed(&[&format!(
+                r#"{{"choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{usage}}}"#
+            )]);
             assert_eq!(turn.usage, Some((2000, 7)), "{usage}");
         }
     }
@@ -753,7 +772,10 @@ mod tests {
             "top_p": 0.95,
             "max_tokens": 100,
         });
-        assert_eq!(body["stream_options"]["include_usage"], serde_json::json!(true));
+        assert_eq!(
+            body["stream_options"]["include_usage"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]
@@ -813,7 +835,10 @@ mod tests {
             assert!(ReasoningEffort::parse(s).is_some(), "{s} must parse");
         }
         for s in ["off", "disabled", "min", "med", "X-HIGH", " High "] {
-            assert!(ReasoningEffort::parse(s).is_some(), "{s:?} alias must parse");
+            assert!(
+                ReasoningEffort::parse(s).is_some(),
+                "{s:?} alias must parse"
+            );
         }
         assert!(ReasoningEffort::parse("ultra").is_none());
     }
@@ -858,8 +883,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "live llmster server — needs RE_LLMSTER_URL or the default host"]
     async fn live_reasoning_effort_controls_thinking() {
-        let base = std::env::var("RE_LLMSTER_URL")
-            .unwrap_or_else(|_| "http://192.168.2.227:1234".into());
+        let base =
+            std::env::var("RE_LLMSTER_URL").unwrap_or_else(|_| "http://192.168.2.227:1234".into());
         let client = LlmClient::new(&base, "");
 
         async fn drain(client: &LlmClient, effort: Option<ReasoningEffort>) -> (usize, usize) {
@@ -903,15 +928,17 @@ mod tests {
     fn copilot_backend_routes_only_its_models() {
         // Merged-picker routing: ids in the Copilot set go to the Copilot endpoint with
         // minimal params; everything else keeps the local server's base/path/params.
-        let client = LlmClient::new("http://local.test:1234", "loc-token")
-            .add_copilot_backend(
-                "https://api.enterprise.copilot.github.com/",
-                "cp-token",
-                &["gpt-4o".to_string(), "claude-sonnet-4.5".to_string()],
-            );
+        let client = LlmClient::new("http://local.test:1234", "loc-token").add_copilot_backend(
+            "https://api.enterprise.copilot.github.com/",
+            "cp-token",
+            &["gpt-4o".to_string(), "claude-sonnet-4.5".to_string()],
+        );
 
         let (base, path, token, minimal) = client.route_for("gpt-4o");
-        assert_eq!(base, "https://api.enterprise.copilot.github.com", "trailing slash trimmed");
+        assert_eq!(
+            base, "https://api.enterprise.copilot.github.com",
+            "trailing slash trimmed"
+        );
         assert_eq!(path, "/chat/completions");
         assert_eq!(token, Some("cp-token"));
         assert!(minimal, "copilot requests drop top_k/reasoning_effort");
@@ -944,14 +971,27 @@ mod tests {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
             let first = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
             let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes()).await;
+            let _ = sock
+                .write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes())
+                .await;
             let _ = sock.write_all(b"64\r\ndata: {\"cho").await;
             let _ = sock.shutdown().await; // close with the chunk unfinished
         });
         let client = LlmClient::new(&format!("http://{addr}"), "");
-        let params = SamplingParams { temperature: 0.2, top_p: 0.9, top_k: None, max_tokens: None };
+        let params = SamplingParams {
+            temperature: 0.2,
+            top_p: 0.9,
+            top_k: None,
+            max_tokens: None,
+        };
         let mut src = client
-            .chat_stream("m", &[json!({"role":"user","content":"x"})], &[], &params, None)
+            .chat_stream(
+                "m",
+                &[json!({"role":"user","content":"x"})],
+                &[],
+                &params,
+                None,
+            )
             .await
             .expect("chat_stream");
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
@@ -969,6 +1009,9 @@ mod tests {
         let err = err.expect("a cut connection must surface as an error");
         println!("USER SEES: stream failed: {err}");
         assert!(err.starts_with("stream error"), "{err}");
-        assert!(err.matches(": ").count() >= 2, "the cause is in the chain, not only the wrapper: {err}");
+        assert!(
+            err.matches(": ").count() >= 2,
+            "the cause is in the chain, not only the wrapper: {err}"
+        );
     }
 }
