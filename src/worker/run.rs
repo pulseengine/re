@@ -194,13 +194,32 @@ struct Place<'a> {
 
 async fn supervise(spec: &Spec, at: &Place<'_>) -> Outcome {
     match spawn(spec, at).await {
-        Ok((child, out)) => watch(child, out, spec.no_progress, spec.grace).await,
+        Ok((group, out)) => watch(group, out, spec.no_progress, spec.grace).await,
         Err(e) => Outcome::failed(e.to_string()),
     }
 }
 
-async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Child, ChildStdout)> {
+/// The worker and the keeper that leads its process group. The keeper (`/bin/sleep`) is
+/// reaped last, so the group id cannot be reused while the parent still signals it.
+struct Group {
+    child: Child,
+    keeper: Child,
+    pgid: u32,
+}
+
+async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, ChildStdout)> {
     let log = std::fs::File::create(at.dir.join("stderr.log"))?;
+    let keeper = Command::new("/bin/sleep")
+        .arg("86400")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .context("worker: cannot start the group keeper")?;
+    let pgid = keeper.id().context("worker: keeper has no pid")?;
     let mut child = Command::new(&spec.zwinger)
         .arg("run")
         .arg(at.profile)
@@ -214,24 +233,26 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Child, ChildStdout)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
         .kill_on_drop(true)
-        .process_group(0)
+        .process_group(pgid as i32)
         .spawn()
         .context("worker: cannot start zwinger")?;
     let mut stdin = child.stdin.take().context("worker: no stdin")?;
     stdin.write_all(spec.prompt.as_bytes()).await?;
     drop(stdin);
     let out = child.stdout.take().context("worker: no stdout")?;
-    Ok((child, out))
+    Ok((
+        Group {
+            child,
+            keeper,
+            pgid,
+        },
+        out,
+    ))
 }
 
 /// Read JSON lines until the process ends. Silence for `no_progress` sends SIGTERM;
 /// `grace` after that, the process is killed.
-async fn watch(
-    mut child: Child,
-    out: ChildStdout,
-    no_progress: Duration,
-    grace: Duration,
-) -> Outcome {
+async fn watch(mut g: Group, out: ChildStdout, no_progress: Duration, grace: Duration) -> Outcome {
     let mut lines = BufReader::new(out).lines();
     let mut o = Outcome {
         last: None,
@@ -241,19 +262,18 @@ async fn watch(
     };
     if !read_until(&mut lines, &mut o.last, None, no_progress).await {
         o.stopped = Some(format!("no progress for {} s", no_progress.as_secs()));
-        terminate(&child);
+        signal_group(g.pgid, "-TERM");
         let deadline = Instant::now() + grace;
         if !read_until(&mut lines, &mut o.last, Some(deadline), grace).await {
-            let _ = child.start_kill();
+            signal_group(g.pgid, "-KILL");
             o.error = Some("killed after the stop grace period".into());
         }
     }
-    let pid = child.id();
-    o.exit_code = child.wait().await.ok().and_then(|s| s.code());
-    // Anything the worker left running in its group goes too, before the parent commits.
-    if let Some(pid) = pid {
-        signal_group(pid, "-KILL");
-    }
+    o.exit_code = g.child.wait().await.ok().and_then(|s| s.code());
+    // Anything the worker left in its group goes too, before the parent commits. The keeper
+    // is still unreaped, so the group id is still this group's.
+    signal_group(g.pgid, "-KILL");
+    let _ = g.keeper.wait().await;
     o
 }
 
@@ -279,13 +299,6 @@ async fn read_until(
             }
             Ok(_) => return true,
         }
-    }
-}
-
-/// Ask the process to wind down: SIGTERM, which re exec answers with its final record.
-fn terminate(child: &Child) {
-    if let Some(pid) = child.id() {
-        signal_group(pid, "-TERM");
     }
 }
 
