@@ -209,24 +209,33 @@ fn read_prompt(args: &ExecArgs) -> Result<String> {
     Ok(text)
 }
 
-/// With `require_https`, only https or a loopback http URL is accepted.
+/// With `require_https`, only https or a loopback http URL is accepted. The URL is parsed
+/// the way the HTTP client parses it, so the host judged is the host connected to
+/// (`http://127.0.0.1:1@evil.com` is evil.com). Credentials in the URL are refused.
 fn check_url(url: &str, require_https: bool) -> Result<()> {
-    let Some(rest) = url.strip_prefix("http://") else {
-        if url.starts_with("https://") {
-            return Ok(());
-        }
-        bail!("server URL must start with http:// or https://: {url}");
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    if require_https && !loopback {
-        bail!("--require-https: refusing plain http to {host}");
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("server URL {url}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("server URL must not carry credentials; use $RE_API_TOKEN");
     }
-    Ok(())
+    let Some(host) = parsed.host_str() else {
+        bail!("server URL has no host: {url}");
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']'); // IPv6 literals come bracketed
+    let loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if require_https && !loopback => {
+            bail!(
+                "--require-https: refusing plain http to {}",
+                parsed.host_str().unwrap_or_default()
+            )
+        }
+        "http" => Ok(()),
+        other => bail!("server URL scheme must be http or https, not {other}"),
+    }
 }
 
 /// Canonical tool names; unknown names and `task` (no subagents in exec) are bad arguments.
