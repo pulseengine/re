@@ -52,22 +52,30 @@ pub(super) fn refusal(query: &str, local: &[&str]) -> Option<String> {
     {
         return Some("query contains a home directory path".into());
     }
-    for word in query.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
-        let w = word.to_ascii_lowercase();
-        if SECRET_PREFIXES
+    // Each check reads the runs its pattern can consist of, split at every other character, so
+    // `key:`, `(`, `token=` or any other wrapping cannot hide a secret from it.
+    if runs(query, |c| c == '_' || c == '-').any(|w| {
+        let w = w.to_ascii_lowercase();
+        SECRET_PREFIXES
             .iter()
             .any(|p| w.starts_with(p) && w.len() >= p.len() + 12)
-        {
-            return Some("query contains what looks like an access token".into());
-        }
-        if looks_random(word) {
-            return Some("query contains a long random-looking string (a key or token?)".into());
-        }
-        if is_jwt(word) {
-            return Some("query contains what looks like a signed token (JWT)".into());
-        }
+    }) {
+        return Some("query contains what looks like an access token".into());
+    }
+    if runs(query, |c| matches!(c, '+' | '/' | '=' | '_' | '-')).any(looks_random) {
+        return Some("query contains a long random-looking string (a key or token?)".into());
+    }
+    if runs(query, |c| matches!(c, '.' | '_' | '-')).any(is_jwt) {
+        return Some("query contains what looks like a signed token (JWT)".into());
     }
     None
+}
+
+/// Maximal runs of ASCII letters, digits and the characters `extra` accepts.
+fn runs(query: &str, extra: fn(char) -> bool) -> impl Iterator<Item = &str> {
+    query
+        .split(move |c: char| !(c.is_ascii_alphanumeric() || extra(c)))
+        .filter(|w| !w.is_empty())
 }
 
 /// At least 24 characters from a token alphabet, mixing digits with letters: hex and base64

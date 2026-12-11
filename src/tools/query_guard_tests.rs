@@ -70,3 +70,23 @@ fn the_log_keeps_order_and_reasons() {
     assert_eq!(e[1]["refused"], "not seen");
     assert_eq!(e[1]["sent"], false);
 }
+
+/// From the review of 710c3ef: a secret wrapped in punctuation the old word split kept.
+#[test]
+fn wrapping_does_not_hide_a_secret() {
+    let cases = [
+        ("key:CANARY-9f3b2c1d7e6a5f4b3c2d1e0f", "random-looking"),
+        ("(sk-proj-a1B2c3D4e5F6g7H8i9J0)", "access token"),
+        ("token=ghp_0123456789abcdefABCDEF0123", "access token"),
+        (
+            "auth [eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLXZhbHVl]",
+            "JWT",
+        ),
+        ("x|3f9a1c0e8b7d6a5f4e3d2c1b0a9f8e7d|y", "random-looking"),
+        ("<AKIAIOSFODNN7EXAMPLE>", "access token"),
+    ];
+    for (q, want) in cases {
+        let r = refusal(q, &LOCAL).unwrap_or_else(|| panic!("passed: {q}"));
+        assert!(r.contains(want), "{q}: {r}");
+    }
+}
