@@ -102,10 +102,39 @@ impl ProviderConfig {
         if base.is_empty() {
             bail!("provider {}: no url", self.name);
         }
+        check_chat_path(&self.name, base, &self.chat_path)?;
         Ok(LlmClient::new(base, &self.token()?)
             .with_chat_path(&self.chat_path)
             .with_caps(self.caps()))
     }
+}
+
+/// The client sends to `base + chat_path` as plain text. A path like `@evil.com/v1` would move
+/// the request (and the token) to another host, so the joined URL must keep the base's scheme,
+/// host and port, and the path must start with `/`.
+fn check_chat_path(name: &str, base: &str, path: &str) -> Result<()> {
+    if !path.starts_with('/') {
+        bail!("provider {name}: chat_path must start with '/': {path}");
+    }
+    let base_url = reqwest::Url::parse(base.trim().trim_end_matches('/'))
+        .with_context(|| format!("provider {name}: url {base}"))?;
+    let joined = format!("{}{}", base.trim().trim_end_matches('/'), path);
+    let full =
+        reqwest::Url::parse(&joined).with_context(|| format!("provider {name}: url {joined}"))?;
+    let origin = |u: &reqwest::Url| {
+        (
+            u.scheme().to_string(),
+            u.host_str().map(str::to_string),
+            u.port_or_known_default(),
+        )
+    };
+    if origin(&full) != origin(&base_url)
+        || !full.username().is_empty()
+        || full.password().is_some()
+    {
+        bail!("provider {name}: chat_path {path} changes the host of {base}");
+    }
+    Ok(())
 }
 
 /// The provider called `name`, or an error naming the ones that exist.
