@@ -2,6 +2,7 @@
 //! integration tests (`tests/`) can drive them directly.
 
 pub mod agent;
+pub mod channel;
 pub mod config;
 pub mod copilot;
 pub mod diff;

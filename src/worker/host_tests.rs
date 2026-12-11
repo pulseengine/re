@@ -1,0 +1,303 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::net::TcpListener;
+
+use crate::channel::MAX_RESPONSE_LINE;
+
+const SSE: &str = "data: {\"x\":1}\n\ndata: [DONE]\n\n";
+
+/// A model server stand-in: records each request (head and body), waits `delay`, and answers
+/// with a short SSE stream.
+async fn upstream(delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let done = text.find("\r\n\r\n").is_some_and(|i| {
+                    let len = text[..i]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    buf.len() >= i + 4 + len
+                });
+                if n == 0 || done {
+                    break;
+                }
+            }
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            tokio::time::sleep(delay).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{SSE}"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (url, seen)
+}
+
+fn up(url: String, token: &str, max_requests: u64) -> Upstream {
+    Upstream {
+        url,
+        token: token.into(),
+        model: "fixed-model".into(),
+        max_requests,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+/// The worker's ends of the two pipes, and the host serving the other ends in a task.
+struct Session {
+    to_host: DuplexStream,
+    from_host: BufReader<DuplexStream>,
+    served: tokio::task::JoinHandle<(Result<End, Violation>, u64, u64)>,
+}
+
+fn start(up: Upstream, gap: Duration, pipe: usize) -> Session {
+    let (to_host, host_in) = tokio::io::duplex(MAX_RESPONSE_LINE + 1024);
+    let (mut host_out, from_host) = tokio::io::duplex(pipe);
+    let served = tokio::spawn(async move {
+        let mut host = Host::new(up).unwrap();
+        let mut r = BufReader::new(host_in);
+        let end = host.serve(&mut r, &mut host_out, gap, None).await;
+        (end, host.forwarded, host.refused)
+    });
+    Session {
+        to_host,
+        from_host: BufReader::new(from_host),
+        served,
+    }
+}
+
+fn request(id: u64, model: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"type": "request", "v": 1, "id": id,
+            "body": {"model": model, "n": 3, "messages": [{"role": "user", "content": "hi"}]}})
+    )
+}
+
+impl Session {
+    async fn send(&mut self, line: &str) {
+        self.to_host.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn answer(&mut self) -> ParentMsg {
+        let line = read_line(&mut self.from_host, MAX_RESPONSE_LINE)
+            .await
+            .unwrap()
+            .unwrap();
+        channel::parse(&line).unwrap()
+    }
+
+    async fn end(self) -> (Result<End, Violation>, u64, u64) {
+        drop(self.to_host);
+        self.served.await.unwrap()
+    }
+}
+
+const GAP: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_request_goes_upstream_with_the_token_and_the_real_model_and_its_answer_comes_back() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "tok-123", 5), GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    let ParentMsg::Response {
+        id, status, body, ..
+    } = s.answer().await;
+    assert_eq!((id, status, body.as_str()), (1, 200, SSE));
+    s.send("{\"type\":\"final\",\"v\":1,\"record\":{\"status\":\"answered\"}}\n")
+        .await;
+    let (end, forwarded, refused) = s.end().await;
+    assert_eq!(
+        end,
+        Ok(End::Final(serde_json::json!({"status": "answered"})))
+    );
+    assert_eq!((forwarded, refused), (1, 0));
+    let req = seen.lock().unwrap()[0].clone();
+    let lower = req.to_ascii_lowercase();
+    assert!(lower.contains("authorization: bearer tok-123"), "{req}");
+    assert!(req.contains("\"model\":\"fixed-model\""), "{req}");
+    assert!(!req.contains("\"n\":"), "n is dropped: {req}");
+}
+
+#[tokio::test]
+async fn no_token_means_no_authorization_header_upstream() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    s.answer().await;
+    let _ = s.end().await;
+    let req = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!req.contains("authorization"), "{req}");
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_a_generic_502_that_does_not_name_it() {
+    let mut s = start(
+        up("http://127.0.0.1:9/secret-path".into(), "t", 5),
+        GAP,
+        1 << 20,
+    );
+    s.send(&request(1, WORKER_MODEL)).await;
+    let ParentMsg::Response { status, body, .. } = s.answer().await;
+    assert_eq!(status, 502);
+    assert!(
+        !body.contains("127.0.0.1") && !body.contains("secret-path"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn time_spent_on_the_provider_does_not_count_as_silence() {
+    let (url, _) = upstream(Duration::from_millis(600)).await;
+    let mut s = start(up(url, "", 5), Duration::from_millis(200), 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    let ParentMsg::Response { status, .. } = s.answer().await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn silence_and_a_closed_stdout_end_the_session_without_a_violation() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    let s = start(up(url.clone(), "", 5), Duration::from_millis(100), 1 << 20);
+    let (end, ..) = s.served.await.unwrap();
+    assert_eq!(end, Ok(End::Silent));
+    let s = start(up(url, "", 5), GAP, 1 << 20);
+    assert_eq!(s.end().await.0, Ok(End::Eof));
+}
+
+/// Each break of the protocol ends the session with a violation and forwards nothing more.
+async fn refused(s: Session, why: &str) -> u64 {
+    let (end, forwarded, refused) = s.end().await;
+    match end {
+        Err(Violation(w)) => assert!(w.contains(why), "{w:?} does not say {why:?}"),
+        other => panic!("expected a violation ({why}), got {other:?}"),
+    }
+    assert_eq!(refused, 1);
+    forwarded
+}
+
+#[tokio::test]
+async fn a_second_line_while_a_request_is_pending_is_a_violation() {
+    let (url, _) = upstream(Duration::from_millis(500)).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    s.send(&request(2, WORKER_MODEL)).await;
+    assert_eq!(
+        refused(s, "a second line while a request is pending").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_line_is_a_violation() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    let pad = "a".repeat(MAX_REQUEST_LINE);
+    s.send(&format!("{{\"type\":\"request\",\"v\":1,\"id\":1,\"body\":{{\"model\":\"relay\",\"x\":\"{pad}\"}}}}\n")).await;
+    assert_eq!(refused(s, "longer than").await, 0);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_field_is_a_violation() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send("{\"type\":\"request\",\"v\":1,\"id\":1,\"body\":{\"model\":\"relay\"},\"url\":\"http://evil\"}\n").await;
+    assert_eq!(refused(s, "not a valid channel message").await, 0);
+}
+
+#[tokio::test]
+async fn a_request_naming_another_model_is_a_violation() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send(&request(1, "mistral-large-latest")).await;
+    assert_eq!(
+        refused(s, "a request for model \"mistral-large-latest\"").await,
+        0
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_past_the_limit_is_a_violation() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 1), GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    s.answer().await;
+    s.send(&request(2, WORKER_MODEL)).await;
+    assert_eq!(refused(s, "a request past the limit of 1").await, 1);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn requests_out_of_order_and_bodies_that_are_not_objects_are_violations() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url.clone(), "", 5), GAP, 1 << 20);
+    s.send(&request(2, WORKER_MODEL)).await;
+    assert_eq!(refused(s, "request 2, expected 1").await, 0);
+    let mut s = start(up(url.clone(), "", 5), GAP, 1 << 20);
+    s.send("{\"type\":\"request\",\"v\":1,\"id\":1,\"body\":[1]}\n")
+        .await;
+    assert_eq!(refused(s, "not a JSON object").await, 0);
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send("{\"type\":\"request\",\"v\":2,\"id\":1,\"body\":{}}\n")
+        .await;
+    assert_eq!(refused(s, "channel version 2").await, 0);
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_read_its_answers_is_a_violation() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    // A pipe smaller than the answer, which the worker never reads.
+    let mut s = start(up(url, "", 5), Duration::from_millis(200), 16);
+    s.send(&request(1, WORKER_MODEL)).await;
+    let (end, ..) = s.served.await.unwrap();
+    assert_eq!(
+        end,
+        Err(Violation("the worker does not read its answers".into()))
+    );
+}
+
+#[tokio::test]
+async fn an_upstream_that_does_not_answer_in_time_is_a_504() {
+    let (url, _) = upstream(Duration::from_secs(5)).await;
+    let mut u = up(url, "", 5);
+    u.timeout = Duration::from_millis(300);
+    let mut s = start(u, GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    let ParentMsg::Response { status, body, .. } = s.answer().await;
+    assert_eq!((status, body.as_str()), (504, "relay: upstream timed out"));
+}
+
+#[tokio::test]
+async fn the_final_record_may_come_while_a_request_is_pending() {
+    let (url, _) = upstream(Duration::from_secs(5)).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    s.send(&request(1, WORKER_MODEL)).await;
+    s.send("{\"type\":\"final\",\"v\":1,\"record\":{\"status\":\"budget\"}}\n")
+        .await;
+    let (end, _, refused) = s.end().await;
+    assert_eq!(end, Ok(End::Final(serde_json::json!({"status": "budget"}))));
+    assert_eq!(refused, 0);
+}

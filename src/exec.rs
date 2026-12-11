@@ -77,10 +77,35 @@ pub struct ExecArgs {
     /// Wall-clock limit for the turn, in seconds
     #[arg(long, default_value_t = 600)]
     pub timeout: u64,
+    /// Reach the model through the parent process instead of HTTP: requests go out on stdout
+    /// and answers come in on stdin (`stdio`, the protocol in `re::channel`). For `re worker`;
+    /// needs --file (not stdin) and --events, and refuses --provider and --server-url
+    #[arg(long, value_parser = ["stdio"])]
+    pub model_channel: Option<String>,
+    /// Write the JSON-lines events to this file instead of stdout
+    #[arg(long)]
+    pub events: Option<PathBuf>,
 }
 
 /// Run `re exec` and return the process exit code. Every path, including bad arguments,
 /// ends with exactly one `final` record on `out`.
+/// [`run`] with events to `--events` when given, else to stdout.
+pub async fn run_cli(args: ExecArgs, config: Option<PathBuf>) -> i32 {
+    match args.events.clone() {
+        Some(path) => match std::fs::File::create(&path) {
+            Ok(f) => run(args, config, f).await,
+            Err(e) => {
+                eprintln!(
+                    "re exec: cannot create the events file {}: {e}",
+                    path.display()
+                );
+                2
+            }
+        },
+        None => run(args, config, std::io::stdout().lock()).await,
+    }
+}
+
 pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i32 {
     // Installed before anything else, so a signal during setup is not the default kill.
     let stop = stop_signal();
@@ -145,7 +170,13 @@ pub async fn run_until<W: Write>(
         "root": setup.root.display().to_string(),
     }));
     let outcome = drive(&setup, &mut out, stop).await;
-    out.emit(&outcome.final_record(started));
+    let record = outcome.final_record(started);
+    out.emit(&record);
+    if let Some(ch) = &setup.channel {
+        if let Err(e) = ch.send_final(&record).await {
+            tracing::warn!(error = %e, "re exec: cannot send the final record to the parent");
+        }
+    }
     outcome.exit_code
 }
 
@@ -170,14 +201,23 @@ struct Setup {
     root: PathBuf,
     max_tokens: Option<u64>,
     timeout: Duration,
+    /// Set with `--model-channel stdio`: where the final record goes too.
+    channel: Option<Arc<crate::channel::StdioChannel>>,
 }
 
 impl Setup {
     fn build(args: &ExecArgs, config: Option<&Path>) -> Result<Self> {
         let cfg = load_config(config)?;
+        let channel = model_channel(args)?;
         let prompt = read_prompt(args)?;
         let allowed = check_tools(&args.tools)?;
-        let (client, model) = endpoint(args, &cfg, !allowed.is_empty())?;
+        let (client, model) = match &channel {
+            Some(ch) => (
+                LlmClient::new("stdio:", "").with_channel(ch.clone()),
+                args.model.clone().unwrap_or_else(|| "relay".into()),
+            ),
+            None => endpoint(args, &cfg, !allowed.is_empty())?,
+        };
         let root = args.root.clone().map_or_else(std::env::current_dir, Ok)?;
         let root = root
             .canonicalize()
@@ -217,8 +257,29 @@ impl Setup {
             root,
             max_tokens: args.max_tokens,
             timeout: Duration::from_secs(args.timeout),
+            channel,
         })
     }
+}
+
+/// The model channel `--model-channel stdio` asks for, after checking the flags that must go
+/// with it. Checked before the prompt is read, so stdin is never consumed as a prompt.
+fn model_channel(args: &ExecArgs) -> Result<Option<Arc<crate::channel::StdioChannel>>> {
+    if args.model_channel.is_none() {
+        return Ok(None);
+    }
+    if args.provider.is_some() || args.server_url.is_some() {
+        bail!(
+            "--model-channel stdio reaches the model through the parent; drop --provider and --server-url"
+        );
+    }
+    if args.events.is_none() {
+        bail!("--model-channel stdio needs --events: stdout carries only the channel");
+    }
+    if args.prompt.is_none() && args.file.as_ref().is_none_or(|f| f.as_os_str() == "-") {
+        bail!("--model-channel stdio needs --prompt or --file: stdin carries only the channel");
+    }
+    Ok(Some(Arc::new(crate::channel::StdioChannel::new())))
 }
 
 /// The client and model for this run: a named `--provider`, or `[server]` and `[model]` from

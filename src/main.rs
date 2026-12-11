@@ -50,7 +50,7 @@ enum Command {
     },
     /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
     /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
-    Exec(re::exec::ExecArgs),
+    Exec(Box<re::exec::ExecArgs>),
     /// GitHub Copilot credentials (login / status / logout)
     Auth {
         #[command(subcommand)]
@@ -94,7 +94,7 @@ async fn run(cli: Cli) -> Result<()> {
         None => tui::run_app(cli.config, new_session).await,
         Some(Command::Probe) => probe(cli.config).await,
         Some(Command::Exec(args)) => {
-            let code = re::exec::run(args, cli.config, std::io::stdout().lock()).await;
+            let code = re::exec::run_cli(*args, cli.config).await;
             std::process::exit(code);
         }
         Some(Command::Sessions { rm }) => sessions_cli(rm),
