@@ -51,10 +51,10 @@ enum Command {
     /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
     /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
     Exec(Box<re::exec::ExecArgs>),
-    /// Run one confined worker from a task file (see `re worker --help`) and print its report
+    /// Run one confined worker from a YAML task file and print its report
     /// as JSON. Exit 0 done, 1 failed, 2 bad task or config, 3 incomplete
     Worker {
-        /// The task file (TOML)
+        /// The task file (YAML)
         task: std::path::PathBuf,
     },
     /// GitHub Copilot credentials (login / status / logout)

@@ -1,22 +1,25 @@
-//! `re worker TASK.toml`: run one confined worker from a task file and print its report.
+//! `re worker TASK.yaml`: run one confined worker from a task file and print its report.
 //!
-//! ```toml
-//! name = "ci-diagnosis-1"            # branch re-worker/<name>
-//! repo = "/srv/checkouts/project"    # absolute
-//! base = "main"
-//! workers_dir = "/srv/re-workers"    # absolute, outside the repository
-//! prompt_file = "prompt.md"          # relative to the task file
-//! provider = "mistral"               # a [[provider]] from re's config; its token stays here
-//! model = "mistral-small-latest"     # optional; the provider's model otherwise
-//! zwinger = "/usr/local/bin/zwinger" # absolute
-//! tools = ["read", "search"]
-//! max_steps = 20
-//! max_tokens = 200000                # optional
-//! max_requests = 20
-//! timeout_secs = 600                 # re exec's own limit
-//! no_progress_secs = 120             # silence before a stop
-//! grace_secs = 10                    # stop before kill
-//! request_timeout_secs = 120         # one provider request
+//! The task file is YAML 1.2 (read with rivet-yaml, the fleet's parser), so `yes`, `no`,
+//! `on` and `off` are strings, and a duplicate key is an error.
+//!
+//! ```yaml
+//! name: ci-diagnosis-1               # branch re-worker/<name>
+//! repo: /srv/checkouts/project       # absolute
+//! base: main
+//! workers_dir: /srv/re-workers       # absolute, outside the repository
+//! prompt_file: prompt.md             # relative to the task file
+//! provider: mistral                  # a provider from re's config; its token stays here
+//! model: mistral-small-latest        # optional; the provider's model otherwise
+//! zwinger: /usr/local/bin/zwinger    # absolute
+//! tools: [read, search]
+//! max_steps: 20
+//! max_tokens: 200000                 # optional
+//! max_requests: 20
+//! timeout_secs: 600                  # re exec's own limit
+//! no_progress_secs: 120              # silence before a stop
+//! grace_secs: 10                     # stop before kill
+//! request_timeout_secs: 120          # one provider request
 //! ```
 //!
 //! The report goes to stdout as one JSON object. Exit 0 done, 3 incomplete, 1 failed, 2 for a
@@ -90,7 +93,7 @@ pub fn load(path: &Path) -> Result<Task> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("task file {}", path.display()))?;
     let task: Task =
-        toml::from_str(&text).with_context(|| format!("task file {}", path.display()))?;
+        rivet_yaml::from_str(&text).with_context(|| format!("task file {}", path.display()))?;
     for (what, p) in [
         ("repo", &task.repo),
         ("workers_dir", &task.workers_dir),

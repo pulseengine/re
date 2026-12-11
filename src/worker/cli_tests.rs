@@ -9,13 +9,13 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 const TASK: &str = r#"
-name = "t1"
-repo = "/w/repo"
-workers_dir = "/w/workers"
-prompt_file = "prompt.md"
-provider = "mistral"
-zwinger = "/usr/local/bin/zwinger"
-tools = ["read", "search"]
+name: t1
+repo: /w/repo
+workers_dir: /w/workers
+prompt_file: prompt.md
+provider: mistral
+zwinger: /usr/local/bin/zwinger
+tools: [read, search]
 "#;
 
 fn config() -> crate::config::Config {
@@ -33,7 +33,7 @@ fn config() -> crate::config::Config {
 }
 
 fn task_at(d: &Path, text: &str) -> Result<Task> {
-    let p = d.join("task.toml");
+    let p = d.join("task.yaml");
     std::fs::write(&p, text).unwrap();
     load(&p)
 }
@@ -64,7 +64,7 @@ fn a_task_becomes_a_spec_with_the_provider_its_caps_and_the_defaults() {
 fn the_task_model_overrides_the_providers() {
     let d = dir("model");
     std::fs::write(d.join("prompt.md"), "x").unwrap();
-    let task = task_at(&d, &format!("{TASK}model = \"large\"\n")).unwrap();
+    let task = task_at(&d, &format!("{TASK}model: large\n")).unwrap();
     let s = spec(task, &d, &config(), PathBuf::from("/opt/re")).unwrap();
     assert_eq!(s.upstream.model, "large");
 }
@@ -72,14 +72,14 @@ fn the_task_model_overrides_the_providers() {
 #[test]
 fn bad_task_files_are_refused() {
     let d = dir("bad");
-    let e = task_at(&d, &format!("{TASK}url = \"http://x\"\n")).unwrap_err();
+    let e = task_at(&d, &format!("{TASK}url: http://x\n")).unwrap_err();
     assert!(format!("{e:#}").contains("unknown field"), "{e:#}");
-    let e = task_at(&d, &TASK.replace("\"/w/repo\"", "\"repo\"")).unwrap_err();
+    let e = task_at(&d, &TASK.replace("repo: /w/repo", "repo: repo")).unwrap_err();
     assert!(
         e.to_string().contains("repo must be an absolute path"),
         "{e}"
     );
-    let e = task_at(&d, &format!("{TASK}max_requests = 0\n")).unwrap_err();
+    let e = task_at(&d, &format!("{TASK}max_requests: 0\n")).unwrap_err();
     assert!(e.to_string().contains("at least 1"), "{e}");
 }
 
@@ -90,7 +90,7 @@ fn a_missing_provider_or_an_empty_prompt_is_refused() {
     let task = task_at(&d, TASK).unwrap();
     let e = spec(task, &d, &config(), PathBuf::new()).err().unwrap();
     assert!(e.to_string().contains("is empty"), "{e}");
-    let task = task_at(&d, &TASK.replace("\"mistral\"", "\"other\"")).unwrap();
+    let task = task_at(&d, &TASK.replace("provider: mistral", "provider: other")).unwrap();
     let e = spec(task, &d, &config(), PathBuf::new()).err().unwrap();
     assert!(e.to_string().contains("no provider named other"), "{e}");
 }
@@ -100,4 +100,17 @@ fn exit_codes_follow_the_status() {
     assert_eq!(exit_code(Status::Done), 0);
     assert_eq!(exit_code(Status::Incomplete), 3);
     assert_eq!(exit_code(Status::Failed), 1);
+}
+
+#[test]
+fn the_task_file_is_yaml_1_2_with_no_duplicate_keys() {
+    let d = dir("yaml12");
+    // YAML 1.1 would read `no` as false; 1.2 keeps it a string, here the branch name.
+    let task = task_at(&d, &TASK.replace("name: t1", "name: no")).unwrap();
+    assert_eq!(task.name, "no");
+    let e = task_at(&d, &format!("{TASK}name: again\n")).unwrap_err();
+    assert!(
+        format!("{e:#}").to_lowercase().contains("duplicate"),
+        "{e:#}"
+    );
 }

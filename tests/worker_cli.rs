@@ -95,21 +95,21 @@ fn setup(tag: &str, url: &str) -> PathBuf {
     }
     std::fs::write(base.join("prompt.md"), "why is CI red?").unwrap();
     std::fs::write(
-        base.join("config.toml"),
+        base.join("config.yaml"),
         format!(
-            "[[provider]]\nname = \"stub\"\nurl = \"{url}\"\nmodel = \"stub-model\"\n\
-             token_env = \"RE_TEST_STUB_TOKEN\"\ntop_k = false\nreasoning_effort = false\n"
+            "provider:\n  - name: stub\n    url: {url}\n    model: stub-model\n\
+             \x20   token_env: RE_TEST_STUB_TOKEN\n    top_k: false\n    reasoning_effort: false\n"
         ),
     )
     .unwrap();
     let task = format!(
-        "name = \"{tag}\"\nrepo = {:?}\nworkers_dir = {:?}\nprompt_file = \"prompt.md\"\n\
-         provider = \"stub\"\nzwinger = {:?}\ntools = [\"read\"]\nmax_requests = 3\n",
+        "name: {tag}\nrepo: {:?}\nworkers_dir: {:?}\nprompt_file: prompt.md\n\
+         provider: stub\nzwinger: {:?}\ntools: [read]\nmax_requests: 3\n",
         repo,
         base.join("workers"),
         zw
     );
-    std::fs::write(base.join("task.toml"), task).unwrap();
+    std::fs::write(base.join("task.yaml"), task).unwrap();
     base
 }
 
@@ -117,9 +117,9 @@ fn worker(base: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_re"))
         .current_dir(base)
         .arg("--config")
-        .arg(base.join("config.toml"))
+        .arg(base.join("config.yaml"))
         .arg("worker")
-        .arg(base.join("task.toml"))
+        .arg(base.join("task.yaml"))
         .env("RE_TEST_STUB_TOKEN", "stub-token-parent-only")
         .output()
         .unwrap()
@@ -161,7 +161,7 @@ fn a_task_file_runs_a_worker_and_its_report_is_printed_as_json() {
 #[test]
 fn an_unusable_task_file_exits_2_and_prints_no_report() {
     let base = setup("bad", "http://127.0.0.1:9");
-    std::fs::write(base.join("task.toml"), "name = \"bad\"\n").unwrap();
+    std::fs::write(base.join("task.yaml"), "name: bad\n").unwrap();
     let out = worker(&base);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
@@ -189,9 +189,9 @@ fn the_parent_reaches_the_provider_through_https_proxy() {
     let base = setup("proxy", "https://api.provider.invalid");
     let out = Command::new(env!("CARGO_BIN_EXE_re"))
         .arg("--config")
-        .arg(base.join("config.toml"))
+        .arg(base.join("config.yaml"))
         .arg("worker")
-        .arg(base.join("task.toml"))
+        .arg(base.join("task.yaml"))
         .env("RE_TEST_STUB_TOKEN", "t")
         .env("HTTPS_PROXY", &proxy_url)
         .env_remove("NO_PROXY")
