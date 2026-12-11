@@ -33,3 +33,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 [lib]
 name = "re"
 path = "src/lib.rs"
+
+[lints.rust]
+# `cargo kani` sets cfg(kani) for the proofs in src/tools/address_spec.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

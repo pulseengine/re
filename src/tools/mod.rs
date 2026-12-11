@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 mod confine;
 pub mod engines;
+#[cfg(any(test, kani))]
+mod address_spec;
 mod hidden;
 mod web;
 mod websearch;

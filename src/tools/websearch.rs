@@ -286,24 +286,60 @@ fn strip_tags(s: &str) -> String {
     decode_entities(&out)
 }
 
-/// True only for globally routable addresses (no loopback/private/link-local/CGNAT/ULA).
+/// True only for globally reachable addresses; `tools/address_spec.rs` states the rule as
+/// IANA blocks and a Kani proof shows this function matches it for every address.
 pub(super) fn is_public_ip(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
     match ip {
-        IpAddr::V4(v) => {
-            let o = v.octets();
-            !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified()
-                || v.is_broadcast() || v.is_multicast() || (o[0] == 100 && (64..128).contains(&o[1])) || o[0] == 0)
-        }
-        IpAddr::V6(v) => {
-            if let Some(m) = v.to_ipv4_mapped() {
-                return is_public_ip(&IpAddr::V4(m));
-            }
-            let seg0 = v.segments()[0];
-            !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80)
-        }
+        std::net::IpAddr::V4(v) => is_public_v4(*v),
+        std::net::IpAddr::V6(v) => is_public_v6(*v),
     }
+}
+
+fn is_public_v4(v: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v.octets();
+    let special = v.is_loopback()
+        || v.is_private()
+        || v.is_link_local()
+        || v.is_multicast()
+        || a == 0
+        || a >= 240 // reserved, incl. broadcast
+        || (a == 100 && (64..128).contains(&b)) // shared address space (CGN)
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // protocol assignments, documentation
+        || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // documentation
+        || (a == 203 && b == 0 && c == 113); // documentation
+    !special
+}
+
+fn is_public_v6(v: std::net::Ipv6Addr) -> bool {
+    let s = v.segments();
+    // Forms that carry an IPv4 address are judged by it.
+    let embedded = |hi: u16, lo: u16| {
+        let [a, b] = hi.to_be_bytes();
+        let [c, d] = lo.to_be_bytes();
+        is_public_v4(std::net::Ipv4Addr::new(a, b, c, d))
+    };
+    if s[..5] == [0; 5] && s[5] == 0xffff {
+        return embedded(s[6], s[7]); // ::ffff:a.b.c.d mapped
+    }
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return embedded(s[6], s[7]); // 64:ff9b::a.b.c.d NAT64
+    }
+    if s[0] == 0x2002 {
+        return embedded(s[1], s[2]); // 2002:aabb:ccdd::/48 6to4
+    }
+    let special = s[..6] == [0; 6] // ::/96: unspecified, loopback, IPv4-compatible
+        || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64
+        || (s[0] == 0x100 && s[1..4] == [0; 3]) // discard
+        || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0xdb8)) // Teredo, documentation
+        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 documentation
+        || s[0] == 0x5f00 // SRv6 SIDs
+        || (s[0] & 0xfe00) == 0xfc00 // unique local
+        || (s[0] & 0xffc0) == 0xfe80 // link-local
+        || (s[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+        || v.is_multicast();
+    !special
 }
 
 /// Crude HTML → text: drop script/style/noscript blocks and tags, decode entities, keep line
