@@ -77,3 +77,27 @@ fn the_token_comes_from_the_named_variable_only() {
     let err = p.client(None).err().expect("no url is an error");
     assert_eq!(err.to_string(), "provider p: no url");
 }
+
+#[test]
+fn chat_path_cannot_move_the_request_to_another_host() {
+    let ok = |p: &str| check_chat_path("p", "https://api.example.com", p);
+    assert!(ok("/v1/chat/completions").is_ok());
+    assert!(ok("/chat/completions").is_ok());
+    for bad in ["@evil.com/v1", "evil.com/v1", ":1@evil.com/v1", ""] {
+        assert!(ok(bad).is_err(), "{bad:?} accepted");
+    }
+    // A base with a port: the path must not swap it through userinfo either.
+    assert!(check_chat_path("p", "http://127.0.0.1:1234", ":1@evil.com/x").is_err());
+    let mut p = ProviderConfig {
+        name: "p".into(),
+        url: "https://api.example.com".into(),
+        chat_path: "@evil.com/v1".into(),
+        ..Default::default()
+    };
+    assert!(
+        p.client(None).is_err(),
+        "the client refuses a host-changing path"
+    );
+    p.chat_path = "/v1/chat/completions".into();
+    assert!(p.client(None).is_ok());
+}
