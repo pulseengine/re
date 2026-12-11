@@ -66,7 +66,7 @@ impl ExecWorker {
     }
 
     async fn run_child(&self, body: String) -> anyhow::Result<TurnOutcome> {
-        let mut child = self.command().spawn()?;
+        let mut child = spawn_retrying(|| self.command().spawn()).await?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let write = async move {
@@ -80,6 +80,23 @@ impl ExecWorker {
         read?;
         let status = child.wait().await?;
         Ok(outcome_from_run(&text, status.code()))
+    }
+}
+
+/// Spawn, retrying a few times while the executable is busy (ETXTBSY): on Linux a file
+/// just written, or a binary just rebuilt, is briefly busy while any process forked in that
+/// window still holds the writer's descriptor.
+async fn spawn_retrying<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const ETXTBSY: i32 = 26; // Linux and macOS
+    let mut tries = 0;
+    loop {
+        match spawn() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < 5 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20 << tries)).await;
+            }
+            r => return r,
+        }
     }
 }
 

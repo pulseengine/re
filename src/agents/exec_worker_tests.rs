@@ -142,7 +142,7 @@ mod child {
         let pidfile = dir.0.join("pid");
         let turn = w.run_turn("x".into());
         let r = tokio::time::timeout(Duration::from_millis(500), turn).await;
-        assert!(r.is_err(), "the stand-in should still be running");
+        assert!(r.is_err(), "the stand-in should still be running: {r:?}");
         let pid = std::fs::read_to_string(&pidfile).unwrap();
         let pid = pid.trim();
         let mut ok = false;
@@ -155,4 +155,32 @@ mod child {
         }
         assert!(ok, "child {pid} still running after the turn was dropped");
     }
+}
+
+#[tokio::test]
+async fn a_busy_executable_is_retried_and_other_errors_are_not() {
+    let busy = || std::io::Error::from_raw_os_error(26);
+    let mut n = 0;
+    let r = spawn_retrying(|| {
+        n += 1;
+        if n < 3 { Err(busy()) } else { Ok(n) }
+    })
+    .await;
+    assert_eq!(r.unwrap(), 3);
+    let mut m = 0;
+    let r: std::io::Result<()> = spawn_retrying(|| {
+        m += 1;
+        Err(std::io::Error::from_raw_os_error(2))
+    })
+    .await;
+    assert!(r.is_err());
+    assert_eq!(m, 1, "ENOENT is not retried");
+    let mut k = 0;
+    let r: std::io::Result<()> = spawn_retrying(|| {
+        k += 1;
+        Err(busy())
+    })
+    .await;
+    assert!(r.is_err());
+    assert_eq!(k, 6, "busy is retried five times, then reported");
 }
