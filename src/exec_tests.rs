@@ -187,6 +187,21 @@ async fn a_plain_answer_exits_zero_with_usage() {
     assert_eq!(ev[0]["type"], "start");
     assert_eq!(ev[0]["tools"], json!(["search", "read"]));
     assert_eq!(s.requests().len(), 1);
+    // The model is told exactly the tools of this run, and that it runs headless.
+    let body: Value = serde_json::from_str(&s.requests()[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.starts_with("You are re, running headless"),
+        "{system}"
+    );
+    assert!(
+        system.contains("- read: ") && system.contains("- search: "),
+        "{system}"
+    );
+    assert!(
+        !system.contains("bash"),
+        "bash offered but not allowed:\n{system}"
+    );
 }
 
 #[tokio::test]

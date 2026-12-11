@@ -6,6 +6,7 @@ pub mod config;
 pub mod copilot;
 pub mod diff;
 pub mod exec;
+pub mod exec_prompt;
 pub mod llmster;
 pub mod lsp;
 pub mod mcp;
