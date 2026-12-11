@@ -77,6 +77,9 @@ pub struct Report {
     /// Model requests the parent forwarded, and protocol violations it refused.
     pub forwarded: u64,
     pub refused: u64,
+    /// The worktree, left as it is when a process of the session may still run in it (zwinger
+    /// exit 75, or zwinger ended by a signal): the parent ran no git on it.
+    pub left_worktree: Option<PathBuf>,
 }
 
 /// Map re exec's final record (or its absence) to a status.
@@ -150,15 +153,15 @@ struct Outcome {
     exit_code: Option<i32>,
     stopped: Option<String>,
     error: Option<String>,
+    /// Why git must not touch the worktree: a process of the session may still run in it.
+    untrusted: Option<String>,
 }
 
 impl Outcome {
     fn failed(error: String) -> Self {
         Self {
-            last: None,
-            exit_code: None,
-            stopped: None,
             error: Some(error),
+            ..Self::default()
         }
     }
 }
@@ -285,12 +288,30 @@ async fn watch(
             g.child.wait().await
         }
     };
+    o.untrusted = match &status {
+        Ok(s) => session_left(s),
+        Err(e) => Some(format!("the parent could not wait for zwinger: {e}")),
+    };
     o.exit_code = status.ok().and_then(|s| s.code());
     // Anything the worker left in its group goes too, before the parent commits. The keeper
     // is still unreaped, so the group id is still this group's.
     signal_group(g.pgid, "-KILL");
     let _ = g.keeper.wait().await;
     o
+}
+
+/// zwinger exits 75 when it could not end every process of the session. If it exits 75, or
+/// itself ends by a signal, a process may still be writing in the worktree, so it is untrusted.
+fn session_left(s: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    match (s.code(), s.signal()) {
+        (Some(75), _) => {
+            Some("zwinger could not end every process of the session (exit 75)".into())
+        }
+        (None, Some(sig)) => Some(format!("zwinger ended by signal {sig}")),
+        (None, None) => Some("zwinger ended without an exit code".into()),
+        _ => None,
+    }
 }
 
 /// Signal the worker's whole process group (it was started as a group leader).
@@ -302,6 +323,9 @@ fn signal_group(pid: u32, sig: &str) {
 
 /// Commit what the worker left, remove its worktree, and build the report.
 async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
+    if let Some(why) = &o.untrusted {
+        return Ok(left_as_is(spec, wt, &o, why));
+    }
     // No final record means Failed, whatever error the parent recorded.
     let status = status_of(o.last.as_ref());
     let first = spec.prompt.lines().next().unwrap_or("").chars().take(72);
@@ -331,7 +355,34 @@ async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
         stopped: o.stopped,
         forwarded: 0,
         refused: 0,
+        left_worktree: None,
     })
+}
+
+/// The report when git must not touch the worktree: Failed, no branch, the worktree named.
+fn left_as_is(spec: &Spec, wt: &Worktree, o: &Outcome, why: &str) -> Report {
+    let error = match &o.error {
+        Some(e) => format!("{e}; worktree left without git: {why}"),
+        None => format!("worktree left without git: {why}"),
+    };
+    Report {
+        name: spec.name.clone(),
+        status: Status::Failed,
+        branch: None,
+        commit: None,
+        stat: String::new(),
+        answer: o
+            .last
+            .as_ref()
+            .and_then(|v| v["answer"].as_str())
+            .map(String::from),
+        error: Some(error),
+        exit_code: o.exit_code,
+        stopped: o.stopped.clone(),
+        forwarded: 0,
+        refused: 0,
+        left_worktree: Some(wt.path.clone()),
+    }
 }
 
 #[cfg(test)]
