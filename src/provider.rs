@@ -104,10 +104,7 @@ impl ProviderConfig {
         if self.token_env.is_empty() {
             return Ok(String::new());
         }
-        match std::env::var(&self.token_env) {
-            Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
-            _ => bail!("provider {}: ${} is not set", self.name, self.token_env),
-        }
+        token_from_env(&self.name, &self.token_env, |v| std::env::var(v).ok())
     }
 
     /// A client for this provider; `url` overrides the configured base URL.
@@ -126,6 +123,18 @@ impl ProviderConfig {
 /// Read the token from `spec`: a path, or `$VAR` naming a variable that holds the path.
 /// Errors name the variable or say `token_file`; the path never appears, because errors reach
 /// the run record.
+/// The token in variable `var`, trimmed; unset or blank is an error naming the variable.
+fn token_from_env(
+    name: &str,
+    var: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    match lookup(var) {
+        Some(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+        _ => bail!("provider {name}: ${var} is not set"),
+    }
+}
+
 fn read_token_file(
     name: &str,
     spec: &str,

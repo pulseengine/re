@@ -79,6 +79,25 @@ fn the_token_comes_from_the_named_variable_only() {
 }
 
 #[test]
+fn a_blank_token_variable_counts_as_unset() {
+    let env = |v: &str| (v == "T").then(|| "  \n".to_string());
+    let err = token_from_env("p", "T", env).unwrap_err().to_string();
+    assert_eq!(err, "provider p: $T is not set");
+    let env = |_: &str| Some(" tok \n".to_string());
+    assert_eq!(token_from_env("p", "T", env).unwrap(), "tok");
+}
+
+#[test]
+fn credentials_in_the_base_url_are_refused_even_on_the_same_host() {
+    for base in ["http://u@127.0.0.1:1234", "http://u:pw@127.0.0.1:1234"] {
+        assert!(
+            check_chat_path("p", base, "/v1/chat/completions").is_err(),
+            "{base}"
+        );
+    }
+}
+
+#[test]
 fn chat_path_cannot_move_the_request_to_another_host() {
     let ok = |p: &str| check_chat_path("p", "https://api.example.com", p);
     assert!(ok("/v1/chat/completions").is_ok());
