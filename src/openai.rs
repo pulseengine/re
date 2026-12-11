@@ -18,7 +18,7 @@ const CHUNK_IDLE: Duration = Duration::from_secs(300);
 
 /// How often a blocked chunk read wakes up to re-check the cancel flag, so Esc
 /// takes effect within ~100 ms even when the server sends nothing at all.
-const CANCEL_POLL: Duration = Duration::from_millis(100);
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {

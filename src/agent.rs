@@ -215,18 +215,26 @@ impl Agent {
             )));
 
             let llm = crate::lock_unpoisoned(&self.llm).clone();
-            let mut src = match llm
-                .chat_stream(
+            // The wait for the response head is cancellable too: a local server can spend
+            // minutes in prefill before it sends a byte.
+            let opened = until_cancelled(
+                llm.chat_stream(
                     &cfg.model,
                     &request_messages,
                     &tools_spec,
                     &cfg.params,
                     cfg.reasoning_effort,
-                )
-                .await
-            {
-                Ok(src) => src,
-                Err(e) => {
+                ),
+                &cancel,
+            );
+            let mut src = match opened.await {
+                None => {
+                    self.abort(&mut history, start_len);
+                    let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
+                    return Ok((history, last_usage, None));
+                }
+                Some(Ok(src)) => src,
+                Some(Err(e)) => {
                     self.abort(&mut history, start_len);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Error, format!("{e:#}")));
                     return Ok((history, last_usage, None));
@@ -627,6 +635,25 @@ fn assistant_msg_with_calls(turn: &AssistantTurn) -> Value {
 }
 
 /// Most of a tool's output the UI keeps for display (the model still sees all of it).
+/// `fut`'s output, or `None` once `cancel` is set; the flag is checked every
+/// [`crate::openai::CANCEL_POLL`].
+async fn until_cancelled<T>(
+    fut: impl std::future::Future<Output = T>,
+    cancel: &AtomicBool,
+) -> Option<T> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            v = &mut fut => return Some(v),
+            () = tokio::time::sleep(crate::openai::CANCEL_POLL) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 const OUTPUT_KEEP_CHARS: usize = 8_000;
 
 /// Marker appended when [`cap_output`] actually cut something, so the UI never shows a
