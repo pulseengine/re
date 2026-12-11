@@ -313,9 +313,10 @@ async fn auth_cli(cmd: AuthCmd) -> Result<()> {
             }
             for (i, a) in list.iter().enumerate() {
                 let host = a.enterprise_domain.as_deref().unwrap_or("github.com");
-                let ep = a.api_endpoint.clone().unwrap_or_else(|| {
-                    copilot::copilot_base_url(a.enterprise_domain.as_deref())
-                });
+                let ep = a
+                    .api_endpoint
+                    .clone()
+                    .unwrap_or_else(|| copilot::copilot_base_url(a.enterprise_domain.as_deref()));
                 println!(
                     "{}{host}  endpoint: {ep}  token: {}…",
                     if i == list.len() - 1 { "* " } else { "  " }, // * = default (most recent)
@@ -331,7 +332,10 @@ async fn auth_cli(cmd: AuthCmd) -> Result<()> {
                     let domain = copilot::normalize_domain(h);
                     if copilot::remove_session(&mut list, domain.as_deref()) {
                         copilot::save_sessions(&path, &list)?;
-                        println!("logged out of {}", domain.unwrap_or_else(|| "github.com".into()));
+                        println!(
+                            "logged out of {}",
+                            domain.unwrap_or_else(|| "github.com".into())
+                        );
                     } else {
                         println!("no login for {h}");
                     }
@@ -369,11 +373,7 @@ fn sessions_cli(rm: Option<String>) -> Result<()> {
                 println!("no sessions for {cwd}");
                 return Ok(());
             }
-            println!(
-                "{} session(s) for {} (most recent first):",
-                list.len(),
-                cwd
-            );
+            println!("{} session(s) for {} (most recent first):", list.len(), cwd);
             let now = session::now_ms();
             for info in &list {
                 println!(

@@ -61,7 +61,6 @@ pub struct Config {
     pub copilot: CopilotConfig,
 }
 
-
 /// GitHub Copilot as the model provider (instead of a local llmster server).
 /// `re auth login` stores credentials in the state dir; models are discovered
 /// from the Copilot `/models` endpoint automatically. Enterprise (GHE) support:
@@ -150,7 +149,9 @@ impl CompactThreshold {
             Some(p) => (p.trim(), 100.0),
             None => (s.as_str(), 1.0),
         };
-        let v: f32 = num.parse().map_err(|_| "`auto`, a fraction like 0.50, or a percentage like 50%".to_string())?;
+        let v: f32 = num
+            .parse()
+            .map_err(|_| "`auto`, a fraction like 0.50, or a percentage like 50%".to_string())?;
         let f = v / scale;
         if !(Self::MIN..=1.0).contains(&f) {
             return Err(format!("between {} and 1.0 (or 5%–100%)", Self::MIN));
@@ -228,9 +229,7 @@ pub struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self {
-            auto_resume: true,
-        }
+        Self { auto_resume: true }
     }
 }
 
@@ -353,7 +352,6 @@ pub struct McpServer {
     pub cwd: String,
 }
 
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
@@ -447,11 +445,25 @@ mod tests {
     #[test]
     fn default_prompt_states_tool_priority_and_lists_every_builtin() {
         let p = DEFAULT_SYSTEM_PROMPT;
-        for tool in ["search", "read", "write", "edit", "bash", "web_fetch", "task"] {
-            assert!(p.contains(tool), "default prompt must mention `{tool}`: {p}");
+        for tool in [
+            "search",
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "web_fetch",
+            "task",
+        ] {
+            assert!(
+                p.contains(tool),
+                "default prompt must mention `{tool}`: {p}"
+            );
         }
         assert!(p.to_lowercase().contains("tool priority"), "{p}");
-        assert!(p.contains("diagnostics"), "must explain why write/edit beat bash: {p}");
+        assert!(
+            p.contains("diagnostics"),
+            "must explain why write/edit beat bash: {p}"
+        );
         // bash must be framed as a fallback, not just another equal option
         assert!(p.contains("Reach for bash only"), "{p}");
     }
@@ -511,15 +523,32 @@ mod tests {
 
     #[test]
     fn compact_threshold_is_auto_or_a_fraction_in_the_file() {
-        let parse = |v: &str| -> Result<Config, _> { toml::from_str(&format!("[context]\nthreshold = {v}\n")) };
-        assert_eq!(parse("\"auto\"").unwrap().context.threshold, CompactThreshold::Auto);
-        assert_eq!(parse("\"AUTO\"").unwrap().context.threshold, CompactThreshold::Auto);
-        assert_eq!(parse("0.5").unwrap().context.threshold, CompactThreshold::Fraction(0.5));
+        let parse = |v: &str| -> Result<Config, _> {
+            toml::from_str(&format!("[context]\nthreshold = {v}\n"))
+        };
+        assert_eq!(
+            parse("\"auto\"").unwrap().context.threshold,
+            CompactThreshold::Auto
+        );
+        assert_eq!(
+            parse("\"AUTO\"").unwrap().context.threshold,
+            CompactThreshold::Auto
+        );
+        assert_eq!(
+            parse("0.5").unwrap().context.threshold,
+            CompactThreshold::Fraction(0.5)
+        );
         // Configs written before `auto` existed carry a bare number and keep working.
-        assert_eq!(parse("0.75").unwrap().context.threshold, CompactThreshold::Fraction(0.75));
+        assert_eq!(
+            parse("0.75").unwrap().context.threshold,
+            CompactThreshold::Fraction(0.75)
+        );
         assert!(parse("\"half\"").is_err());
         // Hand-edited nonsense loads and is clamped where it is used.
-        assert_eq!(parse("0.0").unwrap().context.threshold.fraction(), CompactThreshold::MIN);
+        assert_eq!(
+            parse("0.0").unwrap().context.threshold.fraction(),
+            CompactThreshold::MIN
+        );
         assert_eq!(parse("7.0").unwrap().context.threshold.fraction(), 1.0);
 
         for t in [CompactThreshold::Auto, CompactThreshold::Fraction(0.7)] {
@@ -531,8 +560,16 @@ mod tests {
         }
         let mut c = Config::default();
         c.context.threshold = CompactThreshold::Fraction(0.7);
-        assert!(toml::to_string_pretty(&c).unwrap().contains("threshold = 0.7\n"));
-        assert!(toml::to_string_pretty(&Config::default()).unwrap().contains("threshold = \"auto\""));
+        assert!(
+            toml::to_string_pretty(&c)
+                .unwrap()
+                .contains("threshold = 0.7\n")
+        );
+        assert!(
+            toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("threshold = \"auto\"")
+        );
     }
 
     #[test]
@@ -543,13 +580,22 @@ mod tests {
         assert_eq!(CompactThreshold::parse("0.50"), Ok(Fraction(0.5)));
         assert_eq!(CompactThreshold::parse("50%"), Ok(Fraction(0.5)));
         assert_eq!(CompactThreshold::parse("1"), Ok(Fraction(1.0)));
-        assert!(CompactThreshold::parse("0.01").is_err(), "below the minimum");
+        assert!(
+            CompactThreshold::parse("0.01").is_err(),
+            "below the minimum"
+        );
         assert!(CompactThreshold::parse("1.5").is_err(), "above 100%");
-        assert!(CompactThreshold::parse("50").is_err(), "ambiguous: 50 what?");
+        assert!(
+            CompactThreshold::parse("50").is_err(),
+            "ambiguous: 50 what?"
+        );
         assert!(CompactThreshold::parse("lots").is_err());
         assert_eq!(Auto.fraction(), 0.75);
         assert_eq!(Fraction(0.5).fraction(), 0.5);
-        assert_eq!((Auto.label(), Fraction(0.5).label()), ("auto".to_string(), "0.50".to_string()));
+        assert_eq!(
+            (Auto.label(), Fraction(0.5).label()),
+            ("auto".to_string(), "0.50".to_string())
+        );
     }
 
     #[test]
@@ -562,7 +608,10 @@ url = "http://a:1"
         )
         .unwrap();
         assert_eq!(c.server.url, "http://a:1");
-        assert_eq!(c.model.max_tokens, None, "omitted max_tokens = auto-discover");
+        assert_eq!(
+            c.model.max_tokens, None,
+            "omitted max_tokens = auto-discover"
+        );
         assert!(!c.agent.allow_tools.is_empty());
         assert_eq!(c.ui.theme, "dark");
         assert!(c.ui.suggest, "ghost-text completion is on by default");

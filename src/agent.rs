@@ -92,7 +92,10 @@ pub enum AgentEvent {
     LoginFinished(Option<String>, Result<crate::copilot::StoredAuth, String>),
     /// The model's continuation of the half-typed prompt `typed` (raw text, not yet cleaned).
     /// Stale when the input has moved on; the UI checks.
-    PromptSuggestion { typed: String, completion: String },
+    PromptSuggestion {
+        typed: String,
+        completion: String,
+    },
     /// Result of a background Copilot quota fetch (`None` = failed or no quota reported).
     Quota(Option<crate::copilot::Quota>),
 }
@@ -115,7 +118,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(llm: LlmClient, tools: Arc<Registry>) -> Self {
-        Self { llm: std::sync::Mutex::new(llm), tools }
+        Self {
+            llm: std::sync::Mutex::new(llm),
+            tools,
+        }
     }
 
     /// Replace the client in place (e.g. after re-resolving the Copilot connection).
@@ -159,7 +165,9 @@ impl Agent {
             // Live context metering: every model call (including tool rounds inside one
             // user turn) refreshes the UI's prompt-size estimate. Without this the bar
             // only counted streamed deltas and badly under-reported agentic turns.
-            let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(&request_messages)));
+            let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(
+                &request_messages,
+            )));
 
             let llm = crate::lock_unpoisoned(&self.llm).clone();
             let mut src = match llm
@@ -272,7 +280,11 @@ impl Agent {
                     });
 
                     let outcome = match serde_json::from_str::<Value>(call_args) {
-                        Ok(args) => self.tools.run_with_cancel(call_name, &args, cancel.clone()).await,
+                        Ok(args) => {
+                            self.tools
+                                .run_with_cancel(call_name, &args, cancel.clone())
+                                .await
+                        }
                         Err(e) => crate::tools::ToolOutcome {
                             ok: false,
                             output: format!("error: tool arguments are not valid JSON ({e})"),
@@ -313,8 +325,8 @@ impl Agent {
 
             // ---- final text ----------------------------------------------------
             history.push(assistant_msg(&turn));
-            let timing = (decode_ns > 0 && gen_tokens > 0)
-                .then(|| (gen_tokens, decode_ns as f64 / 1e9));
+            let timing =
+                (decode_ns > 0 && gen_tokens > 0).then(|| (gen_tokens, decode_ns as f64 / 1e9));
             return Ok((history, last_usage, timing));
         }
     }
@@ -330,7 +342,12 @@ impl Agent {
     /// Ask the model how the half-typed prompt `typed` continues, given the tail of `history`.
     /// Returns the raw model text (the caller cleans it). Cheap by construction: a short context,
     /// no tools, no thinking, `SUGGEST_MAX_TOKENS` tokens. Cancel by aborting the task.
-    pub async fn complete_prompt(&self, model: &str, history: &[Value], typed: &str) -> Result<String> {
+    pub async fn complete_prompt(
+        &self,
+        model: &str,
+        history: &[Value],
+        typed: &str,
+    ) -> Result<String> {
         let tail = &history[history.len().saturating_sub(SUGGEST_CONTEXT_MESSAGES)..];
         let context: Vec<Value> = tail
             .iter()
@@ -349,7 +366,12 @@ impl Agent {
             json!({ "role": "system", "content": SUGGEST_PROMPT }),
             json!({ "role": "user", "content": user }),
         ];
-        let params = SamplingParams { temperature: 0.2, top_p: 1.0, top_k: None, max_tokens: Some(SUGGEST_MAX_TOKENS) };
+        let params = SamplingParams {
+            temperature: 0.2,
+            top_p: 1.0,
+            top_k: None,
+            max_tokens: Some(SUGGEST_MAX_TOKENS),
+        };
         let cancel = AtomicBool::new(false);
         let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut src = llm
@@ -383,7 +405,9 @@ impl Agent {
 
         let cancel = Arc::new(AtomicBool::new(false)); // compaction is short; not cancellable via Esc
         let llm = crate::lock_unpoisoned(&self.llm).clone();
-        let mut src = llm.chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None).await?;
+        let mut src = llm
+            .chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None)
+            .await?;
         let mut turn = AssistantTurn::default();
         loop {
             match src.next_event(&cancel).await {
@@ -449,17 +473,27 @@ pub fn render_history_for_summary(history: &[Value]) -> String {
     for m in history {
         match role_of(m) {
             Some("user") | Some("assistant") => {
-                let label = if role_of(m) == Some("user") { "USER" } else { "ASSISTANT" };
+                let label = if role_of(m) == Some("user") {
+                    "USER"
+                } else {
+                    "ASSISTANT"
+                };
                 let content = m.get("content").and_then(Value::as_str).unwrap_or("");
                 out.push_str(&format!("{label}: {content}\n"));
                 if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
                     for c in calls {
-                        let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("?");
+                        let name = c
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?");
                         let args = c
                             .pointer("/function/arguments")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        out.push_str(&format!("  [tool call] {name} {}\n", truncate_chars(args, 200)));
+                        out.push_str(&format!(
+                            "  [tool call] {name} {}\n",
+                            truncate_chars(args, 200)
+                        ));
                     }
                 }
             }
@@ -530,11 +564,13 @@ fn assistant_msg_with_calls(turn: &AssistantTurn) -> Value {
     let calls_json: Vec<Value> = turn
         .real_tool_calls()
         .iter()
-        .map(|t| json!({
-            "id": t.id,
-            "type": "function",
-            "function": { "name": t.name, "arguments": t.arguments }
-        }))
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "type": "function",
+                "function": { "name": t.name, "arguments": t.arguments }
+            })
+        })
         .collect();
     let mut msg = assistant_msg(turn);
     msg["tool_calls"] = Value::Array(calls_json);
@@ -590,7 +626,9 @@ mod tests {
         let h = vec![user("a"), user("b")];
         assert_eq!(compaction_split(&h, COMPACT_KEEP_TAIL), None);
         // keep_tail + 2 messages is still "everything fits"
-        let h: Vec<Value> = (0..COMPACT_KEEP_TAIL + 2).map(|i| user(&i.to_string())).collect();
+        let h: Vec<Value> = (0..COMPACT_KEEP_TAIL + 2)
+            .map(|i| user(&i.to_string()))
+            .collect();
         assert_eq!(compaction_split(&h, COMPACT_KEEP_TAIL), None);
     }
 
@@ -631,7 +669,8 @@ mod tests {
             h2.push(tool_result(&format!("c{i}")));
         }
         // n=19, keep_tail=6 → naive start=13. Backward: 13(tool),12(assist),...,3(user "c").
-        let split = compaction_split(&h2, COMPACT_KEEP_TAIL).expect("split found via backward scan");
+        let split =
+            compaction_split(&h2, COMPACT_KEEP_TAIL).expect("split found via backward scan");
         assert_eq!(role_of(&h2[split]), Some("user"));
         assert!(split >= 2);
     }
@@ -668,7 +707,7 @@ mod tests {
         let long = user(&"x".repeat(2000));
         let text = render_history_for_summary(&[long]);
         assert!(text.len() < 3000); // content itself is not truncated for user messages,
-                                    // but tool results are — sanity-check the cap path below.
+        // but tool results are — sanity-check the cap path below.
     }
 
     #[test]
