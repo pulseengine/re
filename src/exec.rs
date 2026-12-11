@@ -1,0 +1,478 @@
+//! `re exec`: one agent turn without the TUI, for scripts and workers.
+//!
+//! The prompt comes from `--prompt`, `--file` or stdin. stdout carries one JSON object per
+//! line: a `start` record, the turn's events (`step`, `tool_start`, `tool_refused`,
+//! `tool_done`, `usage`, `note`, `budget`), and exactly one `final` record last, with the
+//! answer, the status and the token usage summed over every model call. Nothing else is
+//! written to stdout; logs go to stderr.
+//!
+//! Exit codes: 0 answered, 1 model or transport error, 2 bad arguments or configuration,
+//! 3 stopped by a budget (`--max-steps`, `--max-tokens`, `--timeout`), 4 the model asked
+//! for a tool outside `--tools` (the answer, if any, is still in the final record).
+//!
+//! Tools are only the built-ins named with `--tools` (none by default), every path they
+//! take must resolve inside `--root`, and no MCP server or subagent is started.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::agent::{Agent, AgentEvent, NoteKind, TurnConfig};
+use crate::openai::{LlmClient, ReasoningEffort, SamplingParams};
+use crate::tools::Registry;
+
+pub const EXIT_ANSWERED: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_BAD_ARGS: i32 = 2;
+pub const EXIT_BUDGET: i32 = 3;
+pub const EXIT_REFUSED: i32 = 4;
+
+/// How long a cancelled turn gets to wind down before its task is aborted.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ExecArgs {
+    /// The prompt text
+    #[arg(long, conflicts_with = "file")]
+    pub prompt: Option<String>,
+    /// Read the prompt from this file (`-` = stdin). Without --prompt or --file, stdin is read
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    /// Built-in tools the model may call, comma-separated (e.g. read,search). Default: none
+    #[arg(long, value_delimiter = ',')]
+    pub tools: Vec<String>,
+    /// Workspace root the tools are confined to (default: the current directory)
+    #[arg(long)]
+    pub root: Option<PathBuf>,
+    /// Model id (default: [model] name from the config)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Server base URL (default: [server] url from the config). Token: $RE_API_TOKEN or the config
+    #[arg(long)]
+    pub server_url: Option<String>,
+    /// Refuse a server URL that is not https, unless it is loopback
+    #[arg(long)]
+    pub require_https: bool,
+    /// System prompt file (default: [system] prompt from the config)
+    #[arg(long)]
+    pub system: Option<PathBuf>,
+    /// Most model calls in the turn
+    #[arg(long, default_value_t = 20)]
+    pub max_steps: u32,
+    /// Most prompt + completion tokens over the turn, as the server reports them (checked
+    /// after each model call). Default: no token limit
+    #[arg(long)]
+    pub max_tokens: Option<u64>,
+    /// Wall-clock limit for the turn, in seconds
+    #[arg(long, default_value_t = 600)]
+    pub timeout: u64,
+}
+
+/// Run `re exec` and return the process exit code. Every path, including bad arguments,
+/// ends with exactly one `final` record on `out`.
+pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i32 {
+    let mut out = Emitter { w: out };
+    let started = Instant::now();
+    let setup = match Setup::build(&args, config.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            let outcome = Outcome::bad_args(format!("{e:#}"));
+            out.emit(&outcome.final_record(started));
+            return outcome.exit_code;
+        }
+    };
+    out.emit(&json!({
+        "type": "start",
+        "model": setup.turn.model,
+        "tools": setup.allowed,
+        "root": setup.root.display().to_string(),
+    }));
+    let outcome = drive(&setup, &mut out).await;
+    out.emit(&outcome.final_record(started));
+    outcome.exit_code
+}
+
+struct Emitter<W: Write> {
+    w: W,
+}
+
+impl<W: Write> Emitter<W> {
+    /// One JSON object per line, flushed, so a reader sees each event as it happens. A
+    /// closed stdout is not an error worth dying for here: the exit code still reports.
+    fn emit(&mut self, v: &Value) {
+        let _ = writeln!(self.w, "{v}");
+        let _ = self.w.flush();
+    }
+}
+
+struct Setup {
+    agent: Arc<Agent>,
+    turn: TurnConfig,
+    prompt: String,
+    allowed: Vec<String>,
+    root: PathBuf,
+    max_tokens: Option<u64>,
+    timeout: Duration,
+}
+
+impl Setup {
+    fn build(args: &ExecArgs, config: Option<&Path>) -> Result<Self> {
+        let cfg = load_config(config)?;
+        let prompt = read_prompt(args)?;
+        let url = args
+            .server_url
+            .clone()
+            .unwrap_or_else(|| cfg.server.url.clone());
+        check_url(&url, args.require_https)?;
+        let token = std::env::var("RE_API_TOKEN").unwrap_or_else(|_| cfg.server.api_token.clone());
+        let model = [
+            args.model.clone().unwrap_or_default(),
+            cfg.model.name.clone(),
+        ]
+        .into_iter()
+        .find(|m| !m.is_empty())
+        .context("no model: pass --model or set [model] name in the config")?;
+        let allowed = check_tools(&args.tools)?;
+        let root = args.root.clone().map_or_else(std::env::current_dir, Ok)?;
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("workspace root {}", root.display()))?;
+        let base_prompt = match &args.system {
+            Some(p) => std::fs::read_to_string(p)
+                .with_context(|| format!("system prompt {}", p.display()))?,
+            None => cfg.system.prompt.clone(),
+        };
+        let turn = TurnConfig {
+            model,
+            params: SamplingParams {
+                temperature: cfg.model.temperature,
+                top_p: cfg.model.top_p,
+                top_k: cfg.model.top_k,
+                max_tokens: cfg.model.max_tokens,
+            },
+            reasoning_effort: cfg
+                .model
+                .reasoning_effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse),
+            system_prompt: crate::project_notes::system_prompt(&base_prompt, &root, ""),
+        };
+        let registry = Registry::confined(root.clone(), &allowed);
+        let mut agent = Agent::new(LlmClient::new(&url, &token), Arc::new(registry));
+        agent.set_max_steps(Some(args.max_steps));
+        Ok(Self {
+            agent: Arc::new(agent),
+            turn,
+            prompt,
+            allowed,
+            root,
+            max_tokens: args.max_tokens,
+            timeout: Duration::from_secs(args.timeout),
+        })
+    }
+}
+
+/// The named config must exist; the default location is optional (a confined process may
+/// have no home directory at all), and its absence means defaults.
+fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
+    if let Some(p) = explicit {
+        return crate::config::Config::load(p);
+    }
+    match crate::config::config_path(None) {
+        Ok(p) if p.exists() => crate::config::Config::load(&p),
+        _ => Ok(crate::config::Config::default()),
+    }
+}
+
+fn read_prompt(args: &ExecArgs) -> Result<String> {
+    let text = match (&args.prompt, &args.file) {
+        (Some(p), _) => p.clone(),
+        (None, Some(f)) if f.as_os_str() != "-" => {
+            std::fs::read_to_string(f).with_context(|| format!("prompt file {}", f.display()))?
+        }
+        _ => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("reading the prompt from stdin")?;
+            s
+        }
+    };
+    if text.trim().is_empty() {
+        bail!("empty prompt");
+    }
+    Ok(text)
+}
+
+/// With `require_https`, only https or a loopback http URL is accepted.
+fn check_url(url: &str, require_https: bool) -> Result<()> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        if url.starts_with("https://") {
+            return Ok(());
+        }
+        bail!("server URL must start with http:// or https://: {url}");
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    if require_https && !loopback {
+        bail!("--require-https: refusing plain http to {host}");
+    }
+    Ok(())
+}
+
+/// Canonical tool names; unknown names and `task` (no subagents in exec) are bad arguments.
+fn check_tools(tools: &[String]) -> Result<Vec<String>> {
+    let tools: Vec<String> = tools
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let unknown = Registry::unknown_allowed(&tools);
+    if !unknown.is_empty() {
+        bail!("unknown tool(s): {}", unknown.join(", "));
+    }
+    let names = Registry::confined(PathBuf::new(), &tools).builtin_names();
+    if names.iter().any(|n| n == "task") {
+        bail!("the task tool (subagents) is not available in re exec");
+    }
+    Ok(names)
+}
+
+async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (agent, turn, prompt, c2) = (
+        s.agent.clone(),
+        s.turn.clone(),
+        s.prompt.clone(),
+        cancel.clone(),
+    );
+    let mut handle =
+        tokio::spawn(async move { agent.run_turn(Vec::new(), &prompt, &turn, tx, c2).await });
+
+    let mut tally = Tally::new(s.allowed.clone(), s.max_tokens, s.turn.model.clone());
+    let deadline = tokio::time::Instant::now() + s.timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => {
+                if let Some(line) = tally.on_event(ev) {
+                    out.emit(&line);
+                }
+                if tally.budget.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(None) => break, // run_turn returned and dropped its sender
+            Err(_) => {
+                tally.budget = Some("timeout".into());
+                out.emit(
+                    &json!({ "type": "budget", "reason": "timeout", "limit": s.timeout.as_secs() }),
+                );
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    let history = match tokio::time::timeout(CANCEL_GRACE, &mut handle).await {
+        Ok(Ok(Ok((history, _, _)))) => history,
+        Ok(Ok(Err(e))) => tally.fail(format!("{e:#}")),
+        Ok(Err(e)) => tally.fail(format!("agent task failed: {e}")),
+        Err(_) => {
+            handle.abort();
+            tally.fail("agent task did not stop after cancel".into())
+        }
+    };
+    tally.into_outcome(&history)
+}
+
+/// What the event stream has said so far, and the JSONL line each event becomes.
+struct Tally {
+    allowed: Vec<String>,
+    max_tokens: Option<u64>,
+    model: String,
+    steps: u32,
+    calls: u32,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    refused: u32,
+    errors: Vec<String>,
+    budget: Option<String>,
+}
+
+impl Tally {
+    fn new(allowed: Vec<String>, max_tokens: Option<u64>, model: String) -> Self {
+        Self {
+            allowed,
+            max_tokens,
+            model,
+            steps: 0,
+            calls: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            refused: 0,
+            errors: Vec::new(),
+            budget: None,
+        }
+    }
+
+    fn on_event(&mut self, ev: AgentEvent) -> Option<Value> {
+        match ev {
+            AgentEvent::ContextEstimate(est) => {
+                self.steps += 1;
+                Some(json!({ "type": "step", "n": self.steps, "context_estimate": est }))
+            }
+            AgentEvent::ToolStart { name, args_preview } if !self.allowed.contains(&name) => {
+                self.refused += 1;
+                Some(json!({ "type": "tool_refused", "name": name, "args": args_preview }))
+            }
+            AgentEvent::ToolStart { name, args_preview } => {
+                Some(json!({ "type": "tool_start", "name": name, "args": args_preview }))
+            }
+            AgentEvent::ToolDone {
+                ok,
+                summary,
+                output,
+                ..
+            } => Some(json!({
+                "type": "tool_done", "ok": ok, "summary": summary, "output_chars": output.chars().count(),
+            })),
+            AgentEvent::Usage { prompt, completion } => Some(self.add_usage(prompt, completion)),
+            AgentEvent::StepLimit(max) => {
+                self.budget = Some("max_steps".into());
+                Some(json!({ "type": "budget", "reason": "max_steps", "limit": max }))
+            }
+            AgentEvent::Note(kind, text) => {
+                let level = if kind == NoteKind::Error {
+                    "error"
+                } else {
+                    "info"
+                };
+                if kind == NoteKind::Error {
+                    self.errors.push(text.clone());
+                }
+                Some(json!({ "type": "note", "level": level, "text": text }))
+            }
+            _ => None, // streamed tokens and TUI-only events
+        }
+    }
+
+    fn add_usage(&mut self, prompt: u64, completion: u64) -> Value {
+        self.calls += 1;
+        self.prompt_tokens += prompt;
+        self.completion_tokens += completion;
+        let total = self.prompt_tokens + self.completion_tokens;
+        if self.max_tokens.is_some_and(|max| total > max) {
+            self.budget = Some("max_tokens".into());
+        }
+        json!({ "type": "usage", "prompt_tokens": prompt, "completion_tokens": completion })
+    }
+
+    fn fail(&mut self, msg: String) -> Vec<Value> {
+        self.errors.push(msg);
+        Vec::new()
+    }
+
+    fn into_outcome(self, history: &[Value]) -> Outcome {
+        let answer = final_answer(history);
+        let (status, exit_code) = match (&self.budget, &answer, self.refused) {
+            (Some(_), _, _) => ("budget", EXIT_BUDGET),
+            (None, None, _) => ("error", EXIT_ERROR),
+            (None, Some(_), n) if n > 0 => ("refused", EXIT_REFUSED),
+            _ => ("answered", EXIT_ANSWERED),
+        };
+        let error = (answer.is_none() && self.budget.is_none())
+            .then(|| self.errors.join("; "))
+            .map(|e| {
+                if e.is_empty() {
+                    "the model gave no answer".into()
+                } else {
+                    e
+                }
+            });
+        Outcome {
+            status,
+            exit_code,
+            answer,
+            error,
+            model: Some(self.model),
+            budget: self.budget,
+            usage: json!({
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "calls": self.calls,
+            }),
+            steps: self.steps,
+            refused: self.refused,
+        }
+    }
+}
+
+/// The text of the last assistant message, if the turn ended with one.
+fn final_answer(history: &[Value]) -> Option<String> {
+    let last = history.last()?;
+    if last.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    if last.get("tool_calls").is_some_and(|c| !c.is_null()) {
+        return None;
+    }
+    let text = last.get("content").and_then(Value::as_str)?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+struct Outcome {
+    status: &'static str,
+    exit_code: i32,
+    answer: Option<String>,
+    error: Option<String>,
+    model: Option<String>,
+    budget: Option<String>,
+    usage: Value,
+    steps: u32,
+    refused: u32,
+}
+
+impl Outcome {
+    fn bad_args(error: String) -> Self {
+        Self {
+            status: "bad_args",
+            exit_code: EXIT_BAD_ARGS,
+            answer: None,
+            error: Some(error),
+            model: None,
+            budget: None,
+            usage: json!({ "prompt_tokens": 0, "completion_tokens": 0, "calls": 0 }),
+            steps: 0,
+            refused: 0,
+        }
+    }
+
+    fn final_record(&self, started: Instant) -> Value {
+        json!({
+            "type": "final",
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "answer": self.answer,
+            "error": self.error,
+            "model": self.model,
+            "budget": self.budget,
+            "usage": self.usage,
+            "steps": self.steps,
+            "refused_calls": self.refused,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "exec_tests.rs"]
+mod tests;

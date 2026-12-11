@@ -1,0 +1,406 @@
+//! Tests for `re exec`, against a scripted stub model server that records every request.
+
+use super::*;
+use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// One scripted answer from the stub, per request in order.
+#[derive(Clone)]
+enum Reply {
+    Sse(String),
+    Status(u16),
+    Hang,
+}
+
+fn usage_chunk(prompt: u64, completion: u64) -> String {
+    format!(
+        "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion}}}}}\n\n"
+    )
+}
+
+fn text(answer: &str, usage: (u64, u64)) -> Reply {
+    Reply::Sse(format!(
+        "data: {}\n\n{}data: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content": answer},"finish_reason":"stop"}]}),
+        usage_chunk(usage.0, usage.1),
+    ))
+}
+
+fn tool_call(name: &str, args: Value, usage: (u64, u64)) -> Reply {
+    let call = json!({"index":0,"id":"call_1","type":"function",
+        "function":{"name": name, "arguments": args.to_string()}});
+    Reply::Sse(format!(
+        "data: {}\n\n{}data: [DONE]\n\n",
+        json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]}),
+        usage_chunk(usage.0, usage.1),
+    ))
+}
+
+struct Stub {
+    url: String,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Stub {
+    fn requests(&self) -> Vec<String> {
+        self.bodies.lock().unwrap().clone()
+    }
+}
+
+async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+    loop {
+        let n = sock.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let Some(split) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let len = text[..split]
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap())
+            })
+            .unwrap_or(0usize);
+        if buf.len() >= split + 4 + len {
+            return text[split + 4..].to_string();
+        }
+    }
+    String::new()
+}
+
+/// Serves `script` one reply per request; requests past the end get a 500.
+async fn stub(script: Vec<Reply>) -> Stub {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = read_request(&mut sock).await;
+            let n = {
+                let mut b = seen.lock().unwrap();
+                b.push(body);
+                b.len() - 1
+            };
+            let reply = script.get(n).cloned().unwrap_or(Reply::Status(500));
+            tokio::spawn(async move {
+                let head = match &reply {
+                    Reply::Sse(_) => "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_string(),
+                    Reply::Status(s) => format!("HTTP/1.1 {s} Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"),
+                    Reply::Hang => return tokio::time::sleep(Duration::from_secs(600)).await,
+                };
+                let sse = if let Reply::Sse(s) = &reply {
+                    s.as_str()
+                } else {
+                    ""
+                };
+                let _ = sock.write_all(format!("{head}{sse}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Stub { url, bodies }
+}
+
+struct Ws {
+    base: PathBuf,
+    root: PathBuf,
+    config: PathBuf,
+}
+
+impl Drop for Ws {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+/// A workspace with `a.txt`, a secret next to it (outside), and a hermetic config file.
+fn ws(tag: &str) -> Ws {
+    let base = std::env::temp_dir().join(format!("re-exec-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "error[E0308]: mismatched types\n").unwrap();
+    std::fs::write(base.join("secret.txt"), "TOPSECRET-4711\n").unwrap();
+    let config = base.join("config.toml");
+    std::fs::write(&config, "[model]\nname = \"stub-model\"\n").unwrap();
+    Ws { base, root, config }
+}
+
+fn args(w: &Ws, url: &str) -> ExecArgs {
+    ExecArgs {
+        prompt: Some("Why did CI fail?".into()),
+        file: None,
+        tools: vec!["read".into(), "search".into()],
+        root: Some(w.root.clone()),
+        model: None,
+        server_url: Some(url.into()),
+        require_https: false,
+        system: None,
+        max_steps: 20,
+        max_tokens: None,
+        timeout: 30,
+    }
+}
+
+/// Run exec; check the output contract (every line JSON, exactly one final record, last,
+/// carrying the exit code) and return (exit code, events, final record).
+async fn exec(a: ExecArgs, w: &Ws) -> (i32, Vec<Value>, Value) {
+    let mut buf = Vec::new();
+    let code = run(a, Some(w.config.clone()), &mut buf).await;
+    let lines: Vec<Value> = String::from_utf8(buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON ({e}): {l}")))
+        .collect();
+    let finals = lines.iter().filter(|v| v["type"] == "final").count();
+    assert_eq!(finals, 1, "exactly one final record: {lines:#?}");
+    let last = lines.last().unwrap().clone();
+    assert_eq!(last["type"], "final", "final record is last");
+    assert_eq!(last["exit_code"], code);
+    (code, lines, last)
+}
+
+fn of_type<'a>(events: &'a [Value], t: &str) -> Vec<&'a Value> {
+    events.iter().filter(|v| v["type"] == t).collect()
+}
+
+#[tokio::test]
+async fn a_plain_answer_exits_zero_with_usage() {
+    let w = ws("answer");
+    let s = stub(vec![text("the type changed", (12, 3))]).await;
+    let (code, ev, fin) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(code, EXIT_ANSWERED);
+    assert_eq!(fin["status"], "answered");
+    assert_eq!(fin["answer"], "the type changed");
+    assert_eq!(fin["model"], "stub-model");
+    assert_eq!(
+        fin["usage"],
+        json!({"prompt_tokens":12,"completion_tokens":3,"calls":1})
+    );
+    assert_eq!(ev[0]["type"], "start");
+    assert_eq!(ev[0]["tools"], json!(["search", "read"]));
+    assert_eq!(s.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn usage_is_summed_over_a_tool_round() {
+    let w = ws("toolround");
+    let s = stub(vec![
+        tool_call("read", json!({"path":"a.txt"}), (10, 5)),
+        text("E0308", (20, 7)),
+    ])
+    .await;
+    let (code, ev, fin) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(code, EXIT_ANSWERED);
+    assert_eq!(
+        fin["usage"],
+        json!({"prompt_tokens":30,"completion_tokens":12,"calls":2})
+    );
+    assert_eq!(fin["steps"], 2);
+    let done = of_type(&ev, "tool_done");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["ok"], true);
+    assert!(
+        s.requests()[1].contains("mismatched types"),
+        "tool result went back to the model"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_outside_the_allowlist_is_refused_and_exits_four() {
+    let w = ws("refused");
+    let s = stub(vec![
+        tool_call("bash", json!({"command":"cat ../secret.txt"}), (5, 5)),
+        text("ok", (5, 5)),
+    ])
+    .await;
+    let (code, ev, fin) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(code, EXIT_REFUSED);
+    assert_eq!(fin["status"], "refused");
+    assert_eq!(fin["answer"], "ok", "the answer is still reported");
+    assert_eq!(fin["refused_calls"], 1);
+    assert_eq!(of_type(&ev, "tool_refused")[0]["name"], "bash");
+    let second = &s.requests()[1];
+    assert!(
+        second.contains("not enabled") && !second.contains("TOPSECRET"),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn a_path_outside_the_workspace_never_reaches_the_model() {
+    let w = ws("confined");
+    let outside = w.base.join("secret.txt");
+    let s = stub(vec![
+        tool_call("read", json!({"path": outside.to_str().unwrap()}), (5, 5)),
+        tool_call("read", json!({"path": "../secret.txt"}), (5, 5)),
+        text("done", (5, 5)),
+    ])
+    .await;
+    let (code, ev, _) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(
+        code, EXIT_ANSWERED,
+        "read is allowed; the path is what is refused"
+    );
+    assert!(of_type(&ev, "tool_done").iter().all(|d| d["ok"] == false));
+    let reqs = s.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs.iter().all(|r| !r.contains("TOPSECRET")),
+        "secret leaked into a request"
+    );
+    assert!(reqs[1].contains("not inside the workspace"));
+}
+
+#[tokio::test]
+async fn the_step_limit_stops_before_the_next_model_call() {
+    let w = ws("steps");
+    let s = stub(vec![
+        tool_call("read", json!({"path":"a.txt"}), (5, 5)),
+        text("late", (5, 5)),
+    ])
+    .await;
+    let mut a = args(&w, &s.url);
+    a.max_steps = 1;
+    let (code, ev, fin) = exec(a, &w).await;
+    assert_eq!(code, EXIT_BUDGET);
+    assert_eq!(fin["status"], "budget");
+    assert_eq!(fin["budget"], "max_steps");
+    assert!(fin["answer"].is_null());
+    assert_eq!(of_type(&ev, "budget")[0]["limit"], 1);
+    assert_eq!(s.requests().len(), 1, "call 2 must never be sent");
+}
+
+#[tokio::test]
+async fn the_token_limit_stops_the_turn() {
+    let w = ws("tokens");
+    let s = stub(vec![
+        tool_call("read", json!({"path":"a.txt"}), (40, 5)),
+        text("late", (5, 5)),
+    ])
+    .await;
+    let mut a = args(&w, &s.url);
+    a.max_tokens = Some(30);
+    let (code, _, fin) = exec(a, &w).await;
+    assert_eq!(code, EXIT_BUDGET);
+    assert_eq!(fin["budget"], "max_tokens");
+    assert_eq!(fin["usage"]["prompt_tokens"], 40);
+    assert_eq!(
+        s.requests().len(),
+        1,
+        "checked after each call: call 2 must not be sent"
+    );
+}
+
+#[tokio::test]
+async fn the_timeout_stops_a_hanging_server() {
+    let w = ws("timeout");
+    let s = stub(vec![Reply::Hang]).await;
+    let mut a = args(&w, &s.url);
+    a.timeout = 1;
+    let t0 = Instant::now();
+    let (code, _, fin) = exec(a, &w).await;
+    assert_eq!(code, EXIT_BUDGET);
+    assert_eq!(fin["budget"], "timeout");
+    assert!(
+        t0.elapsed() < CANCEL_GRACE + Duration::from_secs(3),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_exits_one_with_the_reason() {
+    let w = ws("error");
+    let s = stub(vec![Reply::Status(500)]).await;
+    let (code, _, fin) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(code, EXIT_ERROR);
+    assert_eq!(fin["status"], "error");
+    assert!(fin["answer"].is_null());
+    assert!(!fin["error"].as_str().unwrap().is_empty());
+}
+
+type Change = Box<dyn Fn(&mut ExecArgs)>;
+
+#[tokio::test]
+async fn bad_arguments_exit_two_with_one_final_record() {
+    let w = ws("badargs");
+    let url = "http://127.0.0.1:9"; // never contacted
+    let cases: Vec<(&str, Change)> = vec![
+        ("unknown tool", Box::new(|a| a.tools = vec!["rm_rf".into()])),
+        ("task tool", Box::new(|a| a.tools = vec!["task".into()])),
+        ("empty prompt", Box::new(|a| a.prompt = Some("  \n".into()))),
+        (
+            "missing root",
+            Box::new(|a| a.root = Some("/nonexistent/re-exec-root".into())),
+        ),
+        (
+            "plain http to the LAN",
+            Box::new(|a| {
+                a.server_url = Some("http://10.0.0.1:1234".into());
+                a.require_https = true;
+            }),
+        ),
+    ];
+    for (name, change) in cases {
+        let mut a = args(&w, url);
+        change(&mut a);
+        let (code, ev, fin) = exec(a, &w).await;
+        assert_eq!(code, EXIT_BAD_ARGS, "{name}");
+        assert_eq!(ev.len(), 1, "{name}: only the final record");
+        assert_eq!(fin["status"], "bad_args", "{name}");
+        assert!(!fin["error"].as_str().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn no_model_anywhere_is_a_bad_argument() {
+    let w = ws("nomodel");
+    std::fs::write(&w.config, "").unwrap();
+    let (code, _, fin) = exec(args(&w, "http://127.0.0.1:9"), &w).await;
+    assert_eq!(code, EXIT_BAD_ARGS);
+    assert!(fin["error"].as_str().unwrap().contains("no model"));
+}
+
+#[test]
+fn url_rules() {
+    for ok in [
+        "https://api.example.com",
+        "http://127.0.0.1:1234",
+        "http://localhost/v1",
+        "http://[::1]:8080",
+    ] {
+        assert!(check_url(ok, true).is_ok(), "{ok}");
+    }
+    for lan in ["http://10.0.0.1:1234", "http://example.com"] {
+        assert!(
+            check_url(lan, false).is_ok(),
+            "{lan} without --require-https"
+        );
+        assert!(check_url(lan, true).is_err(), "{lan} with --require-https");
+    }
+    assert!(check_url("http://localhost.evil.com", true).is_err());
+    assert!(check_url("ftp://x", false).is_err());
+}
+
+#[test]
+fn the_final_answer_is_the_last_assistant_text_only() {
+    assert_eq!(
+        final_answer(&[json!({"role":"assistant","content":" hi "})]),
+        Some("hi".into())
+    );
+    assert_eq!(final_answer(&[json!({"role":"user","content":"hi"})]), None);
+    assert_eq!(
+        final_answer(&[json!({"role":"assistant","content":"   "})]),
+        None
+    );
+    let call = json!({"role":"assistant","content":"x","tool_calls":[{"id":"1"}]});
+    assert_eq!(final_answer(&[call]), None);
+}

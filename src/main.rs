@@ -48,6 +48,9 @@ enum Command {
         #[arg(long)]
         rm: Option<String>,
     },
+    /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
+    /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
+    Exec(re::exec::ExecArgs),
     /// GitHub Copilot credentials (login / status / logout)
     Auth {
         #[command(subcommand)]
@@ -77,7 +80,7 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    init_logging();
+    init_logging(matches!(cli.command, Some(Command::Exec(_))));
 
     if let Err(e) = run(cli).await {
         eprintln!("re: error: {e:#}");
@@ -90,6 +93,10 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         None => tui::run_app(cli.config, new_session).await,
         Some(Command::Probe) => probe(cli.config).await,
+        Some(Command::Exec(args)) => {
+            let code = re::exec::run(args, cli.config, std::io::stdout().lock()).await;
+            std::process::exit(code);
+        }
         Some(Command::Sessions { rm }) => sessions_cli(rm),
         Some(Command::Auth { cmd }) => auth_cli(cmd).await,
         Some(Command::Init { upgrade }) => {
@@ -391,15 +398,26 @@ fn sessions_cli(rm: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn init_logging() {
+fn init_logging(headless: bool) {
+    let env = tracing_subscriber::EnvFilter::new(
+        std::env::var("RE_LOG").unwrap_or_else(|_| "re=info".into()),
+    );
+    if headless {
+        // `re exec`: stdout is the JSON contract, and the working directory may be a read-only
+        // (or confined) workspace, so logs go to stderr and no log file is created.
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(false);
+        if let Err(e) = tracing_subscriber::registry().with(env).with(layer).try_init() {
+            eprintln!("re: cannot init logging: {e}");
+        }
+        return;
+    }
     let log_dir = dirs::state_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("re");
     let _ = std::fs::create_dir_all(&log_dir);
     let file = log_dir.join("re.log");
-    let env = tracing_subscriber::EnvFilter::new(
-        std::env::var("RE_LOG").unwrap_or_else(|_| "re=info".into()),
-    );
     let writer = open_log(file);
     match tracing_subscriber::registry()
         .with(env)
