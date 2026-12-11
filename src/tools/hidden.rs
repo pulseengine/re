@@ -85,6 +85,18 @@ fn tag_at(lower: &str, i: usize) -> Option<Tag<'_>> {
         let end = body.find("-->").map_or(lower.len(), |e| i + 4 + e + 3);
         return Some(Tag::Comment { end });
     }
+    // Bogus comments, as the HTML tokenizer reads them: `<!x…>`, `<?…>` and `</` followed by
+    // a non-letter run to the next `>` (`<?</div>` never closes a div).
+    let bogus = rest.starts_with(['!', '?'])
+        || rest.strip_prefix('/').is_some_and(|r| {
+            r.as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_alphabetic())
+        });
+    if bogus {
+        let end = rest.find('>').map_or(lower.len(), |g| i + 1 + g + 1);
+        return Some(Tag::Comment { end });
+    }
     let (closing, rest) = match rest.strip_prefix('/') {
         Some(r) => (true, r),
         None => (false, rest),
@@ -114,19 +126,30 @@ fn tag_at(lower: &str, i: usize) -> Option<Tag<'_>> {
 /// The offset after the `>` that ends a tag whose attributes start at `from`. A quote opens a
 /// value only after `=`, as in a browser; `<` and `>` inside a quoted value do not end the tag.
 fn tag_end(lower: &str, from: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    let mut prev = b' ';
+    // The HTML attribute states that decide where a tag ends: a quote opens a value only as
+    // the first character after `=` (spaces allowed); inside an unquoted value it is literal.
+    #[derive(Clone, Copy)]
+    enum At {
+        Attrs,
+        BeforeValue,
+        Unquoted,
+        Quoted(u8),
+    }
+    let mut state = At::Attrs;
     for (k, &b) in lower.as_bytes()[from..].iter().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'>' => return Some(from + k + 1),
-            None if (b == b'"' || b == b'\'') && prev == b'=' => quote = Some(b),
-            None => {}
-        }
-        if !b.is_ascii_whitespace() {
-            prev = b;
-        }
+        state = match (state, b) {
+            (At::Quoted(q), _) if b == q => At::Attrs,
+            (At::Quoted(q), _) => At::Quoted(q),
+            (_, b'>') => return Some(from + k + 1),
+            (At::Attrs, b'=') => At::BeforeValue,
+            (At::BeforeValue, b'"' | b'\'') => At::Quoted(b),
+            (At::BeforeValue | At::Unquoted, _) if b.is_ascii_whitespace() => match state {
+                At::BeforeValue => At::BeforeValue,
+                _ => At::Attrs,
+            },
+            (At::BeforeValue | At::Unquoted, _) => At::Unquoted,
+            (At::Attrs, _) => At::Attrs,
+        };
     }
     None
 }
@@ -134,14 +157,18 @@ fn tag_end(lower: &str, from: usize) -> Option<usize> {
 /// Offset after the closing tag of raw-text element `name` whose content starts at `from`.
 /// An unclosed one runs to the end of the page, as in a browser.
 fn raw_text_end(lower: &str, from: usize, name: &str) -> usize {
+    // `</script` ends a script only as a whole name: followed by space, `/`, `>` or the end.
     let close = format!("</{name}");
-    match lower[from..].find(&close) {
-        Some(c) => {
-            let at = from + c;
-            lower[at..].find('>').map_or(lower.len(), |g| at + g + 1)
+    let mut i = from;
+    while let Some(c) = lower[i..].find(&close) {
+        let at = i + c;
+        let after = lower.as_bytes().get(at + close.len()).copied();
+        if after.is_none_or(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>') {
+            return lower[at..].find('>').map_or(lower.len(), |g| at + g + 1);
         }
-        None => lower.len(),
+        i = at + close.len();
     }
+    lower.len()
 }
 
 /// Offset after the element named `name` whose content starts at `from`, counting nested
