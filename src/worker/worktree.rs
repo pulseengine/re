@@ -1,6 +1,14 @@
 //! A worker's git worktree: created by the parent, written by the worker, committed and
 //! removed by the parent. The worker never runs git; its profile denies it the
 //! repository's `.git`, so every git command here runs in the parent.
+//!
+//! The parent's git must trust nothing the worker wrote. A `.git` file the worker pointed
+//! elsewhere would bring a config with `core.fsmonitor` or hooks that git runs
+//! unconfined. So every command in the worktree names its git directory and work tree
+//! explicitly, runs only while the `.git` file still reads as `git worktree add` wrote
+//! it, and has fsmonitor, hooks and external diff turned off.
+//! zwinger cannot protect that file: it refuses a deny inside a write grant, because the
+//! worker could rename a directory above it.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +22,10 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
     pub base: String,
+    /// The worktree's own git directory, as git created it.
+    admin: PathBuf,
+    /// The `.git` file's content as `git worktree add` wrote it.
+    dotgit: String,
 }
 
 /// What the parent committed for a worker.
@@ -35,10 +47,26 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Config that keeps git from running anything on its own.
+const HARDEN: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+];
+
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    run_git(dir, &[], args).await
+}
+
+async fn run_git(dir: &Path, pre: &[&str], args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(HARDEN)
+        .args(pre)
         .args(args)
         .output()
         .await
@@ -84,27 +112,56 @@ impl Worktree {
         let branch = format!("re-worker/{name}");
         let p = path.to_str().context("worker: path is not UTF-8")?;
         git(&repo, &["worktree", "add", "-q", "-b", &branch, p, &base]).await?;
+        let dotgit = std::fs::read_to_string(path.join(".git")).context("worker: .git file")?;
+        let admin = git(&path, &["rev-parse", "--absolute-git-dir"]).await?;
         Ok(Self {
             repo,
             path,
             branch,
             base,
+            admin: PathBuf::from(admin),
+            dotgit,
         })
+    }
+
+    /// git in the worktree, with its git directory and work tree named explicitly, and
+    /// only while the `.git` file is still the one git wrote.
+    async fn wt_git(&self, args: &[&str]) -> Result<String> {
+        let dotgit = self.path.join(".git");
+        let is_file = std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_file());
+        if !is_file || std::fs::read_to_string(&dotgit).ok().as_ref() != Some(&self.dotgit) {
+            bail!("worker: the worktree's .git was changed; refusing to run git in it");
+        }
+        let dir = format!("--git-dir={}", self.admin.display());
+        let tree = format!("--work-tree={}", self.path.display());
+        run_git(&self.path, &[&dir, &tree], args).await
     }
 
     /// Commit everything the worker left in the worktree, as the parent.
     pub async fn commit(&self, message: &str) -> Result<Committed> {
-        git(&self.path, &["add", "-A"]).await?;
-        let staged = git(&self.path, &["diff", "--cached", "--name-only"]).await?;
+        self.wt_git(&["add", "-A"]).await?;
+        let staged = self.wt_git(&["diff", "--cached", "--name-only"]).await?;
         if staged.is_empty() {
             return Ok(Committed {
                 sha: None,
                 stat: String::new(),
             });
         }
-        git(&self.path, &["commit", "-q", "--no-verify", "-m", message]).await?;
-        let sha = git(&self.path, &["rev-parse", "HEAD"]).await?;
-        let stat = git(&self.path, &["diff", "--stat", &self.base, &sha]).await?;
+        self.wt_git(&["commit", "-q", "--no-verify", "-m", message])
+            .await?;
+        let sha = self.wt_git(&["rev-parse", "HEAD"]).await?;
+        let stat = git(
+            &self.repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+                &self.base,
+                &sha,
+            ],
+        )
+        .await?;
         Ok(Committed {
             sha: Some(sha),
             stat,

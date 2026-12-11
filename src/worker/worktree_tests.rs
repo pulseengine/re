@@ -109,3 +109,59 @@ async fn git_dir_is_the_common_dir_even_from_a_worktree() {
     );
     wt.remove(false).await.unwrap();
 }
+
+/// A git directory whose config runs `marker`'s creation through fsmonitor.
+fn evil_gitdir(base: &Path, marker: &Path) -> PathBuf {
+    let evil = base.join("evil.git");
+    sh(base, &["init", "-q", "--bare", evil.to_str().unwrap()]);
+    let hook = format!("touch {}", marker.display());
+    sh(&evil, &["config", "core.fsmonitor", &hook]);
+    sh(&evil, &["config", "core.bare", "false"]);
+    evil
+}
+
+#[tokio::test]
+async fn a_worker_that_redirects_its_dot_git_cannot_make_the_parent_run_anything() {
+    let (repo, parent) = repo("evil");
+    let wt = Worktree::create(&repo, &parent, "w6", "main")
+        .await
+        .unwrap();
+    let base = repo.parent().unwrap();
+    let marker = base.join("pwned");
+    let evil = evil_gitdir(base, &marker);
+    std::fs::write(
+        wt.path.join(".git"),
+        format!("gitdir: {}\n", evil.display()),
+    )
+    .unwrap();
+    std::fs::write(wt.path.join("x.txt"), "x\n").unwrap();
+    let res = wt.commit("worker w6").await;
+    assert!(!marker.exists(), "git ran the worker's fsmonitor command");
+    let e = res.unwrap_err();
+    assert!(e.to_string().contains(".git was changed"), "{e}");
+}
+
+#[tokio::test]
+async fn repository_hooks_do_not_run_when_the_parent_commits() {
+    let (repo, parent) = repo("hooks");
+    let marker = repo.parent().unwrap().join("hooked");
+    let hooks = repo.join(".git/hooks");
+    for h in ["pre-commit", "post-commit", "commit-msg"] {
+        std::fs::write(
+            hooks.join(h),
+            format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            hooks.join(h),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let wt = Worktree::create(&repo, &parent, "w7", "main")
+        .await
+        .unwrap();
+    std::fs::write(wt.path.join("y.txt"), "y\n").unwrap();
+    assert!(wt.commit("worker w7").await.unwrap().sha.is_some());
+    assert!(!marker.exists(), "a hook ran");
+}
