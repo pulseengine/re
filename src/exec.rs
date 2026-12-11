@@ -204,9 +204,10 @@ fn load_config_from(
         }
         return crate::config::Config::load(p);
     }
+    // Config::load already answers a missing default file with the defaults.
     match default {
-        Ok(p) if p.exists() => crate::config::Config::load(&p),
-        _ => Ok(crate::config::Config::default()),
+        Ok(p) => crate::config::Config::load(&p),
+        Err(_) => Ok(crate::config::Config::default()),
     }
 }
 
@@ -319,11 +320,19 @@ async fn drive<W: Write>(s: &Setup, out: &mut Emitter<W>) -> Outcome {
     }
     let history = match tokio::time::timeout(CANCEL_GRACE, &mut handle).await {
         Ok(Ok(Ok((history, _, _)))) => history,
-        Ok(Ok(Err(e))) => tally.fail(format!("{e:#}")),
-        Ok(Err(e)) => tally.fail(format!("agent task failed: {e}")),
+        // A failed turn has no history: the outcome comes from the recorded errors.
+        Ok(Ok(Err(e))) => {
+            tally.fail(format!("{e:#}"));
+            Vec::new()
+        }
+        Ok(Err(e)) => {
+            tally.fail(format!("agent task failed: {e}"));
+            Vec::new()
+        }
         Err(_) => {
             handle.abort();
-            tally.fail("agent task did not stop after cancel".into())
+            tally.fail("agent task did not stop after cancel".into());
+            Vec::new()
         }
     };
     tally.into_outcome(&history)
@@ -411,9 +420,9 @@ impl Tally {
         json!({ "type": "usage", "prompt_tokens": prompt, "completion_tokens": completion })
     }
 
-    fn fail(&mut self, msg: String) -> Vec<Value> {
+    /// Record why the turn failed.
+    fn fail(&mut self, msg: String) {
         self.errors.push(msg);
-        Vec::new()
     }
 
     fn into_outcome(self, history: &[Value]) -> Outcome {
