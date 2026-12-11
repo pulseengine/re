@@ -11,98 +11,172 @@
 
 /// Elements whose content never renders as page text.
 const NEVER_SHOWN: [&str; 2] = ["head", "template"];
+/// Elements whose content is raw text, not markup: skipped to their closing tag without
+/// reading tags inside (`if (a<b)` in a script is not a tag). None of them is page text.
+const RAW_TEXT: [&str; 5] = ["script", "style", "noscript", "title", "textarea"];
 /// Elements without content; a hidden one is dropped by itself.
 const VOID: [&str; 8] = ["img", "input", "br", "hr", "meta", "link", "source", "wbr"];
 
-/// `html` without comments and without hidden elements (tag and content).
+/// One token at a `<`, with the offset after it.
+enum Tag<'a> {
+    Open {
+        name: &'a str,
+        end: usize,
+        self_closing: bool,
+    },
+    Close {
+        name: &'a str,
+        end: usize,
+    },
+    Comment {
+        end: usize,
+    },
+    /// An opening tag that never ends (an unclosed quote): a browser renders nothing after it.
+    Unclosed,
+}
+
+/// `html` without comments, raw-text blocks and hidden elements. Visible tags are passed on
+/// as bare `<name>` / `</name>`, so attribute text never reaches the text conversion, and
+/// both stages agree where every tag ends. Each token is consumed once: linear time.
 pub(super) fn strip_hidden(html: &str) -> String {
     let lower = html.to_ascii_lowercase(); // same byte offsets as `html`
     let mut out = String::with_capacity(html.len());
     let mut i = 0;
     while i < html.len() {
-        if lower[i..].starts_with("<!--") {
-            i = lower[i + 4..]
-                .find("-->")
-                .map_or(html.len(), |e| i + 4 + e + 3);
-            continue;
-        }
-        if let Some((name, end)) = open_tag(&lower, i) {
-            let tag = &lower[i..end];
-            if NEVER_SHOWN.contains(&name) || is_hidden(tag) {
-                let self_closing = VOID.contains(&name) || tag.ends_with("/>");
-                i = if self_closing {
-                    end
+        match tag_at(&lower, i) {
+            Some(Tag::Comment { end }) => i = end,
+            Some(Tag::Unclosed) => break,
+            Some(Tag::Close { name, end }) => {
+                out.push_str(&format!("</{name}>"));
+                i = end;
+            }
+            Some(Tag::Open {
+                name,
+                end,
+                self_closing,
+            }) => {
+                i = if NEVER_SHOWN.contains(&name) || is_hidden(&lower[i..end]) {
+                    if self_closing {
+                        end
+                    } else {
+                        skip_element(&lower, end, name)
+                    }
+                } else if RAW_TEXT.contains(&name) {
+                    raw_text_end(&lower, end, name)
                 } else {
-                    skip_element(&lower, end, name)
+                    out.push_str(&format!("<{name}>"));
+                    end
                 };
-                continue;
+            }
+            None => {
+                let c = html[i..].chars().next().unwrap_or(' ');
+                out.push(c);
+                i += c.len_utf8();
             }
         }
-        let c = html[i..].chars().next().unwrap_or(' ');
-        out.push(c);
-        i += c.len_utf8();
     }
     out
 }
 
-/// At `i`, an opening tag `<name ...>`: its lowercase name and the offset after its `>`.
-fn open_tag(lower: &str, i: usize) -> Option<(&str, usize)> {
+/// The token starting at `i`, if `i` is a `<` that starts one.
+fn tag_at(lower: &str, i: usize) -> Option<Tag<'_>> {
     let rest = lower[i..].strip_prefix('<')?;
+    if let Some(body) = rest.strip_prefix("!--") {
+        let end = body.find("-->").map_or(lower.len(), |e| i + 4 + e + 3);
+        return Some(Tag::Comment { end });
+    }
+    let (closing, rest) = match rest.strip_prefix('/') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
     let len = rest
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(rest.len());
-    if len == 0 {
+    if len == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
         return None;
     }
-    // The tag ends before the next '<'; searching further would rescan the page from every
-    // '<' (quadratic on a page of `<a<a<a…`).
-    let stop = rest.find('<').unwrap_or(rest.len());
-    let end = i + 1 + rest[..stop].find('>')? + 1;
-    Some((&rest[..len], end))
+    let name = &rest[..len];
+    let after_name = i + 1 + usize::from(closing) + len;
+    let Some(end) = tag_end(lower, after_name) else {
+        return Some(Tag::Unclosed);
+    };
+    if closing {
+        return Some(Tag::Close { name, end });
+    }
+    let self_closing = VOID.contains(&name) || lower[..end].ends_with("/>");
+    Some(Tag::Open {
+        name,
+        end,
+        self_closing,
+    })
+}
+
+/// The offset after the `>` that ends a tag whose attributes start at `from`. A quote opens a
+/// value only after `=`, as in a browser; `<` and `>` inside a quoted value do not end the tag.
+fn tag_end(lower: &str, from: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut prev = b' ';
+    for (k, &b) in lower.as_bytes()[from..].iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return Some(from + k + 1),
+            None if (b == b'"' || b == b'\'') && prev == b'=' => quote = Some(b),
+            None => {}
+        }
+        if !b.is_ascii_whitespace() {
+            prev = b;
+        }
+    }
+    None
+}
+
+/// Offset after the closing tag of raw-text element `name` whose content starts at `from`.
+/// An unclosed one runs to the end of the page, as in a browser.
+fn raw_text_end(lower: &str, from: usize, name: &str) -> usize {
+    let close = format!("</{name}");
+    match lower[from..].find(&close) {
+        Some(c) => {
+            let at = from + c;
+            lower[at..].find('>').map_or(lower.len(), |g| at + g + 1)
+        }
+        None => lower.len(),
+    }
 }
 
 /// Offset after the element named `name` whose content starts at `from`, counting nested
-/// elements of the same name. An element that never closes hides the rest of the page.
+/// elements of the same name with the same tokens as `strip_hidden`. An element that never
+/// closes hides the rest of the page.
 fn skip_element(lower: &str, from: usize, name: &str) -> usize {
-    let (open, close) = (format!("<{name}"), format!("</{name}"));
-    // Both positions are found once and searched again only after `i` passes them, so the
-    // scan stays linear however deeply the element nests.
     let mut depth = 1;
     let mut i = from;
-    let mut next_open = find_tag(lower, i, &open);
-    let mut next_close = lower[i..].find(&close).map(|n| i + n);
-    while depth > 0 {
-        let Some(c) = next_close else {
-            return lower.len();
+    while i < lower.len() {
+        i = match tag_at(lower, i) {
+            Some(Tag::Comment { end }) => end,
+            Some(Tag::Unclosed) => return lower.len(),
+            Some(Tag::Open {
+                name: n,
+                end,
+                self_closing,
+            }) => {
+                if RAW_TEXT.contains(&n) {
+                    raw_text_end(lower, end, n)
+                } else {
+                    depth += usize::from(n == name && !self_closing);
+                    end
+                }
+            }
+            Some(Tag::Close { name: n, end }) => {
+                depth -= usize::from(n == name);
+                if depth == 0 {
+                    return end;
+                }
+                end
+            }
+            None => lower[i + 1..].find('<').map_or(lower.len(), |n| i + 1 + n),
         };
-        match next_open.filter(|o| *o < c) {
-            Some(o) => {
-                depth += 1;
-                i = o + open.len();
-                next_open = find_tag(lower, i, &open);
-            }
-            None => {
-                depth -= 1;
-                i = lower[c..].find('>').map_or(lower.len(), |g| c + g + 1);
-                next_close = lower[i..].find(&close).map(|n| i + n);
-            }
-        }
     }
-    i
-}
-
-/// The next `<name` at or after `from` that is a whole tag name (`<div` but not `<divider`).
-fn find_tag(lower: &str, from: usize, open: &str) -> Option<usize> {
-    let mut i = from;
-    while let Some(n) = lower[i..].find(open) {
-        let at = i + n;
-        let after = lower[at + open.len()..].chars().next();
-        if after.is_none_or(|c| !c.is_ascii_alphanumeric()) {
-            return Some(at);
-        }
-        i = at + open.len();
-    }
-    None
+    lower.len()
 }
 
 /// The tag hides its element: a `hidden` attribute, `aria-hidden="true"`, or an inline style
