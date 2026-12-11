@@ -10,6 +10,11 @@ const SSE: &str = "data: {\"x\":1}\n\ndata: [DONE]\n\n";
 /// A model server stand-in: records each request (head and body), waits `delay`, and answers
 /// with a short SSE stream.
 async fn upstream(delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+    upstream_with(delay, SSE).await
+}
+
+/// [`upstream`], answering with `sse`.
+async fn upstream_with(delay: Duration, sse: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -45,7 +50,7 @@ async fn upstream(delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
                 .push(String::from_utf8_lossy(&buf).to_string());
             tokio::time::sleep(delay).await;
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{SSE}"
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
             );
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.shutdown().await;
@@ -62,6 +67,7 @@ fn up(url: String, token: &str, max_requests: u64) -> Upstream {
         max_requests,
         timeout: Duration::from_secs(10),
         caps: Default::default(),
+        meter: None,
     }
 }
 
@@ -327,5 +333,104 @@ async fn fields_the_provider_does_not_accept_are_dropped_before_forwarding() {
     assert!(
         req.contains("\"stream_options\""),
         "an accepted field stays: {req}"
+    );
+}
+
+const SSE_USAGE: &str = "data: {\"choices\":[{}],\"usage\":null}\n\n\
+    data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n\
+    data: [DONE]\n\n";
+
+fn metered(url: String, cap: f64) -> Upstream {
+    let price = super::super::meter::Price {
+        input_per_mtok: 1.0,
+        output_per_mtok: 2.0,
+    };
+    Upstream {
+        meter: Some(Meter::new(price, cap).unwrap()),
+        ..up(url, "", 10)
+    }
+}
+
+fn streamed(id: u64) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"type": "request", "v": 1, "id": id,
+            "body": {"model": WORKER_MODEL, "stream": true,
+                     "stream_options": {"include_usage": false}, "messages": []}})
+    )
+}
+
+/// Send `n` streamed requests one at a time through a fresh host; the statuses, the end and
+/// the host back.
+async fn serve_one_by_one(up: Upstream, n: u64) -> (Vec<u16>, Result<End, Violation>, Host) {
+    let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+    let (mut host_out, from_host) = tokio::io::duplex(1 << 20);
+    let served = tokio::spawn(async move {
+        let mut host = Host::new(up).unwrap();
+        let mut r = BufReader::new(host_in);
+        let end = host.serve(&mut r, &mut host_out, GAP, None).await;
+        (end, host)
+    });
+    let mut from_host = BufReader::new(from_host);
+    let mut statuses = Vec::new();
+    for id in 1..=n {
+        to_host.write_all(streamed(id).as_bytes()).await.unwrap();
+        match read_line(&mut from_host, MAX_RESPONSE_LINE).await {
+            Ok(Some(line)) => match channel::parse::<ParentMsg>(&line).unwrap() {
+                ParentMsg::Response { status, .. } => statuses.push(status),
+            },
+            _ => break,
+        }
+    }
+    drop(to_host);
+    let (end, host) = served.await.unwrap();
+    (statuses, end, host)
+}
+
+async fn metered_run(url: String, cap: f64, n: u64) -> (Vec<u16>, Host) {
+    let (statuses, end, host) = serve_one_by_one(metered(url, cap), n).await;
+    assert_eq!(end, Ok(End::Eof));
+    (statuses, host)
+}
+
+#[tokio::test]
+async fn the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself() {
+    let (url, seen) = upstream_with(Duration::ZERO, SSE_USAGE).await;
+    // Each answer costs 1000 * 1 + 500 * 2 = 2000 micro; the cap is 3000.
+    let (statuses, host) = metered_run(url, 0.003, 3).await;
+    assert_eq!(statuses, vec![200, 200, 402]);
+    assert_eq!((host.forwarded, host.capped), (2, 1));
+    let m = host.meter.unwrap();
+    assert_eq!(
+        (m.spent_micro, m.input_tokens, m.output_tokens),
+        (4000, 2000, 1000)
+    );
+    let first = seen.lock().unwrap()[0].clone();
+    assert!(first.contains("\"include_usage\":true"), "{first}");
+}
+
+#[tokio::test]
+async fn an_answer_without_usage_closes_a_metered_run() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    let (statuses, host) = metered_run(url, 100.0, 2).await;
+    assert_eq!(statuses, vec![200, 402]);
+    assert_eq!(
+        host.meter.unwrap().spent.as_deref(),
+        Some("an answer without token usage")
+    );
+}
+
+#[tokio::test]
+async fn capped_requests_still_count_toward_max_requests() {
+    let (url, _) = upstream(Duration::ZERO).await;
+    let up = Upstream {
+        max_requests: 2,
+        ..metered(url, 0.000001)
+    };
+    let (statuses, end, _) = serve_one_by_one(up, 3).await;
+    assert_eq!(statuses, vec![200, 402]);
+    assert!(
+        matches!(end, Err(Violation(ref w)) if w.contains("past the limit")),
+        "{end:?}"
     );
 }

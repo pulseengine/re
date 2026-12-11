@@ -114,3 +114,62 @@ fn the_task_file_is_yaml_1_2_with_no_duplicate_keys() {
         "{e:#}"
     );
 }
+
+const PRICES: &str = "currency: EUR\nprices:\n  - provider: mistral\n    model: small\n    input_per_mtok: 0.1\n    output_per_mtok: 0.3\n";
+
+fn metered_spec(tag: &str, extra: &str, cfg: crate::config::Config) -> Result<Spec> {
+    let d = dir(tag);
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::write(d.join("prices.yaml"), PRICES).unwrap();
+    let task = task_at(&d, &format!("{TASK}{extra}"))?;
+    spec(task, &d, &cfg, PathBuf::new())
+}
+
+#[test]
+fn a_cost_cap_takes_its_price_from_the_table() {
+    let s = metered_spec(
+        "cost",
+        "prices_file: prices.yaml\nmax_cost: 0.5\n",
+        config(),
+    )
+    .unwrap();
+    let m = s.upstream.meter.expect("a meter");
+    assert_eq!(m.cap_micro, 500_000);
+    assert_eq!(m.price.output_per_mtok, 0.3);
+    let s = metered_spec("nocost", "", config()).unwrap();
+    assert!(s.upstream.meter.is_none());
+}
+
+#[test]
+fn a_cost_cap_without_a_known_price_or_usage_is_refused() {
+    let both = "prices_file: prices.yaml\nmax_cost: 0.5\n";
+    let cases = [
+        (
+            "unpriced",
+            format!("{both}model: large\n"),
+            config(),
+            "no price for mistral/large",
+        ),
+        (
+            "noprices",
+            "max_cost: 0.5\n".into(),
+            config(),
+            "needs prices_file",
+        ),
+        (
+            "nocap",
+            "prices_file: prices.yaml\n".into(),
+            config(),
+            "without max_cost",
+        ),
+        ("zero", both.replace("0.5", "0"), config(), "above zero"),
+    ];
+    for (tag, extra, cfg, want) in cases {
+        let e = metered_spec(tag, &extra, cfg).err().expect(tag);
+        assert!(format!("{e:#}").contains(want), "{tag}: {e:#}");
+    }
+    let mut cfg = config();
+    cfg.providers[0].stream_usage = false;
+    let e = metered_spec("nousage", both, cfg).err().unwrap();
+    assert!(format!("{e:#}").contains("reports no usage"), "{e:#}");
+}

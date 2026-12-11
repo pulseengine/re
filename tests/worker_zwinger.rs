@@ -167,6 +167,7 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
             max_requests: 6,
             timeout: Duration::from_secs(30),
             caps: Default::default(),
+            meter: None,
         },
     }
 }
