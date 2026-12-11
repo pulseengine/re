@@ -168,15 +168,23 @@ async fn admit(sock: &mut TcpStream, s: &Shared) -> Result<Vec<u8>, (u16, &'stat
         return Err((401, "relay: no or wrong secret\n"));
     }
     let body = policy(&req.body, &s.up.model).ok_or((400, "relay: body is not a JSON object\n"))?;
-    let admitted = s
-        .forwarded
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < s.up.max_requests).then_some(n + 1)
-        });
-    if admitted.is_err() {
+    if !take_slot(&s.forwarded, s.up.max_requests) {
         return Err((429, "relay: request limit reached\n"));
     }
     Ok(body)
+}
+
+/// Count one request against `max`; false once `max` were counted. A plain
+/// compare-exchange loop: `try_update` needs Rust 1.95, `fetch_update` is deprecated.
+fn take_slot(count: &AtomicU64, max: u64) -> bool {
+    let mut n = count.load(Ordering::Relaxed);
+    while n < max {
+        match count.compare_exchange_weak(n, n + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => n = seen,
+        }
+    }
+    false
 }
 
 /// The body with `model` set to the relay's model and `n` removed; `None` if not a JSON object.
