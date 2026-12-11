@@ -2,11 +2,17 @@
 //!
 //! A worker runs inside zwinger with no network except one loopback port. This relay listens
 //! there, outside the sandbox, and forwards exactly one kind of request: `POST` to the chat
-//! path, with a JSON body. Nothing the worker sends besides that body reaches the model server:
-//! its headers are dropped, the token is added here, and the upstream URL is fixed when the
-//! relay starts. So the token never enters the sandbox, and the worker cannot use the relay to
-//! reach any other URL. The response streams back unchanged (status, content type, body), one
-//! request per connection.
+//! path, with a JSON object body, carrying the relay's own secret as its bearer token.
+//!
+//! - **Who may use it:** the port is reachable by every local process, so each relay makes a
+//!   random secret and refuses any request without it. Only the worker it was started for gets
+//!   the secret.
+//! - **What reaches the model server:** the worker's headers are dropped and the provider token
+//!   is added here, so the token never enters the sandbox. The upstream URL and the model are
+//!   fixed when the relay starts: the body's `model` is overwritten and `n` removed. At most
+//!   `max_requests` requests are forwarded.
+//! - **What comes back:** the response streams back (status, content type, body), one request
+//!   per connection. An upstream failure is a generic 502; its detail goes to the parent's log.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,30 +35,48 @@ const MAX_HEAD: usize = 16 * 1024;
 /// How long a worker may take to send its whole request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where the relay forwards to: the full chat URL and the token (empty for none).
+/// Where the relay forwards to, and what it allows.
 #[derive(Clone)]
 pub struct Upstream {
+    /// The full chat URL.
     pub url: String,
+    /// The provider token; empty for none.
     pub token: String,
+    /// The model every forwarded request uses, whatever the worker asked for.
+    pub model: String,
+    /// The most requests this relay forwards.
+    pub max_requests: u64,
+}
+
+struct Shared {
+    up: Upstream,
+    secret: String,
+    client: reqwest::Client,
+    forwarded: AtomicU64,
+    refused: AtomicU64,
 }
 
 /// A running relay. Dropping it stops accepting connections.
 pub struct Relay {
     pub port: u16,
-    forwarded: Arc<AtomicU64>,
-    refused: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
-    /// Requests forwarded to the model server so far.
-    pub fn forwarded(&self) -> u64 {
-        self.forwarded.load(Ordering::Relaxed)
+    /// The bearer token the worker must send; give it to that worker only.
+    pub fn secret(&self) -> &str {
+        &self.shared.secret
     }
 
-    /// Requests refused (wrong method or path, too large, malformed) so far.
+    /// Requests forwarded to the model server so far.
+    pub fn forwarded(&self) -> u64 {
+        self.shared.forwarded.load(Ordering::Relaxed)
+    }
+
+    /// Requests refused (no secret, wrong method or path, bad body, over the limit) so far.
     pub fn refused(&self) -> u64 {
-        self.refused.load(Ordering::Relaxed)
+        self.shared.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -72,67 +96,106 @@ pub async fn start(upstream: Upstream) -> Result<Relay> {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .context("relay: http client")?;
-    let forwarded = Arc::new(AtomicU64::new(0));
-    let refused = Arc::new(AtomicU64::new(0));
-    let (f, r) = (forwarded.clone(), refused.clone());
+    let shared = Arc::new(Shared {
+        up: upstream,
+        secret: random_secret()?,
+        client,
+        forwarded: AtomicU64::new(0),
+        refused: AtomicU64::new(0),
+    });
+    let s = shared.clone();
     let task = tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            let (client, upstream, f, r) = (client.clone(), upstream.clone(), f.clone(), r.clone());
-            tokio::spawn(async move {
-                let counter = match serve(sock, &client, &upstream).await {
-                    Served::Forwarded => f,
-                    Served::Refused => r,
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-            });
+            let s = s.clone();
+            tokio::spawn(async move { serve(sock, &s).await });
         }
     });
-    Ok(Relay {
-        port,
-        forwarded,
-        refused,
-        task,
-    })
+    Ok(Relay { port, shared, task })
 }
 
-enum Served {
-    Forwarded,
-    Refused,
+/// 32 hex characters from the OS's random source.
+fn random_secret() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .context("relay: read /dev/urandom")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn serve(mut sock: TcpStream, client: &reqwest::Client, up: &Upstream) -> Served {
-    let body = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut sock)).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(status)) => {
-            let _ = reply(&mut sock, status, "refused by the worker relay\n").await;
-            return Served::Refused;
-        }
-        Err(_) => {
-            let _ = reply(&mut sock, 408, "request too slow\n").await;
-            return Served::Refused;
+/// Equal without an early exit, so the comparison time does not tell how much matched.
+fn same_secret(given: &str, secret: &str) -> bool {
+    let (a, b) = (given.as_bytes(), secret.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn serve(mut sock: TcpStream, s: &Shared) {
+    let body = match admit(&mut sock, s).await {
+        Ok(body) => body,
+        Err((status, text)) => {
+            s.refused.fetch_add(1, Ordering::Relaxed);
+            let _ = reply(&mut sock, status, text).await;
+            return;
         }
     };
-    let mut req = client
-        .post(&up.url)
+    let mut req = s
+        .client
+        .post(&s.up.url)
         .header("content-type", "application/json")
         .body(body);
-    if !up.token.is_empty() {
-        req = req.bearer_auth(&up.token);
+    if !s.up.token.is_empty() {
+        req = req.bearer_auth(&s.up.token);
     }
     match req.send().await {
         Ok(resp) => {
             let _ = stream_back(&mut sock, resp).await;
         }
         Err(e) => {
-            // The upstream URL is the operator's own; the error text carries no token.
-            let _ = reply(&mut sock, 502, &format!("relay: {e}\n")).await;
+            tracing::warn!(error = %e.without_url(), "worker relay: upstream request failed");
+            let _ = reply(&mut sock, 502, "relay: upstream unavailable\n").await;
         }
     }
-    Served::Forwarded
 }
 
-/// The body of a `POST CHAT_PATH` request, or the status to refuse it with.
-pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(sock: &mut R) -> Result<Vec<u8>, u16> {
+/// The body to forward, or the status and text to refuse the request with.
+async fn admit(sock: &mut TcpStream, s: &Shared) -> Result<Vec<u8>, (u16, &'static str)> {
+    let req = match tokio::time::timeout(READ_TIMEOUT, read_request(sock)).await {
+        Ok(Ok(req)) => req,
+        Ok(Err(status)) => return Err((status, "refused by the worker relay\n")),
+        Err(_) => return Err((408, "request too slow\n")),
+    };
+    let given = req.auth.as_deref().and_then(|a| a.strip_prefix("Bearer "));
+    if !given.is_some_and(|g| same_secret(g, &s.secret)) {
+        return Err((401, "relay: no or wrong secret\n"));
+    }
+    let body = policy(&req.body, &s.up.model).ok_or((400, "relay: body is not a JSON object\n"))?;
+    let admitted = s
+        .forwarded
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < s.up.max_requests).then_some(n + 1)
+        });
+    if admitted.is_err() {
+        return Err((429, "relay: request limit reached\n"));
+    }
+    Ok(body)
+}
+
+/// The body with `model` set to the relay's model and `n` removed; `None` if not a JSON object.
+fn policy(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    obj.insert("model".into(), serde_json::Value::String(model.to_string()));
+    obj.remove("n");
+    serde_json::to_vec(&v).ok()
+}
+
+/// What the relay reads from a worker's request.
+pub(crate) struct Request {
+    pub auth: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// A `POST CHAT_PATH` request, or the status to refuse it with.
+pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(sock: &mut R) -> Result<Request, u16> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let split = loop {
@@ -149,7 +212,7 @@ pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(sock: &mut R) -> Resul
         }
     };
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| 400u16)?;
-    let len = check_head(head)?;
+    let (len, auth) = check_head(head)?;
     let mut body = buf[split + 4..].to_vec();
     while body.len() < len {
         let n = sock.read(&mut chunk).await.map_err(|_| 400u16)?;
@@ -159,14 +222,14 @@ pub(crate) async fn read_request<R: AsyncReadExt + Unpin>(sock: &mut R) -> Resul
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(len);
-    Ok(body)
+    Ok(Request { auth, body })
 }
 
-/// The content length of an acceptable request head, or the status to refuse it with.
-fn check_head(head: &str) -> Result<usize, u16> {
+/// The content length and Authorization value of an acceptable request head, or the status to
+/// refuse it with.
+fn check_head(head: &str) -> Result<(usize, Option<String>), u16> {
     let mut lines = head.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split(' ');
+    let mut parts = lines.next().unwrap_or_default().split(' ');
     let (method, path) = (
         parts.next().unwrap_or_default(),
         parts.next().unwrap_or_default(),
@@ -177,24 +240,22 @@ fn check_head(head: &str) -> Result<usize, u16> {
     if path != CHAT_PATH {
         return Err(404);
     }
-    let mut len = None;
+    let (mut len, mut auth) = (None, None);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err(400);
         };
-        let name = name.trim().to_ascii_lowercase();
-        if name == "transfer-encoding" {
-            return Err(411); // only a known length is relayed
-        }
-        if name == "content-length" {
-            if len.is_some() {
-                return Err(400);
-            }
-            len = Some(value.trim().parse::<usize>().map_err(|_| 400u16)?);
+        match name.trim().to_ascii_lowercase().as_str() {
+            "transfer-encoding" => return Err(411), // only a known length is relayed
+            "content-length" if len.is_some() => return Err(400),
+            "content-length" => len = Some(value.trim().parse::<usize>().map_err(|_| 400u16)?),
+            "authorization" if auth.is_some() => return Err(400),
+            "authorization" => auth = Some(value.trim().to_string()),
+            _ => {}
         }
     }
     match len {
-        Some(n) if n <= MAX_BODY => Ok(n),
+        Some(n) if n <= MAX_BODY => Ok((n, auth)),
         Some(_) => Err(413),
         None => Err(411),
     }
