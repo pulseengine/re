@@ -2,6 +2,7 @@
 //! integration tests (`tests/`) can drive them directly.
 
 pub mod agent;
+pub mod agents;
 pub mod channel;
 pub mod config;
 pub mod copilot;
@@ -11,6 +12,7 @@ pub mod exec_prompt;
 pub mod llmster;
 pub mod lsp;
 pub mod mcp;
+pub mod mcp_serve;
 pub mod openai;
 pub mod project_notes;
 pub mod provider;

@@ -104,8 +104,10 @@ fn setup(tag: &str, prompt: &str) -> Spec {
         max_steps: 5,
         max_tokens: None,
         timeout: Duration::from_secs(60),
-        no_progress: Duration::from_millis(500),
-        grace: Duration::from_millis(800),
+        // Generous, so a loaded machine never stops a worker that is just slow to start;
+        // the stop tests set their own short windows.
+        no_progress: Duration::from_secs(5),
+        grace: Duration::from_secs(3),
         zwinger: bin.join("zwinger"),
         re_bin: bin.join("re"),
         upstream: Upstream {
@@ -134,9 +136,16 @@ async fn an_answered_worker_is_done_and_its_edit_is_on_its_branch() {
     assert!(!spec.workers_dir.join("done").exists(), "worktree removed");
 }
 
+/// Short stop windows, for the tests about the stop itself.
+fn quick(mut spec: Spec) -> Spec {
+    spec.no_progress = Duration::from_millis(500);
+    spec.grace = Duration::from_millis(800);
+    spec
+}
+
 #[tokio::test]
 async fn a_silent_worker_is_stopped_and_its_partial_work_kept() {
-    let spec = setup("stall", "stall here");
+    let spec = quick(setup("stall", "stall here"));
     let started = std::time::Instant::now();
     let r = run(&spec).await.unwrap();
     assert_eq!(r.status, Status::Incomplete, "{r:?}");
@@ -158,7 +167,7 @@ async fn a_silent_worker_is_stopped_and_its_partial_work_kept() {
 
 #[tokio::test]
 async fn a_worker_that_ignores_the_stop_is_killed_after_the_grace() {
-    let spec = setup("deaf", "deaf one");
+    let spec = quick(setup("deaf", "deaf one"));
     let started = std::time::Instant::now();
     let r = run(&spec).await.unwrap();
     assert_eq!(r.status, Status::Failed, "{r:?}");
