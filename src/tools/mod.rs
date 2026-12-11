@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 mod confine;
+mod hidden;
 mod web;
 mod websearch;
 

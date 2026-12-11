@@ -4,12 +4,13 @@
 //! change what runs, and a sandbox profile has no `curl` to allow. Limits per request: a browser
 //! user agent, `WEB_FETCH_TIMEOUT_SECS` for the whole transfer, and `MAX_BODY_BYTES`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 
-use super::websearch::{is_public_ip, split_http_url};
+use super::websearch::is_public_ip;
 use super::{WEB_FETCH_TIMEOUT_SECS, WEB_FETCH_UA};
 
 /// Most bytes read from one response; the transfer stops there (curl used `--max-filesize`).
@@ -25,19 +26,52 @@ pub(super) struct Response {
     pub body: String,
 }
 
-/// One GET without following redirects. `pin` makes the host resolve to that address only, so
-/// DNS cannot change between the address check and the connection.
+/// Which addresses a page fetch may connect to (`is_public_ip` outside tests).
+pub(super) type AddressRule = fn(&IpAddr) -> bool;
+
+/// DNS for page fetches: every address a name resolves to must pass the rule, or the
+/// connection fails. reqwest asks this resolver for the very name it connects to, so the
+/// check and the connection cannot disagree about the host, whatever the URL's spelling.
+struct CheckedResolver {
+    rule: AddressRule,
+}
+
+impl reqwest::dns::Resolve for CheckedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let (rule, host) = (self.rule, name.as_str().to_string());
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| format!("cannot resolve {host}: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("cannot resolve {host}").into());
+            }
+            if let Some(bad) = addrs.iter().find(|a| !rule(&a.ip())) {
+                let msg = format!(
+                    "refusing to fetch {host}: resolves to non-public address {}",
+                    bad.ip()
+                );
+                return Err(msg.into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// One GET without following redirects. With `rule`, every resolved address is checked by
+/// `CheckedResolver` before the connection is made.
 async fn get_once(
     url: &str,
-    pin: Option<(&str, SocketAddr)>,
+    rule: Option<AddressRule>,
 ) -> Result<(Response, Option<String>), String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(WEB_FETCH_UA)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS));
-    if let Some((host, addr)) = pin {
-        builder = builder.resolve(host, addr);
+    if let Some(rule) = rule {
+        builder = builder.dns_resolver(Arc::new(CheckedResolver { rule }));
     }
     let client = builder.build().map_err(|e| format!("http client: {e}"))?;
     let resp = client
@@ -79,7 +113,14 @@ fn request_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         format!("timed out after {WEB_FETCH_TIMEOUT_SECS}s")
     } else {
-        format!("request failed: {e}")
+        // The cause (a refused address, a DNS error) sits in the source chain.
+        let mut msg = format!("request failed: {e}");
+        let mut source = std::error::Error::source(e);
+        while let Some(s) = source {
+            msg.push_str(&format!(": {s}"));
+            source = s.source();
+        }
+        msg
     }
 }
 
@@ -105,34 +146,18 @@ pub(super) async fn get_engine(url: &str) -> Result<Response, String> {
     Err(format!("too many redirects (max {MAX_HOPS})"))
 }
 
-/// Fetch a page the model named. Every hop must be http(s), resolve to public addresses only,
-/// and is pinned to the address that was checked; a non-2xx answer is an error.
+/// Fetch a page the model named. Every hop must be http(s) without credentials, and every
+/// address it connects to must be public; a non-2xx answer is an error.
 pub(super) async fn fetch_page(start: &str) -> Result<Response, String> {
     fetch_page_checked(start, is_public_ip).await
 }
 
 /// `fetch_page` with the address rule as a parameter, so tests can reach a loopback server.
-pub(super) async fn fetch_page_checked(
-    start: &str,
-    allowed: impl Fn(&std::net::IpAddr) -> bool,
-) -> Result<Response, String> {
+pub(super) async fn fetch_page_checked(start: &str, rule: AddressRule) -> Result<Response, String> {
     let mut url = start.to_string();
     for _ in 0..=MAX_HOPS {
-        let (host, port) = split_http_url(&url)?;
-        let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| format!("cannot resolve {host}: {e}"))?
-            .map(|a| a.ip())
-            .collect();
-        let first = *addrs.first().ok_or(format!("cannot resolve {host}"))?;
-        if let Some(bad) = addrs.iter().find(|ip| !allowed(ip)) {
-            return Err(format!(
-                "refusing to fetch {host}: resolves to non-public address {bad}"
-            ));
-        }
-        let pin_host = host.trim_start_matches('[').trim_end_matches(']');
-        let (resp, location) =
-            get_once(&url, Some((pin_host, SocketAddr::new(first, port)))).await?;
+        check_target(&url, rule)?;
+        let (resp, location) = get_once(&url, Some(rule)).await?;
         if let Some(loc) = location.filter(|_| (300..400).contains(&resp.status)) {
             url = redirect_target(&url, &loc)?;
             continue;
@@ -143,6 +168,24 @@ pub(super) async fn fetch_page_checked(
         return Ok(resp);
     }
     Err(format!("too many redirects (max {MAX_HOPS})"))
+}
+
+/// What can be judged before connecting, on the URL as reqwest parses it: the scheme, no
+/// credentials, and an IP-literal host (which no resolver sees) against the rule.
+fn check_target(url: &str, rule: AddressRule) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http:// and https:// URLs are supported".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("invalid URL (userinfo not allowed)".into());
+    }
+    let host = parsed.host_str().ok_or("invalid URL (empty host)")?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) if !rule(&ip) => Err(format!("refusing to fetch {host}: non-public address {ip}")),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,6 @@
 //! Everything here is dependency-free string handling — no I/O — so it is unit-testable
 //! without a network. The curl-invoking side lives in the [`super::Registry`].
 
-use anyhow::Result;
 use regex::Regex;
 
 /// Percent-encode a query string for use in a URL (`application/x-www-form-urlencoded` rules:
@@ -287,30 +286,6 @@ fn strip_tags(s: &str) -> String {
     decode_entities(&out)
 }
 
-/// Parse `http(s)://host[:port]/...` → (host, port). Rejects other schemes and userinfo.
-pub(super) fn split_http_url(url: &str) -> Result<(String, u16), String> {
-    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (80u16, r)
-    } else {
-        return Err("only http:// and https:// URLs are supported".into());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("invalid URL (empty host or userinfo not allowed)".into());
-    }
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, after) = v6.split_once(']').ok_or("invalid IPv6 host")?;
-        (h.to_string(), after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port))
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.to_string(), p.parse().map_err(|_| "invalid port".to_string())?)
-    } else {
-        (authority.to_string(), default_port)
-    };
-    Ok((host, port))
-}
-
 /// True only for globally routable addresses (no loopback/private/link-local/CGNAT/ULA).
 pub(super) fn is_public_ip(ip: &std::net::IpAddr) -> bool {
     use std::net::IpAddr;
@@ -340,6 +315,10 @@ pub(super) fn html_to_text(html: &str) -> String {
         let end = lower[gt..].find("</title")? + gt;
         Some(collapse_ws(&decode_entities(&html[gt..end])))
     });
+    // What a reader would not see never reaches the model (`hidden.rs`).
+    let stripped = super::hidden::strip_hidden(html);
+    let html = stripped.as_str();
+    let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() / 2);
     let mut i = 0;
     let b = html.as_bytes();
@@ -366,7 +345,12 @@ pub(super) fn html_to_text(html: &str) -> String {
             i = next;
         }
     }
-    let body: String = decode_entities(&out)
+    // After decoding: `&#8203;` is a zero-width space too.
+    let decoded: String = decode_entities(&out)
+        .chars()
+        .filter(|c| !super::hidden::is_invisible(*c))
+        .collect();
+    let body: String = decoded
         .lines()
         .map(collapse_ws)
         .filter(|l| !l.is_empty())
@@ -482,12 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn url_split_and_public_ip_rules() {
-        assert_eq!(split_http_url("https://example.com/a?b").unwrap(), ("example.com".into(), 443));
-        assert_eq!(split_http_url("http://h:8080/x").unwrap(), ("h".into(), 8080));
-        assert_eq!(split_http_url("http://[::1]:9/x").unwrap(), ("::1".into(), 9));
-        assert!(split_http_url("file:///etc/passwd").is_err());
-        assert!(split_http_url("http://user@host/").is_err());
+    fn public_ip_rules() {
         for bad in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"] {
             assert!(!is_public_ip(&bad.parse().unwrap()), "{bad} must be refused");
         }

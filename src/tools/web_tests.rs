@@ -142,3 +142,68 @@ fn the_web_tool_starts_no_process() {
         "web.rs starts a process"
     );
 }
+
+#[tokio::test]
+async fn a_host_name_that_resolves_to_loopback_is_refused_by_the_resolver() {
+    let base = server(vec![("/a", "200 OK", "secret".into())]).await;
+    let port = base.rsplit(':').next().unwrap();
+    // A name, not an IP literal: only the resolver can catch it.
+    let e = fetch_page(&format!("http://localhost:{port}/a"))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        e.contains("refusing to fetch localhost: resolves to non-public address"),
+        "{e}"
+    );
+    assert!(!e.contains("secret"));
+}
+
+#[tokio::test]
+async fn unusual_spellings_of_a_loopback_url_are_refused() {
+    let base = server(vec![("/", "200 OK", "secret".into())]).await;
+    let port = base.rsplit(':').next().unwrap();
+    let spellings = [
+        format!("http://0x7f.1:{port}/"),
+        format!("http://2130706433:{port}/"),
+        format!("http://127.1:{port}/"),
+        format!("http://[::ffff:127.0.0.1]:{port}/"),
+        format!("http://localhost.:{port}/"),
+        format!("http://LOCALHOST:{port}/"),
+        format!("http://127.0.0.1:{port}\\@example.com/"),
+        format!("http://example.com@127.0.0.1:{port}/"),
+    ];
+    for url in &spellings {
+        match fetch_page(url).await {
+            Ok(r) => panic!("{url} fetched: {}", r.body),
+            Err(e) => assert!(
+                e.contains("non-public address") || e.contains("userinfo not allowed"),
+                "{url}: unexpected error {e}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_http_urls_without_credentials_are_fetched() {
+    for (url, want) in [
+        (
+            "file:///etc/passwd",
+            "only http:// and https:// URLs are supported",
+        ),
+        (
+            "ftp://example.com/x",
+            "only http:// and https:// URLs are supported",
+        ),
+        (
+            "http://user@example.com/",
+            "invalid URL (userinfo not allowed)",
+        ),
+        (
+            "https://u:p@example.com/",
+            "invalid URL (userinfo not allowed)",
+        ),
+    ] {
+        assert_eq!(fetch_page(url).await.err().unwrap(), want, "{url}");
+    }
+}
