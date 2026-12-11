@@ -145,7 +145,7 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         system: None,
         max_steps: 20,
         max_tokens: None,
-        timeout: 30,
+        timeout: 10,
     }
 }
 
