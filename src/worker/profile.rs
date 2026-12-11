@@ -32,7 +32,8 @@ const DENY_READ: &[&str] = &["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychain
 pub struct ProfileSpec<'a> {
     /// The worker's git worktree: its only write grant.
     pub worktree: &'a Path,
-    /// The repository's `.git` directory, read-only, so tools that read git metadata work.
+    /// The repository's `.git` directory, denied: the worker never runs git (the parent
+    /// commits for it), and `.git/config` may hold remote credentials.
     pub git_dir: &'a Path,
     /// Further read grants: the `re` binary and the worker's directory.
     pub reads: Vec<PathBuf>,
@@ -43,11 +44,11 @@ pub struct ProfileSpec<'a> {
 /// The profile text for `spec`.
 pub fn render(spec: &ProfileSpec) -> Result<String> {
     let mut read: Vec<String> = SYSTEM_READ.iter().map(|s| quote_str(s)).collect();
-    read.push(quote(spec.git_dir)?);
     for p in &spec.reads {
         read.push(quote(p)?);
     }
-    let deny: Vec<String> = DENY_READ.iter().map(|s| quote_str(s)).collect();
+    let mut deny: Vec<String> = DENY_READ.iter().map(|s| quote_str(s)).collect();
+    deny.push(quote(spec.git_dir)?);
     Ok(format!(
         "name: re-worker\n\
          read: [{}]\n\

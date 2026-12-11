@@ -17,7 +17,11 @@ fn the_worktree_is_the_only_write_grant_and_the_relay_the_only_network() {
         "{text}"
     );
     assert!(
-        text.contains("\"/w/main/.git\", \"/opt/re/bin/re\"]"),
+        text.contains("\"/private/etc\", \"/opt/re/bin/re\"]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"~/Library/Keychains\", \"/w/main/.git\"]"),
         "{text}"
     );
     assert!(
@@ -124,6 +128,7 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
     for d in [&wt, &git, &prof] {
         std::fs::create_dir_all(d).unwrap();
     }
+    std::fs::write(git.join("config"), "[core]\n").unwrap();
     // zwinger refuses a grant on a path that does not exist, so the reads must be real.
     let mut s = spec(&wt, &git);
     s.reads = vec![prof.clone()];
@@ -148,6 +153,17 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
     assert!(
         git_w.verdict().is_err(),
         ".git must not be writable: {git_w:?}"
+    );
+    let git_r = check(
+        &zw,
+        &path,
+        &[format!("read:{}", git.join("config").display())],
+    )
+    .await
+    .unwrap();
+    assert!(
+        git_r.verdict().is_err(),
+        ".git/config must not be readable: {git_r:?}"
     );
     std::fs::remove_dir_all(&base).ok();
 }
