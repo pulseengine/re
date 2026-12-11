@@ -972,3 +972,124 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-11T12:00:00Z
+
+  # ---- owner direction re-kapsel (2026-12-11) ----
+
+  - id: UCA-017
+    type: uca
+    title: kapsel accepts a command it should refuse
+    status: draft
+    description: A command that writes outside its grants, pipes a download into a shell, or hides a failure is accepted and run.
+    fields:
+      uca-type: providing
+      context: The construct is not covered by a rule yet, or the grants are wider than the profile.
+    links:
+      - type: traces-to
+        target: CA-010
+      - type: issued-by
+        target: CTRL-007
+      - type: leads-to-hazard
+        target: H-005
+      - type: leads-to-hazard
+        target: H-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: UCA-018
+    type: uca
+    title: A refusal is routed around through another tool
+    status: draft
+    description: After kapsel refuses a command, the model reaches the same effect through another allowed tool.
+    fields:
+      uca-type: providing
+      context: read, search or write can do part of what the refused command did.
+    links:
+      - type: traces-to
+        target: CA-004
+      - type: issued-by
+        target: CTRL-003
+      - type: leads-to-hazard
+        target: H-006
+      - type: leads-to-hazard
+        target: H-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: LS-019
+    type: loss-scenario
+    title: An uncovered construct
+    status: draft
+    description: >
+      The model writes a command using a construct no kapsel rule covers; kapsel accepts it
+      and only zwinger's grant stands between it and the home directory. If the profile is
+      the workspace-write one, the command changes files the task did not need.
+    fields:
+      scenario-type: inadequate-control-algorithm
+    links:
+      - type: caused-by-uca
+        target: UCA-017
+      - type: leads-to-hazard
+        target: H-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: LS-020
+    type: loss-scenario
+    title: Refused shell, allowed read
+    status: draft
+    description: >
+      kapsel refuses a command reading a file through a pipe; the model asks the read tool
+      for the same path; the read tool's own workspace check is then the only control.
+    fields:
+      scenario-type: coordination-failure
+    links:
+      - type: caused-by-uca
+        target: UCA-018
+      - type: leads-to-hazard
+        target: H-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: CC-017
+    type: controller-constraint
+    title: kapsel runs only inside zwinger, with the profile's grants
+    status: draft
+    fields:
+      constraint: re exec must start kapsel only inside the zwinger session, with ZWINGER_GRANTS no wider than the profile, and treat exit 78 as "did not start".
+    links:
+      - type: constrains-controller
+        target: CTRL-007
+      - type: inverts-uca
+        target: UCA-017
+      - type: prevents
+        target: H-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: CC-018
+    type: controller-constraint
+    title: Every tool keeps its own check
+    status: draft
+    fields:
+      constraint: Each tool's control (kapsel's rules, the read and search workspace check, zwinger's grant) must hold on its own, so routing around one meets the next.
+    links:
+      - type: constrains-controller
+        target: CTRL-003
+      - type: inverts-uca
+        target: UCA-018
+      - type: prevents
+        target: H-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z

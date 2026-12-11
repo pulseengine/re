@@ -282,3 +282,39 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-11T12:00:00Z
+
+  # ---- owner direction re-kapsel (2026-12-11) ----
+
+  - id: CTRL-007
+    type: controller
+    title: kapsel shell
+    status: draft
+    description: >
+      The shell the bash tool runs through (re exec --shell kapsel). It parses and checks
+      each command before it runs, refuses constructs it has rules against, and runs what it
+      accepts as a component with the grants zwinger hands it.
+    fields:
+      controller-type: automated
+      process-model:
+        - the command's parsed form
+        - the grants in ZWINGER_GRANTS
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: CA-010
+    type: control-action
+    title: Accept or refuse a shell command
+    status: draft
+    links:
+      - type: issued-by
+        target: CTRL-007
+      - type: acts-on
+        target: CP-001
+    fields:
+      action: run an accepted command against the workspace, or return refusal 65 with its rule id
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
