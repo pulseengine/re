@@ -64,6 +64,7 @@ fn re_exec(dir: &std::path::Path, extra: &[&str]) -> Output {
         .arg(dir.join("ws"))
         .args(extra)
         .env_remove("RE_API_TOKEN")
+        .env_remove("RE_LOG")
         .output()
         .unwrap()
 }
@@ -94,6 +95,12 @@ fn an_answer_exits_zero_and_stdout_is_only_json_lines() {
     let last = lines.last().unwrap();
     assert_eq!(last["type"], "final");
     assert_eq!(last["answer"], "all good");
+    // Logs go to stderr in exec mode, never into the JSON on stdout.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("re exec: start"),
+        "no log line on stderr: {stderr}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
