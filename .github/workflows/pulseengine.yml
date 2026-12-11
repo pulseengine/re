@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # rivet v0.44.0, the rivet in the varve layer pinned by varve.toml (2026.12.10).
+  RIVET_REV: a3fa50e64a7af3a1a2529cfa0cbccef87c3b22f5
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Run tests
+        run: cargo test --locked --no-fail-fast
+
+  rivet:
+    name: Rivet traceability check
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache rivet binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rivet
+          key: rivet-${{ runner.os }}-${{ env.RIVET_REV }}
+
+      # Job-scoped install: never trust a rivet left in $HOME by an earlier job on a
+      # persistent runner. Restored from this repo's cache or rebuilt from the pinned rev,
+      # then checked before it goes on PATH.
+      - name: Install rivet (pinned rev, job-scoped)
+        run: |
+          ROOT="$RUNNER_TEMP/rivet"
+          if [ ! -x "$ROOT/bin/rivet" ]; then
+            cargo install --locked --git https://github.com/pulseengine/rivet \
+              --rev "$RIVET_REV" --root "$ROOT" --bin rivet rivet-cli
+          fi
+          "$ROOT/bin/rivet" --version | grep -q "^rivet 0.44.0 (${RIVET_REV:0:8}"
+          echo "$ROOT/bin" >> "$GITHUB_PATH"
+
+      # Planted control: a hazard with no loss must make validate fail, or the gate
+      # below cannot fail either.
+      - name: The gate can fail (planted broken hazard)
+        run: |
+          BAD="$RUNNER_TEMP/rivet-planted"
+          rm -rf "$BAD" && mkdir -p "$BAD/artifacts"
+          cp rivet.yaml "$BAD/"
+          printf 'artifacts:\n  - id: H-999\n    type: hazard\n    title: planted\n    status: draft\n' > "$BAD/artifacts/bad.yaml"
+          if rivet -p "$BAD" validate; then
+            echo "planted hazard without a loss passed validation: the gate is vacuous" >&2
+            exit 1
+          fi
+
+      - name: Validate rivet artifacts
+        run: rivet validate
