@@ -232,7 +232,13 @@ fn the_worker_environment_holds_no_token_at_all() {
 
 #[tokio::test]
 async fn the_spawned_worker_sees_only_the_clean_environment() {
-    let spec = setup("env", "env dump");
+    let mut spec = setup("env", "env dump");
+    // The parent holds both a token and cargo's variables, so both checks below can fail.
+    spec.upstream.token = "tok-planted-7f3a".into();
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "precondition"
+    );
     let r = run(&spec).await.unwrap();
     assert_eq!(r.status, Status::Done, "{r:?}");
     let env = sh(&spec.repo, &["show", "re-worker/env:env.txt"]);
@@ -240,10 +246,13 @@ async fn the_spawned_worker_sees_only_the_clean_environment() {
         !env.contains("CARGO"),
         "cargo's variables leaked into the worker: {env}"
     );
-    assert!(
-        !env.contains("TOKEN") && !env.contains("KEY"),
-        "no token of any kind reaches the worker: {env}"
-    );
+    let argv = std::fs::read_to_string(spec.workers_dir.join("env.d/argv.txt")).unwrap();
+    for (what, text) in [("environment", &env), ("arguments", &argv)] {
+        assert!(
+            !text.contains("tok-planted-7f3a"),
+            "the token reached the worker's {what}: {text}"
+        );
+    }
     assert!(env.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), "{env}");
 }
 
