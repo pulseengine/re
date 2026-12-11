@@ -22,6 +22,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::Instant;
 
 use super::host::{End, Host, Upstream, Violation, WORKER_MODEL};
+use super::meter::Cost;
 use super::profile::{self, ProfileSpec};
 use super::worktree::{self, Worktree};
 
@@ -82,6 +83,8 @@ pub struct Report {
     /// The worktree, left as it is when a process of the session may still run in it (zwinger
     /// exit 75, or zwinger ended by a signal): the parent ran no git on it.
     pub left_worktree: Option<PathBuf>,
+    /// Tokens and cost the parent metered, when the run had a cost cap.
+    pub cost: Option<Cost>,
 }
 
 /// Map re exec's final record (or its absence) to a status.
@@ -126,7 +129,19 @@ pub async fn run(spec: &Spec) -> Result<Report> {
     let mut report = finish(spec, &wt, outcome).await?;
     report.forwarded = host.forwarded;
     report.refused = host.refused;
-    Ok(report)
+    report.cost = host.meter.as_ref().map(|m| m.cost());
+    Ok(capped(report))
+}
+
+/// A run the cost cap stopped is incomplete, not failed: its work so far is committed. A
+/// worktree left without git stays failed.
+fn capped(mut report: Report) -> Report {
+    let cap_hit = report.cost.as_ref().is_some_and(|c| c.spent.is_some());
+    if cap_hit && report.status == Status::Failed && report.left_worktree.is_none() {
+        report.status = Status::Incomplete;
+        report.stopped.get_or_insert_with(|| "cost cap".into());
+    }
+    report
 }
 
 /// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
@@ -435,6 +450,7 @@ async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
         forwarded: 0,
         refused: 0,
         left_worktree: None,
+        cost: None,
     })
 }
 
@@ -461,6 +477,7 @@ fn left_as_is(spec: &Spec, wt: &Worktree, o: &Outcome, why: &str) -> Report {
         forwarded: 0,
         refused: 0,
         left_worktree: Some(wt.path.clone()),
+        cost: None,
     }
 }
 

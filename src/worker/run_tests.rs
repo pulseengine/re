@@ -127,6 +127,7 @@ fn setup(tag: &str, prompt: &str) -> Spec {
             max_requests: 3,
             timeout: Duration::from_secs(10),
             caps: Default::default(),
+            meter: None,
         },
     }
 }
@@ -414,4 +415,49 @@ async fn a_log_keeps_at_most_its_cap_and_drains_the_rest() {
     copy.await.unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 100);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn report(status: Status, spent: Option<&str>, left: bool) -> Report {
+    Report {
+        name: "r".into(),
+        status,
+        branch: None,
+        commit: None,
+        stat: String::new(),
+        answer: None,
+        error: None,
+        exit_code: None,
+        stopped: None,
+        forwarded: 0,
+        refused: 0,
+        left_worktree: left.then(|| PathBuf::from("/w")),
+        cost: Some(super::super::meter::Cost {
+            input_tokens: 0,
+            output_tokens: 0,
+            spent_micro: 0,
+            cap_micro: 1,
+            spent: spent.map(String::from),
+        }),
+    }
+}
+
+#[test]
+fn a_run_the_cost_cap_ended_is_incomplete_unless_its_worktree_was_left() {
+    let r = capped(report(Status::Failed, Some("the cost cap"), false));
+    assert_eq!(
+        (r.status, r.stopped.as_deref()),
+        (Status::Incomplete, Some("cost cap"))
+    );
+    assert_eq!(
+        capped(report(Status::Failed, Some("x"), true)).status,
+        Status::Failed
+    );
+    assert_eq!(
+        capped(report(Status::Failed, None, false)).status,
+        Status::Failed
+    );
+    assert_eq!(
+        capped(report(Status::Done, Some("x"), false)).status,
+        Status::Done
+    );
 }
