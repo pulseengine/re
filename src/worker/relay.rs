@@ -170,7 +170,7 @@ async fn admit(sock: &mut TcpStream, s: &Shared) -> Result<Vec<u8>, (u16, &'stat
     let body = policy(&req.body, &s.up.model).ok_or((400, "relay: body is not a JSON object\n"))?;
     let admitted = s
         .forwarded
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             (n < s.up.max_requests).then_some(n + 1)
         });
     if admitted.is_err() {
