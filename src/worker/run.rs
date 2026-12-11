@@ -311,10 +311,8 @@ fn signal_group(pid: u32, sig: &str) {
 
 /// Commit what the worker left, remove its worktree, and build the report.
 async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
-    let status = match (&o.error, status_of(o.last.as_ref())) {
-        (Some(_), _) if o.last.is_none() => Status::Failed,
-        (_, s) => s,
-    };
+    // No final record means Failed, whatever error the parent recorded.
+    let status = status_of(o.last.as_ref());
     let first = spec.prompt.lines().next().unwrap_or("").chars().take(72);
     let message = format!(
         "re worker {}: {:?}\n\n{}",

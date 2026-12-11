@@ -23,6 +23,7 @@ if [ "$1" = check ]; then
   echo '{"schema":"zwinger-check/1","result":"ok","refusal":null,"requires":[{"access":"write","path":"w","allowed":true}]}'
   exit 0
 fi
+printf "%s\n" "$@" > "$HOME/argv.txt"
 shift 3
 exec "$@"
 "#;
@@ -215,4 +216,38 @@ async fn processes_the_worker_left_behind_die_before_the_parent_commits() {
     assert_eq!(r.status, Status::Done, "{r:?}");
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert!(!marker.exists(), "a background process outlived the worker");
+}
+
+#[tokio::test]
+async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
+    let mut spec = setup("argv", "answer");
+    spec.max_tokens = Some(500);
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    let dir = spec.workers_dir.join("argv.d");
+    let argv = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+    let a: Vec<&str> = argv.lines().collect();
+    assert_eq!(a[0], "run");
+    assert!(Path::new(a[1]).is_file(), "profile {:?}", a[1]);
+    assert!(a[1].starts_with(dir.to_str().unwrap()), "{:?}", a[1]);
+    assert_eq!(a[2], "--");
+    assert_eq!(a[3], spec.re_bin.to_str().unwrap());
+    let rest = a[4..].join(" ");
+    let config = dir.join("config.toml");
+    for want in [
+        format!(
+            "--config {} exec --file - --server-url http://127.0.0.1:",
+            config.display()
+        ),
+        " --model relay --root ".into(),
+        " --max-steps 5 --timeout 60 --max-tokens 500 --tools read,write".into(),
+    ] {
+        assert!(rest.contains(&want), "{want:?} not in {rest:?}");
+    }
+    assert!(rest.ends_with("--tools read,write"), "{rest}");
+    spec.tools.clear();
+    spec.name = "argv2".into();
+    run(&spec).await.unwrap();
+    let argv = std::fs::read_to_string(spec.workers_dir.join("argv2.d/argv.txt")).unwrap();
+    assert!(!argv.contains("--tools"), "{argv}");
 }

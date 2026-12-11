@@ -268,3 +268,50 @@ async fn the_body_is_read_to_its_length_across_reads() {
     let got = read_request(&mut reader).await.unwrap();
     assert_eq!(got.body.len(), 20_000);
 }
+
+#[test]
+fn secrets_that_differ_in_two_places_the_same_way_still_differ() {
+    assert!(!same_secret("ab", "ba"));
+}
+
+#[test]
+fn transfer_encoding_is_refused_even_beside_a_length() {
+    let head =
+        format!("POST {CHAT_PATH} HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5");
+    assert_eq!(check_head(&head), Err(411));
+}
+
+#[test]
+fn the_body_limit_is_eight_mib() {
+    let at = |n: usize| check_head(&format!("POST {CHAT_PATH} HTTP/1.1\r\nContent-Length: {n}"));
+    assert_eq!(at(8 << 20), Ok((8 << 20, None)));
+    assert_eq!(at((8 << 20) + 1), Err(413));
+}
+
+#[tokio::test]
+async fn a_twelve_kib_head_is_still_accepted() {
+    let (url, seen) = upstream().await;
+    let relay = start(up(url, "", 10)).await.unwrap();
+    let headers = format!(
+        "{}X-Pad: {}\r\n",
+        bearer(relay.secret()),
+        "a".repeat(12 << 10)
+    );
+    let out = send(relay.port, &post(CHAT_PATH, &headers, "{}")).await;
+    assert!(
+        out.starts_with("HTTP/1.1 200"),
+        "{}",
+        &out[..out.len().min(80)]
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dropping_the_relay_closes_its_port() {
+    let (url, _) = upstream().await;
+    let relay = start(up(url, "", 10)).await.unwrap();
+    let port = relay.port;
+    drop(relay);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
