@@ -433,3 +433,126 @@ fn the_final_answer_is_the_last_assistant_text_only() {
     let call = json!({"role":"assistant","content":"x","tool_calls":[{"id":"1"}]});
     assert_eq!(final_answer(&[call]), None);
 }
+
+// ---- run record (Tally), event by event: each test pins one missed mutant ----
+
+fn tally(max_tokens: Option<u64>) -> Tally {
+    Tally::new(vec!["read".into()], max_tokens, "m".into())
+}
+
+#[test]
+fn an_allowed_tool_start_is_recorded_as_such() {
+    let mut t = tally(None);
+    let ev = AgentEvent::ToolStart {
+        name: "read".into(),
+        args_preview: "{\"path\":\"a\"}".into(),
+    };
+    let v = t.on_event(ev).expect("a record");
+    assert_eq!(
+        (v["type"].as_str(), v["name"].as_str()),
+        (Some("tool_start"), Some("read"))
+    );
+    assert_eq!(t.refused, 0);
+}
+
+#[test]
+fn notes_keep_their_level_and_only_errors_count_as_errors() {
+    let mut t = tally(None);
+    let e = t
+        .on_event(AgentEvent::Note(NoteKind::Error, "boom".into()))
+        .unwrap();
+    let i = t
+        .on_event(AgentEvent::Note(NoteKind::Info, "fyi".into()))
+        .unwrap();
+    assert_eq!(
+        (e["level"].as_str(), e["text"].as_str()),
+        (Some("error"), Some("boom"))
+    );
+    assert_eq!(i["level"], "info");
+    assert_eq!(t.errors, vec!["boom".to_string()]);
+}
+
+#[test]
+fn usage_is_summed_and_the_token_limit_is_inclusive() {
+    let mut t = tally(Some(30));
+    t.on_event(AgentEvent::Usage {
+        prompt: 10,
+        completion: 5,
+    });
+    t.on_event(AgentEvent::Usage {
+        prompt: 10,
+        completion: 5,
+    });
+    assert_eq!((t.prompt_tokens, t.completion_tokens, t.calls), (20, 10, 2));
+    assert_eq!(t.budget, None, "exactly at the limit is still within it");
+    t.on_event(AgentEvent::Usage {
+        prompt: 1,
+        completion: 0,
+    });
+    assert_eq!(t.budget.as_deref(), Some("max_tokens"));
+}
+
+#[test]
+fn an_answered_run_carries_no_error() {
+    let history = vec![json!({"role":"assistant","content":"done"})];
+    let o = tally(None).into_outcome(&history);
+    assert_eq!((o.status, o.error), ("answered", None));
+    let o = tally(None).into_outcome(&[]);
+    assert_eq!(o.error.as_deref(), Some("the model gave no answer"));
+}
+
+// ---- config and prompt sources ----
+
+#[test]
+fn a_missing_default_config_means_defaults_and_an_explicit_one_must_exist() {
+    let w = ws("cfgsrc");
+    let missing = w.base.join("nope.toml");
+    let cfg = load_config_from(None, Ok(missing.clone())).unwrap();
+    assert_eq!(cfg.model.name, crate::config::Config::default().model.name);
+    assert!(load_config_from(None, Err(anyhow::anyhow!("no HOME"))).is_ok());
+    let e = load_config_from(Some(&missing), Ok(w.config.clone()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not found"), "{e}");
+    let found = load_config_from(None, Ok(w.config.clone())).unwrap();
+    assert_eq!(found.model.name, "stub-model");
+}
+
+#[test]
+fn the_prompt_comes_from_the_flag_a_file_or_stdin() {
+    let w = ws("promptsrc");
+    let file = w.base.join("prompt.txt");
+    std::fs::write(&file, "from the file").unwrap();
+    let mut a = args(&w, "unused");
+    let mut stdin = std::io::Cursor::new(b"from stdin".to_vec());
+    assert_eq!(
+        read_prompt_from(&a, &mut stdin).unwrap(),
+        "Why did CI fail?"
+    );
+
+    a.prompt = None;
+    a.file = Some(file);
+    let mut stdin = std::io::Cursor::new(b"from stdin".to_vec());
+    assert_eq!(read_prompt_from(&a, &mut stdin).unwrap(), "from the file");
+
+    a.file = Some("-".into());
+    let mut stdin = std::io::Cursor::new(b"from stdin".to_vec());
+    assert_eq!(read_prompt_from(&a, &mut stdin).unwrap(), "from stdin");
+
+    a.file = None;
+    let mut empty = std::io::Cursor::new(b"  \n".to_vec());
+    assert!(
+        read_prompt_from(&a, &mut empty)
+            .unwrap_err()
+            .to_string()
+            .contains("empty prompt")
+    );
+}
+
+#[test]
+fn a_user_or_a_password_alone_is_refused_in_the_url() {
+    for u in ["http://user@127.0.0.1:1/", "http://:pw@127.0.0.1:1/"] {
+        let e = check_url(u, false).unwrap_err().to_string();
+        assert!(e.contains("must not carry credentials"), "{u}: {e}");
+    }
+}
