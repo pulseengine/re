@@ -399,7 +399,10 @@ async fn max_tokens_is_capped() {
     let _ = s.end().await;
     let req = seen.lock().unwrap()[0].clone();
     assert!(
-        req.contains(&format!("\"max_tokens\":{MAX_OUTPUT_TOKENS}")),
+        req.contains(&format!(
+            "\"max_tokens\":{}",
+            super::super::shape::MAX_OUTPUT_TOKENS
+        )),
         "{req}"
     );
 }

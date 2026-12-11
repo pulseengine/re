@@ -28,6 +28,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::provider::Caps;
 
+use super::shape::{self, MAX_OUTPUT_TOKENS};
+
 use crate::channel::{
     self, MAX_REQUEST_LINE, MAX_RESPONSE_BODY, ParentMsg, VERSION, WorkerMsg, read_line,
 };
@@ -168,7 +170,7 @@ impl Host {
                 self.up.max_requests
             )));
         }
-        if let Err(why) = check_fields(obj) {
+        if let Err(why) = shape::check(obj) {
             return Err(self.violation(why));
         }
         obj.insert("model".into(), Value::String(self.up.model.clone()));
@@ -229,57 +231,6 @@ impl Host {
         }
         (status, String::from_utf8_lossy(&buf).into_owned())
     }
-}
-
-/// The only fields a worker's request body may carry: what re's own client sends.
-pub const ALLOWED_FIELDS: &[&str] = &[
-    "model",
-    "messages",
-    "stream",
-    "stream_options",
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_tokens",
-    "reasoning_effort",
-    "tools",
-    "tool_choice",
-];
-
-/// The most completion tokens one forwarded request may ask for; a request without
-/// `max_tokens` gets this.
-pub const MAX_OUTPUT_TOKENS: u64 = 16_384;
-
-/// A request body may carry only [`ALLOWED_FIELDS`], with the types re's client sends:
-/// `messages` and `tools` are arrays, `stream` a boolean, `max_tokens` a whole number, and
-/// `stream_options` at most `include_usage`.
-fn check_fields(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
-    if let Some(k) = obj.keys().find(|k| !ALLOWED_FIELDS.contains(&k.as_str())) {
-        return Err(format!("a request with the field {k:?}"));
-    }
-    let bad_type = |k: &str, ok: fn(&Value) -> bool| obj.get(k).is_some_and(|v| !ok(v));
-    for (k, ok) in [
-        ("messages", Value::is_array as fn(&Value) -> bool),
-        ("tools", Value::is_array),
-        ("stream", Value::is_boolean),
-        ("max_tokens", Value::is_u64),
-    ] {
-        if bad_type(k, ok) {
-            return Err(format!("a request whose {k} has the wrong type"));
-        }
-    }
-    if !obj.get("messages").is_some_and(Value::is_array) {
-        return Err("a request without messages".into());
-    }
-    if let Some(opts) = obj.get("stream_options") {
-        let only_usage = opts
-            .as_object()
-            .is_some_and(|o| o.keys().all(|k| k == "include_usage"));
-        if !only_usage {
-            return Err("a request with stream_options other than include_usage".into());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
