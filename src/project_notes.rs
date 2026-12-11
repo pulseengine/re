@@ -216,7 +216,11 @@ mod wire_tests {
             .await
             .expect("turn");
 
-        let body: serde_json::Value = serde_json::from_str(&request.await.unwrap()).unwrap();
+        // Bounded: a turn that never sends a request fails here instead of hanging the suite.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect("the turn sent no request within 10 s");
+        let body: serde_json::Value = serde_json::from_str(&request.unwrap()).unwrap();
         let system = body["messages"][0]["content"].as_str().unwrap();
         assert_eq!(body["messages"][0]["role"], "system");
         assert!(system.starts_with("You are re."), "{system}");
