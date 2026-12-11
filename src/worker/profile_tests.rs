@@ -6,6 +6,7 @@ fn spec<'a>(wt: &'a Path, git: &'a Path) -> ProfileSpec<'a> {
         git_dir: git,
         reads: vec![PathBuf::from("/opt/re/bin/re")],
         out: Path::new("/w/out1"),
+        deny: vec![],
     }
 }
 
@@ -170,4 +171,16 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
         ".git/config must not be readable: {git_r:?}"
     );
     std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn secrets_are_denied() {
+    let mut s = spec(Path::new("/w/wt1"), Path::new("/w/main/.git"));
+    s.deny = vec![PathBuf::from("/etc/re/token")];
+    let text = render(&s).unwrap();
+    let deny = text.lines().find(|l| l.starts_with("deny_read:")).unwrap();
+    assert!(
+        deny.ends_with("\"/w/main/.git\", \"/etc/re/token\"]"),
+        "{deny}"
+    );
 }

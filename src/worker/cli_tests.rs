@@ -114,3 +114,23 @@ fn the_task_file_is_yaml_1_2_with_no_duplicate_keys() {
         "{e:#}"
     );
 }
+
+#[test]
+fn the_token_file_is_a_secret_the_worker_is_denied() {
+    let d = dir("secret");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::write(d.join("tok"), "t0k\n").unwrap();
+    let mut cfg = config();
+    cfg.providers[0].token_file = d.join("tok").display().to_string();
+    let task = task_at(&d, TASK).unwrap();
+    let s = spec(task, &d, &cfg, PathBuf::new()).unwrap();
+    assert_eq!(s.upstream.token, "t0k");
+    assert_eq!(s.secrets, vec![d.join("tok")]);
+    let task = task_at(&d, TASK).unwrap();
+    assert!(
+        spec(task, &d, &config(), PathBuf::new())
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+}

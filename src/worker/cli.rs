@@ -158,6 +158,7 @@ pub fn spec(
         zwinger: task.zwinger,
         re_bin,
         upstream,
+        secrets: p.token_path().into_iter().collect(),
     })
 }
 

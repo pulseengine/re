@@ -41,6 +41,8 @@ pub struct ProfileSpec<'a> {
     pub reads: Vec<PathBuf>,
     /// The worker's output directory, for its events file: its second write grant.
     pub out: &'a Path,
+    /// Further files to deny, such as the provider's token file.
+    pub deny: Vec<PathBuf>,
 }
 
 /// The profile text for `spec`.
@@ -52,6 +54,9 @@ pub fn render(spec: &ProfileSpec) -> Result<String> {
     }
     let mut deny: Vec<String> = DENY_READ.iter().map(|s| quote_str(s)).collect();
     deny.push(quote(spec.git_dir)?);
+    for p in &spec.deny {
+        deny.push(quote(p)?);
+    }
     Ok(format!(
         "name: re-worker\n\
          read_if_present: [{}]\n\

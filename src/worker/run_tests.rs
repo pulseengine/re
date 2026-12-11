@@ -65,6 +65,15 @@ leak75*)
   echo leaked > leaked.txt
   fin '{"status":"answered","exit_code":0,"answer":"looks fine"}'
   exit 75 ;;
+busy*)
+  trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
+  i=1
+  while :; do
+    printf '{"type":"request","v":1,"id":%d,"body":{"model":"relay","messages":[]}}\n' $i
+    read -r resp
+    i=$((i + 1))
+    sleep 0.1
+  done ;;
 deaf*)
   trap '' TERM
   while :; do sleep 1; done ;;
@@ -110,6 +119,7 @@ fn setup(tag: &str, prompt: &str) -> Spec {
         grace: Duration::from_secs(3),
         zwinger: bin.join("zwinger"),
         re_bin: bin.join("re"),
+        secrets: vec![],
         upstream: Upstream {
             url: "http://127.0.0.1:9/v1/chat/completions".into(),
             token: String::new(),
@@ -348,5 +358,27 @@ async fn after_zwinger_exit_75_the_parent_runs_no_git_on_the_worktree() {
         tip,
         sh(&spec.repo, &["rev-parse", "main"]),
         "nothing committed"
+    );
+}
+
+/// A worker that keeps making progress is still stopped at its time limit: the parent holds
+/// it to `timeout`, whatever the worker does.
+#[tokio::test]
+async fn a_busy_worker_is_stopped_at_its_time_limit() {
+    let mut spec = quick(setup("busy", "busy forever"));
+    spec.timeout = Duration::from_secs(1);
+    spec.no_progress = Duration::from_secs(5);
+    spec.upstream.max_requests = 10_000;
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(15), run(&spec))
+        .await
+        .expect("the parent never stopped a busy worker")
+        .unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("past its time limit"), "{r:?}");
+    assert_eq!(r.status, Status::Incomplete, "{r:?}");
+    let el = started.elapsed();
+    assert!(
+        el >= Duration::from_secs(1) && el < Duration::from_secs(6),
+        "{el:?}"
     );
 }
