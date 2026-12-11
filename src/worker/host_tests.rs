@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::net::TcpListener;
 
-use crate::channel::MAX_RESPONSE_LINE;
+use crate::channel::{MAX_RESPONSE_LINE, read_line};
 
 const SSE: &str = "data: {\"x\":1}\n\ndata: [DONE]\n\n";
 
@@ -405,4 +405,30 @@ async fn max_tokens_is_capped() {
         )),
         "{req}"
     );
+}
+
+/// A line cut off by the silence gap stays read in part: the next serve call (as after a
+/// stop request) continues it, so its start cannot be dropped to make a valid line of the rest.
+#[tokio::test]
+async fn a_line_cut_off_by_a_timeout_is_continued_not_dropped() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut host = Host::new(up(url, "", 5)).unwrap();
+    let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+    let mut r = BufReader::new(host_in);
+    let mut out = Vec::new();
+    to_host.write_all(b"GARBAGE").await.unwrap();
+    let end = host
+        .serve(&mut r, &mut out, Duration::from_millis(100), None)
+        .await;
+    assert_eq!(end, Ok(End::Silent));
+    to_host
+        .write_all(request(1, WORKER_MODEL).as_bytes())
+        .await
+        .unwrap();
+    let end = host.serve(&mut r, &mut out, GAP, None).await;
+    assert!(
+        end.is_err(),
+        "the rest of a cut-off line was read as a request: {end:?}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
 }

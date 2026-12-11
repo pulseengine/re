@@ -31,7 +31,7 @@ use crate::provider::Caps;
 use super::shape::{self, MAX_OUTPUT_TOKENS};
 
 use crate::channel::{
-    self, MAX_REQUEST_LINE, MAX_RESPONSE_BODY, ParentMsg, VERSION, WorkerMsg, read_line,
+    self, LineReader, MAX_REQUEST_LINE, MAX_RESPONSE_BODY, ParentMsg, VERSION, WorkerMsg,
 };
 
 /// The model name a worker must put in every request; the host swaps in the real one.
@@ -78,6 +78,8 @@ pub struct Host {
     pub forwarded: u64,
     /// Requests refused as violations.
     pub refused: u64,
+    /// A line read in part, kept across reads that a timeout or a stop cut off.
+    lines: LineReader,
 }
 
 impl Host {
@@ -91,6 +93,7 @@ impl Host {
             next_id: 1,
             forwarded: 0,
             refused: 0,
+            lines: LineReader::default(),
         })
     }
 
@@ -107,9 +110,27 @@ impl Host {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        let mut lines = std::mem::take(&mut self.lines);
+        let end = self.serve_lines(&mut lines, r, w, gap, deadline).await;
+        self.lines = lines;
+        end
+    }
+
+    async fn serve_lines<R, W>(
+        &mut self,
+        lines: &mut LineReader,
+        r: &mut R,
+        w: &mut W,
+        gap: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<End, Violation>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         loop {
             let by = deadline.map_or(Instant::now() + gap, |d| d.min(Instant::now() + gap));
-            let line = match timeout_at(by, read_line(r, MAX_REQUEST_LINE)).await {
+            let line = match timeout_at(by, lines.read(r, MAX_REQUEST_LINE)).await {
                 Err(_) => return Ok(End::Silent),
                 Ok(Ok(None)) => return Ok(End::Eof),
                 Ok(Ok(Some(line))) => line,
@@ -121,9 +142,12 @@ impl Host {
                 Err(e) => return Err(self.violation(format!("{e:#}"))),
             };
             let id = self.next_id - 1;
+            // Biased: a line already waiting is a second line while this request is pending,
+            // even when the answer is ready at the same moment.
             let (status, text) = tokio::select! {
+                biased;
+                extra = lines.read(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
                 answer = self.forward(body) => answer,
-                extra = read_line(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
             };
             let msg = ParentMsg::Response {
                 v: VERSION,
