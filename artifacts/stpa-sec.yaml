@@ -12,6 +12,17 @@
 #      Goal: intercept or spoof requests and responses, reach the Pi.
 #   A4 dependency supply chain: a compromised crate in re or the worker.
 #      Goal: run code with the worker's capabilities.
+#   A5 fleet insider: a fleet session that is malicious or prompt-injected, or a warte
+#      peer. Position: can submit any {repo, run_id}. Goal: probe which repositories exist,
+#      spend credit, or push chosen text through the worker.
+#
+# A1 is a content injector rather than a network attacker; rivet's attacker-type has no
+# such value, so it is tagged external-network. It needs no approval wherever fork-PR
+# workflows run automatically.
+#
+# Design consequence (DD-001): fetching logs and diagnosing them run as two separately
+# confined processes, so the process that talks to the model has no route to GitHub and
+# the process that talks to GitHub never sees model output.
 
 artifacts:
 
@@ -59,7 +70,7 @@ artifacts:
       An attacker reads or changes files on the Raspberry Pi outside the worker's
       workspace, or uses the Pi to reach other devices in the house.
     fields:
-      cia-impact: [confidentiality, integrity]
+      cia-impact: [confidentiality, integrity, availability]
       stakeholders: [owner, household]
     links:
       - type: traces-to
@@ -253,11 +264,13 @@ artifacts:
 
   - id: SSC-004
     type: sec-constraint
-    title: Egress is an allowlist of two
+    title: Egress is split and named per process
     status: draft
     description: >
-      The confinement must allow connections only to the model endpoint and GitHub's API,
-      resolve only those names, and give the worker no view of the home directory.
+      The fetcher may reach only api.github.com and the named host GitHub redirects job
+      logs to; the diagnoser (re exec) may reach only the model endpoint host; neither sees
+      the home directory. Residual risk, recorded: zwinger's proxy checks the TLS server
+      name, not the Host header behind a shared CDN, and cannot see through ECH.
     links:
       - type: prevents-sec-hazard
         target: SH-004
@@ -311,6 +324,8 @@ artifacts:
         context and goes to the provider in the next request.
       attacker-type: external-network
     links:
+      - type: traces-to
+        target: CA-004
       - type: issued-by
         target: CTRL-003
       - type: leads-to-sec-hazard
@@ -335,6 +350,8 @@ artifacts:
         the cause or the recommended fix; the worker forwards free text unchanged.
       attacker-type: external-network
     links:
+      - type: traces-to
+        target: CA-005
       - type: issued-by
         target: CTRL-002
       - type: leads-to-sec-hazard
@@ -357,6 +374,8 @@ artifacts:
         paid task until the credit is gone.
       attacker-type: external-network
     links:
+      - type: traces-to
+        target: CA-001
       - type: issued-by
         target: CTRL-001
       - type: leads-to-sec-hazard
@@ -377,8 +396,10 @@ artifacts:
       adversarial-causation: >
         Intercept: A2 reads every request body; A1 can make the model request a file or
         environment dump that holds the token, so the token is disclosed in the next request.
-      attacker-type: supply-chain
+      attacker-type: external-network
     links:
+      - type: traces-to
+        target: CA-002
       - type: issued-by
         target: CTRL-003
       - type: leads-to-sec-hazard
@@ -401,6 +422,8 @@ artifacts:
         in DNS queries to an attacker's domain.
       attacker-type: supply-chain
     links:
+      - type: traces-to
+        target: CA-007
       - type: issued-by
         target: CTRL-005
       - type: leads-to-sec-hazard
@@ -423,6 +446,8 @@ artifacts:
         request tool calls or plant a diagnosis.
       attacker-type: external-network
     links:
+      - type: traces-to
+        target: CA-002
       - type: issued-by
         target: CTRL-003
       - type: leads-to-sec-hazard
@@ -505,9 +530,9 @@ artifacts:
     title: The token in the environment
     status: draft
     description: >
-      The worker exports the endpoint token as an environment variable for re exec; a tool
-      that can print its environment (bash, if ever allowed) puts it in a tool result, and
-      the next request discloses it to A2.
+      The worker host keeps the endpoint token in a file the worker user can read. A1's log
+      text asks the model to read that file by its path; if the read tool is not confined to
+      the workspace, the content becomes a tool result, and the next request discloses it to A2.
     fields:
       scenario-type: adversarial-control-algorithm
       attack-vector: network
@@ -525,11 +550,13 @@ artifacts:
 
   - id: SS-005
     type: sec-scenario
-    title: DNS exfiltration from a dependency
+    title: Exfiltration through the allowed hosts
     status: draft
     description: >
-      A compromised crate in the worker's dependency tree resolves names built from file
-      contents; the confinement allows the system resolver.
+      Names do not resolve inside a Linux zwinger session, so DNS is not the channel unless
+      the profile is misconfigured. The allowed hosts are: a compromised crate (A4) in the
+      fetcher encodes file contents in GitHub API GET paths, and anything a tool reads in
+      the diagnoser travels to A2 inside the next prompt.
     fields:
       scenario-type: adversarial-process-interaction
       attack-vector: network
@@ -562,6 +589,170 @@ artifacts:
         target: SUCA-006
       - type: leads-to-sec-hazard
         target: SH-006
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  # ---- added after the cold soundness review (2026-12-11) ----
+
+  - id: SH-007
+    type: sec-hazard
+    title: The model endpoint is an open channel to the provider
+    status: draft
+    description: >
+      System state: everything any tool returns in the diagnoser becomes part of the next
+      request, so whatever the diagnoser can read is readable by A2.
+    fields:
+      cia-impact: [confidentiality]
+      severity: high
+    links:
+      - type: leads-to-sec-loss
+        target: SL-001
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SH-008
+    type: sec-hazard
+    title: The provider controls completions and keeps prompts
+    status: draft
+    description: >
+      System state: the content of every completion is chosen by A2, and every prompt may be
+      retained or used for training under the provider's terms.
+    fields:
+      cia-impact: [integrity, confidentiality]
+      severity: medium
+    links:
+      - type: leads-to-sec-loss
+        target: SL-002
+      - type: leads-to-sec-loss
+        target: SL-001
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SSC-007
+    type: sec-constraint
+    title: The diagnoser can read only the scrubbed workspace
+    status: draft
+    description: >
+      The diagnoser's filesystem view (zwinger grant and re exec's path check, both) must be
+      the scrubbed log workspace and nothing else, so the channel to A2 carries nothing else.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SSC-008
+    type: sec-constraint
+    title: Completions are untrusted and the account opts out of retention
+    status: draft
+    description: >
+      Completions must be handled as attacker-controlled (typed result, verbatim evidence
+      check, verification by the session), and the endpoint account must be configured
+      without training on prompts where the provider offers it.
+    links:
+      - type: prevents-sec-hazard
+        target: SH-008
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SUCA-007
+    type: sec-uca
+    title: A fleet insider submits chosen tasks
+    status: draft
+    description: A requesting session submits repositories and runs an attacker chose.
+    fields:
+      uca-type: providing
+      context: The session is prompt-injected, or a warte peer can post tasks.
+      adversarial-causation: >
+        Tamper/probe: A5 submits private repository names to learn from refusals which exist,
+        or submits large public runs in a loop to spend the credit.
+      attacker-type: insider
+    links:
+      - type: traces-to
+        target: CA-001
+      - type: issued-by
+        target: CTRL-001
+      - type: leads-to-sec-hazard
+        target: SH-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SUCA-008
+    type: sec-uca
+    title: The provider shapes the diagnosis
+    status: draft
+    description: The model requests tools or writes a diagnosis that the provider chose.
+    fields:
+      uca-type: providing
+      context: The provider or its model is compromised, or serves a different model than named.
+      adversarial-causation: >
+        Spoof/tamper: A2 returns completions that request reads of chosen paths or name a
+        chosen cause; nothing on our side can tell a provider-chosen completion from a
+        model-chosen one.
+      attacker-type: supply-chain
+    links:
+      - type: traces-to
+        target: CA-003
+      - type: issued-by
+        target: CTRL-004
+      - type: leads-to-sec-hazard
+        target: SH-008
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SS-007
+    type: sec-scenario
+    title: Probing through refusals
+    status: draft
+    description: >
+      A5 submits a list of guessed private repository names; the worker answers "not public"
+      for existing private repos and "not found" for missing ones, which tells A5 which exist.
+    fields:
+      scenario-type: insider-threat
+      attack-vector: network
+      attacker-type: insider
+      cia-impact: [confidentiality]
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-007
+      - type: leads-to-sec-hazard
+        target: SH-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: SS-008
+    type: sec-scenario
+    title: A substituted model
+    status: draft
+    description: >
+      The provider routes requests to a cheaper model than named; its diagnoses are worse
+      and its tool requests wander; the eval measures the substitute without knowing it.
+    fields:
+      scenario-type: adversarial-control-algorithm
+      attack-vector: network
+      attacker-type: supply-chain
+      cia-impact: [integrity]
+    links:
+      - type: caused-by-sec-uca
+        target: SUCA-008
+      - type: leads-to-sec-hazard
+        target: SH-008
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5
