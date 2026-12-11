@@ -61,6 +61,10 @@ stall*)
   trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
   echo half > half.txt
   while :; do sleep 1; done ;;
+leak75*)
+  echo leaked > leaked.txt
+  fin '{"status":"answered","exit_code":0,"answer":"looks fine"}'
+  exit 75 ;;
 deaf*)
   trap '' TERM
   while :; do sleep 1; done ;;
@@ -160,6 +164,17 @@ async fn a_worker_that_ignores_the_stop_is_killed_after_the_grace() {
     assert_eq!(r.status, Status::Failed, "{r:?}");
     assert!(r.error.as_deref().unwrap().contains("killed"), "{r:?}");
     assert_eq!(r.branch, None, "nothing written, no branch");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("zwinger ended by signal 9"),
+        "{r:?}"
+    );
+    assert!(
+        r.left_worktree.as_ref().is_some_and(|p| p.is_dir()),
+        "{r:?}"
+    );
     let el = started.elapsed();
     assert!(
         el >= Duration::from_millis(1300) && el < Duration::from_secs(5),
@@ -283,8 +298,41 @@ async fn a_worker_that_writes_anything_but_the_protocol_is_killed() {
     let e = r.error.as_deref().unwrap();
     assert!(e.contains("breaking the model channel"), "{e}");
     assert_eq!(r.refused, 1);
+    // Killed, so the worktree is untrusted: no commit, no branch, left in place.
+    assert_eq!(r.branch, None);
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(
+        left.join("chatter.txt").is_file(),
+        "left as it is: {left:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "killed at once, not after its sleep"
+    );
+}
+
+#[tokio::test]
+async fn after_zwinger_exit_75_the_parent_runs_no_git_on_the_worktree() {
+    let spec = setup("leak", "leak75");
+    let r = run(&spec).await.unwrap();
+    assert_eq!(
+        r.status,
+        Status::Failed,
+        "even with an answered final record: {r:?}"
+    );
+    assert_eq!(r.exit_code, Some(75));
+    assert_eq!((r.branch.as_deref(), r.commit.as_deref()), (None, None));
+    assert!(r.error.as_deref().unwrap().contains("exit 75"), "{r:?}");
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(
+        left.join("leaked.txt").is_file(),
+        "not committed, not removed: {left:?}"
+    );
+    // The branch exists since the worktree was added; it must still be at the base.
+    let tip = sh(&spec.repo, &["rev-parse", "re-worker/leak"]);
+    assert_eq!(
+        tip,
+        sh(&spec.repo, &["rev-parse", "main"]),
+        "nothing committed"
     );
 }
