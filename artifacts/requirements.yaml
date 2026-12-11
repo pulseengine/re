@@ -870,6 +870,11 @@ artifacts:
       priority: must
       category: interface
       upstream-ref: "seam:approval-grants"
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-001
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5
@@ -888,6 +893,9 @@ artifacts:
       priority: must
       category: functional
       upstream-ref: "seam:approval-grants"
+    links:
+      - type: constraint-satisfies
+        target: SC-005
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5
