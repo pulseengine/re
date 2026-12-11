@@ -166,6 +166,7 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
             model: "stub-model".into(),
             max_requests: 6,
             timeout: Duration::from_secs(30),
+            caps: Default::default(),
         },
     }
 }

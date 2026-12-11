@@ -51,6 +51,12 @@ enum Command {
     /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
     /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
     Exec(Box<re::exec::ExecArgs>),
+    /// Run one confined worker from a YAML task file and print its report
+    /// as JSON. Exit 0 done, 1 failed, 2 bad task or config, 3 incomplete
+    Worker {
+        /// The task file (YAML)
+        task: std::path::PathBuf,
+    },
     /// GitHub Copilot credentials (login / status / logout)
     Auth {
         #[command(subcommand)]
@@ -80,7 +86,10 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    init_logging(matches!(cli.command, Some(Command::Exec(_))));
+    init_logging(matches!(
+        cli.command,
+        Some(Command::Exec(_) | Command::Worker { .. })
+    ));
 
     if let Err(e) = run(cli).await {
         eprintln!("re: error: {e:#}");
@@ -95,6 +104,10 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Probe) => probe(cli.config).await,
         Some(Command::Exec(args)) => {
             let code = re::exec::run_cli(*args, cli.config).await;
+            std::process::exit(code);
+        }
+        Some(Command::Worker { task }) => {
+            let code = re::worker::cli::run_cli(&task, cli.config).await;
             std::process::exit(code);
         }
         Some(Command::Sessions { rm }) => sessions_cli(rm),
