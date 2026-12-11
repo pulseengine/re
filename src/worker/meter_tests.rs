@@ -93,3 +93,42 @@ fn a_cap_must_be_above_zero() {
         assert!(Meter::new(price, cap).is_err(), "cap {cap}");
     }
 }
+
+#[test]
+fn accounting_fails_closed() {
+    let usage = r#"{"usage":{"prompt_tokens":1000,"completion_tokens":0}}"#;
+    let mut m = meter(1.0);
+    m.account(500, "{\"error\":\"overloaded\"}", true);
+    assert_eq!(
+        (m.spent_micro, m.open()),
+        (0, true),
+        "a provider error without usage is free"
+    );
+    m.account(500, usage, true);
+    assert_eq!(
+        m.spent_micro, 1000,
+        "a provider error with usage is charged"
+    );
+    m.account(200, usage, true);
+    assert_eq!(m.spent_micro, 2000);
+    m.account(504, "relay: upstream timed out", false);
+    assert!(!m.open());
+    assert_eq!(m.spent_micro, m.cap_micro);
+}
+
+#[test]
+fn output_room_is_what_the_rest_of_the_cap_pays_for() {
+    let mut m = meter(0.003);
+    assert_eq!(m.output_room(), Some(1500));
+    m.charge(r#"{"usage":{"prompt_tokens":1000,"completion_tokens":0}}"#);
+    assert_eq!(m.output_room(), Some(1000));
+    let free = Meter::new(
+        Price {
+            input_per_mtok: 1.0,
+            output_per_mtok: 0.0,
+        },
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(free.output_room(), None);
+}

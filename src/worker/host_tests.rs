@@ -434,3 +434,30 @@ async fn capped_requests_still_count_toward_max_requests() {
         "{end:?}"
     );
 }
+
+#[tokio::test]
+async fn each_metered_request_is_cut_to_the_output_the_cap_still_pays_for() {
+    let (url, seen) = upstream_with(Duration::ZERO, SSE_USAGE).await;
+    // Cap 3000 micro at 2 per output Mtok: 1500 tokens of room, then 500 after one answer.
+    let (statuses, _) = metered_run(url, 0.003, 2).await;
+    assert_eq!(statuses, vec![200, 200]);
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains("\"max_tokens\":1500"), "{}", seen[0]);
+    assert!(seen[1].contains("\"max_tokens\":500"), "{}", seen[1]);
+}
+
+#[tokio::test]
+async fn an_answer_the_relay_could_not_read_whole_spends_the_cap() {
+    let (url, _) = upstream_with(Duration::from_secs(3), SSE_USAGE).await;
+    let up = Upstream {
+        timeout: Duration::from_millis(200),
+        ..metered(url, 100.0)
+    };
+    let (statuses, end, host) = serve_one_by_one(up, 2).await;
+    assert_eq!(end, Ok(End::Eof));
+    assert_eq!(statuses, vec![504, 402]);
+    assert_eq!(
+        host.meter.unwrap().spent.as_deref(),
+        Some("an answer the relay could not read whole")
+    );
+}

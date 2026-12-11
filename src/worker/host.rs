@@ -142,10 +142,11 @@ impl Host {
                     answer = self.forward(body) => answer,
                     extra = read_line(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
                 };
-                if let (Some(m), true) = (self.meter.as_mut(), (200..300).contains(&answer.0)) {
-                    m.charge(&answer.1);
+                let (status, text, whole) = answer;
+                if let Some(m) = self.meter.as_mut() {
+                    m.account(status, &text, whole);
                 }
-                answer
+                (status, text)
             };
             let msg = ParentMsg::Response {
                 v: VERSION,
@@ -203,10 +204,8 @@ impl Host {
                 obj.remove(field);
             }
         }
-        // A metered run asks for usage itself: the worker's request decides nothing here.
-        if self.meter.is_some() && obj.get("stream").and_then(Value::as_bool) == Some(true) {
-            let opts = serde_json::json!({ "include_usage": true });
-            obj.insert("stream_options".into(), opts);
+        if let Some(m) = &self.meter {
+            metered(obj, m);
         }
         self.next_id += 1;
         self.forwarded += 1;
@@ -218,16 +217,17 @@ impl Host {
         Violation(why)
     }
 
-    /// [`Self::exchange`], bounded by the upstream timeout as a whole: headers and body.
-    async fn forward(&self, body: Value) -> (u16, String) {
+    /// [`Self::exchange`], bounded by the upstream timeout as a whole: headers and body. The
+    /// flag is false when the relay made the answer itself and no whole body was read.
+    async fn forward(&self, body: Value) -> (u16, String, bool) {
         match tokio::time::timeout(self.up.timeout, self.exchange(body)).await {
             Ok(answer) => answer,
-            Err(_) => (504, "relay: upstream timed out".into()),
+            Err(_) => (504, "relay: upstream timed out".into(), false),
         }
     }
 
     /// POST `body` upstream with the provider token; the status and the whole body back.
-    async fn exchange(&self, body: Value) -> (u16, String) {
+    async fn exchange(&self, body: Value) -> (u16, String, bool) {
         let mut req = self.client.post(&self.up.url).json(&body);
         if !self.up.token.is_empty() {
             req = req.bearer_auth(&self.up.token);
@@ -236,7 +236,7 @@ impl Host {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(error = %e.without_url(), "worker host: upstream request failed");
-                return (502, "relay: upstream unavailable".into());
+                return (502, "relay: upstream unavailable".into(), false);
             }
         };
         let status = resp.status().as_u16();
@@ -244,14 +244,33 @@ impl Host {
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             let Ok(chunk) = chunk else {
-                return (502, "relay: upstream response cut off".into());
+                return (502, "relay: upstream response cut off".into(), false);
             };
             if buf.len() + chunk.len() > MAX_RESPONSE_BODY {
-                return (502, "relay: upstream response too large".into());
+                return (502, "relay: upstream response too large".into(), false);
             }
             buf.extend_from_slice(&chunk);
         }
-        (status, String::from_utf8_lossy(&buf).into_owned())
+        (status, String::from_utf8_lossy(&buf).into_owned(), true)
+    }
+}
+
+/// What a metered request must carry, whatever the worker sent: a streamed request asks for
+/// usage, and no answer may cost more output than the rest of the cap pays for.
+fn metered(obj: &mut serde_json::Map<String, Value>, m: &Meter) {
+    if obj.get("stream").and_then(Value::as_bool) == Some(true) {
+        let opts = serde_json::json!({ "include_usage": true });
+        obj.insert("stream_options".into(), opts);
+    }
+    let Some(room) = m.output_room() else {
+        return;
+    };
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let asked = obj.get(field).and_then(Value::as_u64);
+        if field == "max_tokens" || obj.contains_key(field) {
+            let cut = asked.unwrap_or(u64::MAX).min(room.max(1));
+            obj.insert(field.into(), Value::from(cut));
+        }
     }
 }
 

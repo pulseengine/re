@@ -15,9 +15,10 @@
 //! cost cap must not start without one. There is no fallback price.
 //!
 //! The parent meters each answer it forwards, from the `usage` the provider reports (the last
-//! one in a streamed body). An answer without usage spends the whole cap, so nothing more is
-//! forwarded. The check comes before each request, so a run can pass its cap by at most the
-//! cost of one request.
+//! one in a streamed body). An answer without usage, or one the relay could not read whole,
+//! spends the whole cap, so nothing more is forwarded. The check comes before each request,
+//! and each request's `max_tokens` is cut to what the rest of the cap pays for, so a run can
+//! pass its cap only by the prompt tokens of its last request.
 
 use std::path::Path;
 
@@ -137,11 +138,35 @@ impl Meter {
         self.spent.is_none() && self.spent_micro < self.cap_micro
     }
 
+    /// Count one forwarded request's answer, failing closed:
+    /// - an answer the relay could not read whole (`whole` false: a timeout, a cut-off or
+    ///   oversized body, a failed send) may still have been billed, so it spends the cap;
+    /// - a success is charged by its usage, and without usage it spends the cap;
+    /// - a provider error is charged by its usage if it reports one.
+    pub fn account(&mut self, status: u16, body: &str, whole: bool) {
+        if !whole {
+            self.spend_all("an answer the relay could not read whole");
+        } else if (200..300).contains(&status) || usage_of(body).is_some() {
+            self.charge(body);
+        }
+    }
+
+    fn spend_all(&mut self, why: &str) {
+        self.spent_micro = self.spent_micro.max(self.cap_micro);
+        self.spent = Some(why.into());
+    }
+
+    /// The most completion tokens the rest of the cap pays for, if output has a price.
+    pub fn output_room(&self) -> Option<u64> {
+        let left = self.cap_micro.saturating_sub(self.spent_micro) as f64;
+        (self.price.output_per_mtok > 0.0)
+            .then(|| (left / self.price.output_per_mtok).floor() as u64)
+    }
+
     /// Count one answer's body. Without usage in it, the cap counts as spent.
     pub fn charge(&mut self, body: &str) {
         let Some((input, output)) = usage_of(body) else {
-            self.spent_micro = self.cap_micro;
-            self.spent = Some("an answer without token usage".into());
+            self.spend_all("an answer without token usage");
             return;
         };
         self.input_tokens += input;
