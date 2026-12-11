@@ -11,13 +11,14 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 mod confine;
+mod web;
 mod websearch;
 
 pub mod subagent;
 
 use crate::diff;
 use crate::mcp::McpServer;
-use websearch::{collapse_ws, html_to_text, is_public_ip, parse_bing_results, parse_ddg_results, percent_encode, split_http_url, WebResult};
+use websearch::{html_to_text, parse_bing_results, parse_ddg_results, percent_encode, WebResult};
 
 const SEARCH_MAX_RESULTS_CAP: usize = 500;
 const READ_FILE_CAP_BYTES: u64 = 1_000_000; // skip files larger than ~1 MB in search
@@ -33,8 +34,7 @@ const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global
 const WEB_FETCH_DEFAULT_RESULTS: usize = 8;
 const WEB_FETCH_MAX_RESULTS_CAP: usize = 20;
 const WEB_FETCH_TIMEOUT_SECS: u64 = 30;
-/// A browser-like UA; bare client UAs get challenged more often. Sent verbatim by curl,
-/// which keeps the request byte-identical to what a real browser sends.
+/// A browser-like UA; bare client UAs get challenged more often.
 const WEB_FETCH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const WEB_SNIPPET_CAP_CHARS: usize = 300; // per-result snippet cap, before the global OUTPUT_CAP_CHARS
 
@@ -404,12 +404,11 @@ impl Registry {
         }
     }
 
-    /// Web search over keyless HTML endpoints via curl. Async-native like bash; a fixed
+    /// Web search over keyless HTML endpoints, in process (`web.rs`). A fixed
     /// timeout keeps the agent loop responsive when the network is slow or blocked. Provider
     /// chain: Bing first (works from most networks, incl. datacenter), DuckDuckGo as fallback —
-    /// both are best-effort and can be rate-limited per IP. curl is used because its TLS/HTTP2
-    /// fingerprint matches real browsers more closely than an embedded client; SERP providers
-    /// challenge non-browser fingerprints (some answer 202 with a JS page instead of results).
+    /// both are best-effort and can be rate-limited per IP or challenge a client (some answer
+    /// 202 with a JS page instead of results); a challenge counts as blocked, not "no results".
     async fn run_web_fetch(&self, args: &Value) -> ToolOutcome {
         if let Some(url) = args.get("url").and_then(Value::as_str) {
             if args.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
@@ -442,7 +441,7 @@ impl Registry {
 
         let mut blocked: Vec<String> = Vec::new();
         for (name, url) in providers {
-            match self.curl_get(&url).await {
+            match engine_body(&url).await {
                 Err(e) => {
                     blocked.push(format!("{name}: {e}"));
                     continue;
@@ -480,118 +479,25 @@ impl Registry {
         ))
     }
 
-    /// Fetch one page and return readable text. Guards: http(s) only; every hop (including
-    /// redirects, followed manually, max 5) must resolve to public addresses only, and curl is
-    /// pinned to the vetted IP with `--resolve` so DNS can't change between check and use.
+    /// Fetch one page and return readable text. The guards live in `web::fetch_page`: http(s)
+    /// only, every hop (redirects followed manually, max 5) resolves to public addresses only
+    /// and is pinned to the checked address, so DNS can't change between check and use.
     async fn fetch_page(&self, start: &str) -> ToolOutcome {
-        let mut url = start.to_string();
-        for _hop in 0..=5 {
-            let (host, port) = match split_http_url(&url) {
-                Ok(hp) => hp,
-                Err(e) => return ToolOutcome::err(e),
-            };
-            let addrs: Vec<std::net::IpAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-                Ok(it) => it.map(|a| a.ip()).collect(),
-                Err(e) => return ToolOutcome::err(format!("cannot resolve {host}: {e}")),
-            };
-            if addrs.is_empty() {
-                return ToolOutcome::err(format!("cannot resolve {host}"));
-            }
-            if let Some(bad) = addrs.iter().find(|ip| !is_public_ip(ip)) {
-                return ToolOutcome::err(format!(
-                    "refusing to fetch {host}: resolves to non-public address {bad}"
-                ));
-            }
-            let pin = format!("{host}:{port}:{}", addrs[0]);
-            let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
-            let fut = tokio::process::Command::new("curl")
-                .args([
-                    "-sS", "--max-time", &max_time, "--max-filesize", "5000000",
-                    "--proto", "=http,https", "--resolve", &pin, "-A", WEB_FETCH_UA,
-                    "-w", "\n%{http_code}\n%{redirect_url}\n%{content_type}", &url,
-                ])
-                .kill_on_drop(true)
-                .output();
-            let out = match tokio::time::timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS), fut).await {
-                Err(_) => return ToolOutcome::err(format!("fetch timed out after {max_time}s")),
-                Ok(Err(e)) => return ToolOutcome::err(format!("failed to run curl: {e}")),
-                Ok(Ok(o)) => o,
-            };
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return ToolOutcome::err(format!("curl exit {}: {}", out.status.code().unwrap_or(-1), collapse_ws(stderr.trim())));
-            }
-            let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-            let mut tail = raw.rsplitn(4, '\n');
-            let ctype = tail.next().unwrap_or("").to_string();
-            let redirect = tail.next().unwrap_or("").to_string();
-            let code: u32 = tail.next().unwrap_or("").trim().parse().unwrap_or(0);
-            let body = tail.next().unwrap_or("").to_string();
-            if (300..400).contains(&code) && !redirect.is_empty() {
-                url = redirect;
-                continue;
-            }
-            if !(200..=299).contains(&code) {
-                return ToolOutcome::err(format!("HTTP {code} fetching {url}"));
-            }
-            let is_html = ctype.to_ascii_lowercase().contains("html")
-                || body.trim_start().get(..15).is_some_and(|h| h.to_ascii_lowercase().starts_with("<!doctype html") || h.to_ascii_lowercase().starts_with("<html"));
-            let text = if is_html { html_to_text(&body) } else { body };
-            return ToolOutcome {
-                ok: true,
-                output: cap(&format!("{url}\n\n{text}")),
-                diff: None,
-                summary: format!("web_fetch: {url}"),
-                lsp_before: None,
-            };
-        }
-        ToolOutcome::err("too many redirects (max 5)")
-    }
-
-    /// GET a URL with curl and return the body. `-w` appends the status code as the last line;
-    /// non-2xx or missing status → error (the caller treats it as a blocked provider). `--max-time`
-    /// bounds the whole transfer, so a slow drip cannot stall the agent loop.
-    async fn curl_get(&self, url: &str) -> Result<String> {
-        let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
-        let fut = tokio::process::Command::new("curl")
-            .args([
-                "-sSL", // follow redirects (DDG 302s to html.duckduckgo.com)
-                "--max-time",
-                &max_time,
-                "-A",
-                WEB_FETCH_UA,
-                "-w",
-                "\n%{http_code}",
-                url,
-            ])
-            .kill_on_drop(true)
-            .output(); // future; spawn errors (curl missing) surface on await as io::Error
-        let out = tokio::time::timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS), fut)
-            .await
-            .map_err(|_| anyhow::anyhow!("curl timed out after {max_time}s"))?
-            .context("failed to run curl (is it installed?)")?;
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "curl exit {}: {}",
-                out.status.code().unwrap_or(-1),
-                collapse_ws(stderr.trim())
-            ));
-        }
-        let body = String::from_utf8_lossy(&out.stdout).into_owned();
-        // the status line is the last "\n<code>" appended by -w; split it off
-        let (body, code) = match body.rfind('\n') {
-            Some(i) if body[i + 1..].chars().all(|c| c.is_ascii_digit()) => {
-                (&body[..i], &body[i + 1..])
-            }
-            _ => return Err(anyhow!("curl: no status code in response")),
+        let resp = match web::fetch_page(start).await {
+            Ok(r) => r,
+            Err(e) => return ToolOutcome::err(e),
         };
-        let n: u32 = code.parse().unwrap_or(0); // garbage status (empty -w output) → treat as failure
-        if !(200..=299).contains(&n) {
-            return Err(anyhow!("HTTP {code}"));
+        let (url, body) = (resp.url, resp.body);
+        let is_html = resp.content_type.to_ascii_lowercase().contains("html")
+            || body.trim_start().get(..15).is_some_and(|h| h.to_ascii_lowercase().starts_with("<!doctype html") || h.to_ascii_lowercase().starts_with("<html"));
+        let text = if is_html { html_to_text(&body) } else { body };
+        ToolOutcome {
+            ok: true,
+            output: cap(&format!("{url}\n\n{text}")),
+            diff: None,
+            summary: format!("web_fetch: {url}"),
+            lsp_before: None,
         }
-        Ok(body.to_string())
     }
 
     /// Numbered title/url/snippet lines for the model, capped per snippet and globally.
@@ -672,6 +578,15 @@ fn split_mcp_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("mcp__")?;
     let idx = rest.find("__")?;
     Some((&rest[..idx], &rest[idx + 2..]))
+}
+
+/// The body of a search engine page; a non-2xx answer is an error (the provider is blocked).
+async fn engine_body(url: &str) -> Result<String> {
+    let resp = web::get_engine(url).await.map_err(|e| anyhow!(e))?;
+    if !(200..=299).contains(&resp.status) {
+        return Err(anyhow!("HTTP {}", resp.status));
+    }
+    Ok(resp.body)
 }
 
 fn cap(s: &str) -> String {
@@ -1466,23 +1381,6 @@ mod tests {
         assert!(!o.ok && o.output.contains("only http"), "{}", o.output);
         let o = reg.run("web_fetch", &json!({"url":"https://a.com","query":"x"})).await;
         assert!(!o.ok && o.output.contains("exactly one"), "{}", o.output);
-    }
-
-    #[tokio::test]
-    async fn curl_get_reports_http_error_status() {
-        let dir = tmpdir("wsc");
-        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
-        // 404 from httpbin's canonical error endpoint; must surface as an HTTP error, not a body
-        let e = reg.curl_get("https://httpbingo.org/status/404").await.unwrap_err();
-        assert!(e.to_string().contains("HTTP 404"), "{e:#}");
-    }
-
-    #[tokio::test]
-    async fn curl_get_unreachable_host_errors() {
-        let dir = tmpdir("wsu");
-        let reg = Registry::new(dir.path.clone(), &["web_fetch".into()]);
-        let e = reg.curl_get("http://127.0.0.1:9/").await.unwrap_err(); // port 9 (discard), refused
-        assert!(e.to_string().contains("curl exit"), "{e:#}");
     }
 
     #[tokio::test]
