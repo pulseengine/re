@@ -188,16 +188,34 @@ impl Setup {
 /// The named config must exist; the default location is optional (a confined process may
 /// have no home directory at all), and its absence means defaults.
 fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
+    load_config_from(explicit, crate::config::config_path(None))
+}
+
+/// `explicit` must load; the default location loads only if a file is there, else defaults.
+fn load_config_from(
+    explicit: Option<&Path>,
+    default: Result<PathBuf>,
+) -> Result<crate::config::Config> {
     if let Some(p) = explicit {
+        // Config::load treats a missing file as "defaults" (right for the TUI's first run);
+        // a headless run given a path that is not there must not run on defaults instead.
+        if !p.exists() {
+            bail!("config file {} not found", p.display());
+        }
         return crate::config::Config::load(p);
     }
-    match crate::config::config_path(None) {
+    match default {
         Ok(p) if p.exists() => crate::config::Config::load(&p),
         _ => Ok(crate::config::Config::default()),
     }
 }
 
 fn read_prompt(args: &ExecArgs) -> Result<String> {
+    read_prompt_from(args, &mut std::io::stdin())
+}
+
+/// `--prompt`, else `--file` (`-` means `stdin`), else `stdin`.
+fn read_prompt_from(args: &ExecArgs, stdin: &mut impl Read) -> Result<String> {
     let text = match (&args.prompt, &args.file) {
         (Some(p), _) => p.clone(),
         (None, Some(f)) if f.as_os_str() != "-" => {
@@ -205,7 +223,7 @@ fn read_prompt(args: &ExecArgs) -> Result<String> {
         }
         _ => {
             let mut s = String::new();
-            std::io::stdin()
+            stdin
                 .read_to_string(&mut s)
                 .context("reading the prompt from stdin")?;
             s
