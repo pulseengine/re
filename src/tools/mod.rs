@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
+mod confine;
 mod websearch;
 
 pub mod subagent;
@@ -83,6 +84,9 @@ pub struct Registry {
     /// Subagent runner (model + tools for spawned agents); set from the TUI after the agent
     /// is built. `None` disables the `task` tool entirely.
     subagents: Option<Arc<subagent::SubagentRunner>>,
+    /// Headless confinement (`Registry::confined`): every `path` argument must resolve inside
+    /// `root`, and a file must be regular and at most `READ_FILE_CAP_BYTES`.
+    confined: bool,
 }
 
 impl Registry {
@@ -106,6 +110,7 @@ impl Registry {
             mcp_servers: HashMap::new(),
             lsp: None,
             subagents: None,
+            confined: false,
         }
     }
 
@@ -189,6 +194,11 @@ impl Registry {
             return ToolOutcome::err(format!(
                 "tool `{name}` is not enabled (see agent.allow_tools)"
             ));
+        }
+        if self.confined {
+            if let Err(e) = confine::check(&self.root, args) {
+                return ToolOutcome::err(e);
+            }
         }
         // clone inputs so the blocking closure is 'static (spawn_blocking)
         let root = self.root.clone();
