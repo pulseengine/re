@@ -329,7 +329,7 @@ fn endpoint(
 
 /// The named config must exist; the default location is optional (a confined process may
 /// have no home directory at all), and its absence means defaults.
-fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
+pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
     load_config_from(explicit, crate::config::config_path(None))
 }
 

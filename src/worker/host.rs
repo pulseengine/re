@@ -7,7 +7,8 @@
 //!
 //! - **The token** is added here, so it never enters the sandbox.
 //! - **The model and the endpoint** are fixed when the host is made. A request must name
-//!   [`WORKER_MODEL`]; the host replaces it with the real model and drops `n`.
+//!   [`WORKER_MODEL`]; the host replaces it with the real model, drops `n`, and drops each
+//!   field the provider does not accept (`top_k`, `reasoning_effort`, `stream_options`).
 //! - **Any break of the protocol is a violation**, and the runner kills the worker for it:
 //!   - a line that is not a valid message, or carries an unknown field or another version;
 //!   - a line over [`MAX_REQUEST_LINE`];
@@ -24,6 +25,8 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
+
+use crate::provider::Caps;
 
 use crate::channel::{
     self, MAX_REQUEST_LINE, MAX_RESPONSE_BODY, ParentMsg, VERSION, WorkerMsg, read_line,
@@ -45,6 +48,8 @@ pub struct Upstream {
     pub max_requests: u64,
     /// How long one upstream request may take; past it the worker gets a 504.
     pub timeout: Duration,
+    /// What the provider accepts: a field it does not is dropped before forwarding.
+    pub caps: Caps,
 }
 
 /// How a run of [`Host::serve`] ended, when the worker kept to the protocol.
@@ -165,6 +170,15 @@ impl Host {
         }
         obj.insert("model".into(), Value::String(self.up.model.clone()));
         obj.remove("n");
+        for (allowed, field) in [
+            (self.up.caps.top_k, "top_k"),
+            (self.up.caps.reasoning_effort, "reasoning_effort"),
+            (self.up.caps.stream_usage, "stream_options"),
+        ] {
+            if !allowed {
+                obj.remove(field);
+            }
+        }
         self.next_id += 1;
         self.forwarded += 1;
         Ok(body)

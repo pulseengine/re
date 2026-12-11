@@ -61,6 +61,7 @@ fn up(url: String, token: &str, max_requests: u64) -> Upstream {
         model: "fixed-model".into(),
         max_requests,
         timeout: Duration::from_secs(10),
+        caps: Default::default(),
     }
 }
 
@@ -300,4 +301,31 @@ async fn the_final_record_may_come_while_a_request_is_pending() {
     let (end, _, refused) = s.end().await;
     assert_eq!(end, Ok(End::Final(serde_json::json!({"status": "budget"}))));
     assert_eq!(refused, 0);
+}
+
+#[tokio::test]
+async fn fields_the_provider_does_not_accept_are_dropped_before_forwarding() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut u = up(url, "", 5);
+    u.caps = crate::provider::Caps {
+        stream_usage: true,
+        top_k: false,
+        reasoning_effort: false,
+    };
+    let mut s = start(u, GAP, 1 << 20);
+    let body = serde_json::json!({"type": "request", "v": 1, "id": 1, "body": {
+        "model": WORKER_MODEL, "top_k": 20, "reasoning_effort": "high",
+        "stream_options": {"include_usage": true}, "messages": []}});
+    s.send(&format!("{body}\n")).await;
+    s.answer().await;
+    let _ = s.end().await;
+    let req = seen.lock().unwrap()[0].clone();
+    assert!(
+        !req.contains("top_k") && !req.contains("reasoning_effort"),
+        "{req}"
+    );
+    assert!(
+        req.contains("\"stream_options\""),
+        "an accepted field stays: {req}"
+    );
 }

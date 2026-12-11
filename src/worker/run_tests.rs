@@ -110,6 +110,7 @@ fn setup(tag: &str, prompt: &str) -> Spec {
             model: "m".into(),
             max_requests: 3,
             timeout: Duration::from_secs(10),
+            caps: Default::default(),
         },
     }
 }
