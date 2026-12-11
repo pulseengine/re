@@ -39,15 +39,21 @@ fn tool_call(name: &str, args: Value, usage: (u64, u64)) -> Reply {
 struct Stub {
     url: String,
     bodies: Arc<Mutex<Vec<String>>>,
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Stub {
     fn requests(&self) -> Vec<String> {
         self.bodies.lock().unwrap().clone()
     }
+
+    /// Request heads (request line and headers), in arrival order.
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
 }
 
-async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+async fn read_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
     loop {
         let n = sock.read(&mut chunk).await.unwrap_or(0);
@@ -68,10 +74,10 @@ async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
             })
             .unwrap_or(0usize);
         if buf.len() >= split + 4 + len {
-            return text[split + 4..].to_string();
+            return (text[..split].to_string(), text[split + 4..].to_string());
         }
     }
-    String::new()
+    (String::new(), String::new())
 }
 
 /// Serves `script` one reply per request; requests past the end get a 500.
@@ -80,9 +86,12 @@ async fn stub(script: Vec<Reply>) -> Stub {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let seen = bodies.clone();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen_heads = heads.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let body = read_request(&mut sock).await;
+            let (head, body) = read_request(&mut sock).await;
+            seen_heads.lock().unwrap().push(head);
             let n = {
                 let mut b = seen.lock().unwrap();
                 b.push(body);
@@ -105,7 +114,7 @@ async fn stub(script: Vec<Reply>) -> Stub {
             });
         }
     });
-    Stub { url, bodies }
+    Stub { url, bodies, heads }
 }
 
 struct Ws {
@@ -138,6 +147,7 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         prompt: Some("Why did CI fail?".into()),
         file: None,
         tools: vec!["read".into(), "search".into()],
+        provider: None,
         root: Some(w.root.clone()),
         model: None,
         server_url: Some(url.into()),
@@ -433,7 +443,6 @@ fn the_final_answer_is_the_last_assistant_text_only() {
     let call = json!({"role":"assistant","content":"x","tool_calls":[{"id":"1"}]});
     assert_eq!(final_answer(&[call]), None);
 }
-
 // ---- run record (Tally), event by event: each test pins one missed mutant ----
 
 fn tally(max_tokens: Option<u64>) -> Tally {
@@ -531,4 +540,149 @@ fn a_failed_turn_reports_its_reason() {
     t.fail("agent task failed: boom".into());
     let o = t.into_outcome(&[]);
     assert_eq!((o.status, o.error.as_deref()), ("error", Some("agent task failed: boom")));
+}
+
+/// `[model]` sets the optional sampling fields; `[[provider]]` entries point at `url`.
+fn provider_config(w: &Ws, url: &str, providers: &str) {
+    let cfg = format!(
+        "[model]\nname = \"stub-model\"\ntop_k = 40\nreasoning_effort = \"low\"\n\n{}",
+        providers.replace("URL", url)
+    );
+    std::fs::write(&w.config, cfg).unwrap();
+}
+
+fn with_provider(w: &Ws, name: &str) -> ExecArgs {
+    let mut a = args(w, "unused");
+    a.server_url = None;
+    a.provider = Some(name.into());
+    a
+}
+
+#[tokio::test]
+async fn a_provider_sends_only_the_fields_it_declares() {
+    let w = ws("prov-caps");
+    let s = stub(vec![text("ok", (5, 1)), text("ok", (5, 1))]).await;
+    provider_config(
+        &w,
+        &s.url,
+        "[[provider]]\nname = \"strict\"\nurl = \"URL\"\nmodel = \"p-model\"\n\
+         stream_usage = false\ntop_k = false\nreasoning_effort = false\n\n\
+         [[provider]]\nname = \"loose\"\nurl = \"URL\"\n",
+    );
+    let (code, _, fin) = exec(with_provider(&w, "strict"), &w).await;
+    assert_eq!(code, EXIT_ANSWERED, "{fin}");
+    assert_eq!(
+        fin["model"], "p-model",
+        "the provider's model beats [model] name"
+    );
+    // Control: a provider with default flags sends all three, so the check above can fail.
+    let (code, _, fin) = exec(with_provider(&w, "loose"), &w).await;
+    assert_eq!(code, EXIT_ANSWERED, "{fin}");
+    assert_eq!(
+        fin["model"], "stub-model",
+        "no provider model: [model] name"
+    );
+    let reqs: Vec<Value> = s
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .collect();
+    for field in ["top_k", "reasoning_effort", "stream_options"] {
+        assert!(
+            reqs[0].get(field).is_none(),
+            "strict sent {field}: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].get(field).is_some(),
+            "loose did not send {field}: {}",
+            reqs[1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_selection_errors_are_bad_arguments() {
+    let w = ws("prov-bad");
+    let cases = [
+        (
+            "[[provider]]\nname = \"a\"\nurl = \"URL\"\n",
+            "b",
+            "no provider named b (configured: a)",
+        ),
+        (
+            "[[provider]]\nname = \"a\"\nurl = \"URL\"\n\n[[provider]]\nname = \"a\"\nurl = \"URL\"\n",
+            "a",
+            "provider a is defined twice",
+        ),
+        (
+            "[[provider]]\nname = \"a\"\nurl = \"URL\"\ntoken_env = \"RE_TEST_UNSET_TOKEN_93\"\n",
+            "a",
+            "$RE_TEST_UNSET_TOKEN_93 is not set",
+        ),
+        (
+            "[[provider]]\nname = \"a\"\nurl = \"URL\"\ntools = false\n",
+            "a",
+            "does not support tools",
+        ),
+        (
+            "[[provider]]\nname = \"a\"\nurl = \"http://example.com\"\n",
+            "a",
+            "--require-https",
+        ),
+    ];
+    for (providers, name, want) in cases {
+        provider_config(&w, "http://127.0.0.1:9", providers);
+        let mut a = with_provider(&w, name);
+        a.require_https = true;
+        let (code, _, fin) = exec(a, &w).await;
+        assert_eq!(code, EXIT_BAD_ARGS, "{name}: {fin}");
+        let err = fin["error"].as_str().unwrap_or_default();
+        assert!(err.contains(want), "want {want:?}, got {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_file_reaches_the_server_and_never_the_run_record() {
+    let w = ws("prov-tokfile");
+    let key = w.base.join("key-dir-7731").join("mistral.key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "sk-from-file-5521\n").unwrap();
+    let s = stub(vec![text("ok", (5, 1))]).await;
+    let entry = format!(
+        "[[provider]]\nname = \"m\"\nurl = \"URL\"\ntoken_file = \"{}\"\n",
+        key.display()
+    );
+    provider_config(&w, &s.url, &entry);
+    let mut buf = Vec::new();
+    let code = run(with_provider(&w, "m"), Some(w.config.clone()), &mut buf).await;
+    let record = String::from_utf8(buf).unwrap();
+    assert_eq!(code, EXIT_ANSWERED, "{record}");
+    assert!(
+        s.heads()[0]
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer sk-from-file-5521")),
+        "{:?}",
+        s.heads()
+    );
+    for secret in ["sk-from-file-5521", "key-dir-7731", "mistral.key"] {
+        assert!(
+            !record.contains(secret),
+            "{secret} in the run record:\n{record}"
+        );
+    }
+    // A missing file: bad arguments, a message a person can act on, and still no path.
+    std::fs::remove_file(&key).unwrap();
+    let (code, ev, fin) = exec(with_provider(&w, "m"), &w).await;
+    assert_eq!(code, EXIT_BAD_ARGS, "{fin}");
+    let err = fin["error"].as_str().unwrap_or_default();
+    assert!(
+        err.starts_with("provider m: cannot read token_file: "),
+        "{err}"
+    );
+    let all = serde_json::to_string(&ev).unwrap();
+    assert!(
+        !all.contains("key-dir-7731"),
+        "path in the run record: {all}"
+    );
 }
