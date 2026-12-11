@@ -154,7 +154,7 @@ fn a_task_file_runs_a_worker_and_its_report_is_printed_as_json() {
         !base.join("re").exists(),
         "stdout is the report; logs go to stderr, not a log file"
     );
-    let events = std::fs::read_to_string(base.join("workers/ok.d/events.jsonl")).unwrap();
+    let events = std::fs::read_to_string(base.join("workers/ok.d/out/events.jsonl")).unwrap();
     assert!(!events.contains("stub-token-parent-only"), "{events}");
 }
 

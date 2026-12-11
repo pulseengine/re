@@ -270,13 +270,18 @@ async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
             "--config {} exec --model-channel stdio --file {} --events {} --model relay --root ",
             config.display(),
             dir.join("prompt.txt").display(),
-            dir.join("events.jsonl").display()
+            dir.join("out/events.jsonl").display()
         ),
         " --max-steps 5 --timeout 60 --max-tokens 500 --tools read,write".into(),
     ] {
         assert!(rest.contains(&want), "{want:?} not in {rest:?}");
     }
     assert!(rest.ends_with("--tools read,write"), "{rest}");
+    // The events file must be writable under the profile: its directory is a write grant.
+    let profile = std::fs::read_to_string(a[1]).unwrap();
+    let write = profile.lines().find(|l| l.starts_with("write:")).unwrap();
+    let out = format!("\"{}\"", dir.join("out").display());
+    assert!(write.contains(&out), "{out} not in {write}");
     spec.tools.clear();
     spec.name = "argv2".into();
     run(&spec).await.unwrap();

@@ -127,9 +127,12 @@ pub async fn run(spec: &Spec) -> Result<Report> {
     Ok(report)
 }
 
-/// Write the config, the prompt and the profile; zwinger must confirm the worktree is writable.
+/// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
+/// the output directory are writable.
 async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
     std::fs::write(dir.join("config.toml"), "")?;
+    let out = out_dir(dir);
+    std::fs::create_dir(&out).context("worker: cannot create its output directory")?;
     std::fs::write(dir.join("prompt.txt"), &spec.prompt)?;
     let reads = vec![spec.re_bin.canonicalize()?, dir.to_path_buf()];
     let git_dir = worktree::git_dir(&wt.repo).await?;
@@ -137,9 +140,13 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
         worktree: &wt.path,
         git_dir: &git_dir,
         reads,
+        out: &out,
     })?;
     let path = profile::write(dir, &text)?;
-    let want = [format!("write:{}", wt.path.display())];
+    let want = [
+        format!("write:{}", wt.path.display()),
+        format!("write:{}", out.display()),
+    ];
     profile::check(&spec.zwinger, &path, &want)
         .await?
         .verdict()?;
@@ -166,12 +173,18 @@ impl Outcome {
     }
 }
 
+/// The worker's output directory: written by the worker (its events), read by the parent.
+fn out_dir(dir: &Path) -> PathBuf {
+    dir.join("out")
+}
+
 fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path) -> Vec<String> {
     let file = |n: &str| dir.join(n).display().to_string();
     let mut a: Vec<String> = vec!["--config".into(), file("config.toml"), "exec".into()];
     a.extend(["--model-channel".into(), "stdio".into()]);
     a.extend(["--file".into(), file("prompt.txt")]);
-    a.extend(["--events".into(), file("events.jsonl")]);
+    let events = out_dir(dir).join("events.jsonl");
+    a.extend(["--events".into(), events.display().to_string()]);
     a.extend(["--model".into(), WORKER_MODEL.into()]);
     a.extend(["--root".into(), wt.path.display().to_string()]);
     a.extend(["--max-steps".into(), spec.max_steps.to_string()]);

@@ -1,7 +1,8 @@
 //! The zwinger profile a worker runs under, and the pre-flight check before it starts.
 //!
-//! One profile per worker. It grants write on the worker's own worktree and nothing else
-//! besides `/dev/null` and zwinger's per-session temp directory; read on the system, the `re`
+//! One profile per worker. It grants write on the worker's own worktree and its output
+//! directory (events) and nothing else besides `/dev/null` and zwinger's per-session temp
+//! directory; read on the system, the `re`
 //! binary and the worker's directory (config, prompt); and no network at all: the worker
 //! reaches the model over its stdin and stdout (`crate::channel`). The repository's `.git` and
 //! credentials directories are denied outright. Paths are written as JSON strings, which YAML
@@ -38,6 +39,8 @@ pub struct ProfileSpec<'a> {
     pub git_dir: &'a Path,
     /// Further read grants: the `re` binary and the worker's directory.
     pub reads: Vec<PathBuf>,
+    /// The worker's output directory, for its events file: its second write grant.
+    pub out: &'a Path,
 }
 
 /// The profile text for `spec`.
@@ -54,12 +57,13 @@ pub fn render(spec: &ProfileSpec) -> Result<String> {
          read_if_present: [{}]\n\
          read: [{}]\n\
          session_tmp: true\n\
-         write: [{}, \"/dev/null\"]\n\
+         write: [{}, {}, \"/dev/null\"]\n\
          deny_read: [{}]\n\
          network:\n  mode: none\n",
         system.join(", "),
         read.join(", "),
         quote(spec.worktree)?,
+        quote(spec.out)?,
         deny.join(", "),
     ))
 }

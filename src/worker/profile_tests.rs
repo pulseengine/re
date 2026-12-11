@@ -5,14 +5,15 @@ fn spec<'a>(wt: &'a Path, git: &'a Path) -> ProfileSpec<'a> {
         worktree: wt,
         git_dir: git,
         reads: vec![PathBuf::from("/opt/re/bin/re")],
+        out: Path::new("/w/out1"),
     }
 }
 
 #[test]
-fn the_worktree_is_the_only_write_grant_and_there_is_no_network() {
+fn the_worktree_and_the_output_dir_are_the_only_write_grants_and_there_is_no_network() {
     let text = render(&spec(Path::new("/w/wt1"), Path::new("/w/main/.git"))).unwrap();
     assert!(
-        text.contains("write: [\"/w/wt1\", \"/dev/null\"]\n"),
+        text.contains("write: [\"/w/wt1\", \"/w/out1\", \"/dev/null\"]\n"),
         "{text}"
     );
     assert!(text.contains("read: [\"/opt/re/bin/re\"]\n"), "{text}");
@@ -46,7 +47,7 @@ fn a_path_cannot_add_a_key_or_a_grant() {
     let quoted = Path::new("/w/x\", \"/Users");
     let text = render(&spec(quoted, Path::new("/w/.git"))).unwrap();
     assert!(
-        text.contains(r#"write: ["/w/x\", \"/Users", "/dev/null"]"#),
+        text.contains(r#"write: ["/w/x\", \"/Users", "/w/out1", "/dev/null"]"#),
         "{text}"
     );
 }
@@ -126,17 +127,19 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
         .join(format!("re-zw-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (wt, git, prof) = (base.join("wt"), base.join("main/.git"), base.join("prof"));
-    for d in [&wt, &git, &prof] {
+    let out = base.join("out");
+    for d in [&wt, &git, &prof, &out] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(git.join("config"), "[core]\n").unwrap();
     // zwinger refuses a grant on a path that does not exist, so the reads must be real.
     let mut s = spec(&wt, &git);
     s.reads = vec![prof.clone()];
+    s.out = &out;
     let text = render(&s).unwrap();
     let path = write(&prof, &text).unwrap();
     let w = |p: &Path| format!("write:{}", p.display());
-    let ok = check(&zw, &path, &[w(&wt)]).await.unwrap();
+    let ok = check(&zw, &path, &[w(&wt), w(&out)]).await.unwrap();
     assert!(ok.verdict().is_ok(), "{ok:?}");
     let main = check(&zw, &path, &[w(&base.join("main"))]).await.unwrap();
     assert!(
