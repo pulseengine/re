@@ -5,14 +5,15 @@
 //! name = "mistral"
 //! url = "https://api.mistral.ai"      # base URL, no /v1
 //! model = "mistral-small-latest"
-//! token_env = "MISTRAL_API_KEY"       # the token is read from this variable, never stored here
+//! token_file = "$MISTRAL_API_KEY_FILE" # the token is read from the file this variable names
 //! top_k = false                       # capability flags, see `ProviderConfig`
 //! reasoning_effort = false
 //! ```
 //!
 //! `re exec --provider mistral` selects one. A provider entry never holds a token itself: the
-//! config may be committed, copied or printed, and a secret store hands tokens over through
-//! the environment.
+//! config may be committed, copied or printed. A secret store hands the token over either in a
+//! variable (`token_env`) or, narrower, as a file whose path is in a variable (`token_file`), so
+//! the token itself never enters any environment.
 
 use anyhow::{Context, Result, bail};
 
@@ -31,6 +32,9 @@ pub struct ProviderConfig {
     pub model: String,
     /// Environment variable holding the bearer token; empty = no token.
     pub token_env: String,
+    /// File holding the bearer token, read when the client is built. `$VAR` takes the path
+    /// from that variable. Messages name the variable, never the path. Excludes `token_env`.
+    pub token_file: String,
     /// The provider supports tool calls. When false, a run that names tools is refused.
     pub tools: bool,
     /// Send `stream_options.include_usage` to get token usage in streaming mode.
@@ -49,6 +53,7 @@ impl Default for ProviderConfig {
             chat_path: "/v1/chat/completions".into(),
             model: String::new(),
             token_env: String::new(),
+            token_file: String::new(),
             tools: true,
             stream_usage: true,
             top_k: true,
@@ -85,8 +90,17 @@ impl ProviderConfig {
         }
     }
 
-    /// The token from `token_env`; an empty `token_env` means the provider needs none.
+    /// The token from `token_file` or `token_env`; neither set means the provider needs none.
     pub fn token(&self) -> Result<String> {
+        if !self.token_file.is_empty() {
+            if !self.token_env.is_empty() {
+                bail!(
+                    "provider {}: set token_env or token_file, not both",
+                    self.name
+                );
+            }
+            return read_token_file(&self.name, &self.token_file, |v| std::env::var(v).ok());
+        }
         if self.token_env.is_empty() {
             return Ok(String::new());
         }
@@ -107,6 +121,31 @@ impl ProviderConfig {
             .with_chat_path(&self.chat_path)
             .with_caps(self.caps()))
     }
+}
+
+/// Read the token from `spec`: a path, or `$VAR` naming a variable that holds the path.
+/// Errors name the variable or say `token_file`; the path never appears, because errors reach
+/// the run record.
+fn read_token_file(
+    name: &str,
+    spec: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let (path, label) = match spec.strip_prefix('$') {
+        Some(var) => match lookup(var).filter(|p| !p.trim().is_empty()) {
+            Some(p) => (p, format!("the file named by ${var}")),
+            None => bail!("provider {name}: ${var} is not set"),
+        },
+        None => (spec.to_string(), "token_file".to_string()),
+    };
+    // io::Error's message carries the OS reason, not the path.
+    let text = std::fs::read_to_string(path.trim())
+        .map_err(|e| anyhow::anyhow!("provider {name}: cannot read {label}: {e}"))?;
+    let token = text.trim();
+    if token.is_empty() {
+        bail!("provider {name}: {label} is empty");
+    }
+    Ok(token.to_string())
 }
 
 /// The client sends to `base + chat_path` as plain text. A path like `@evil.com/v1` would move
