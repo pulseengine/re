@@ -198,3 +198,42 @@ fn quotes_raw_text_and_bogus_comments_follow_the_tokenizer() {
     let text = html_to_text("<p title = \"a>b\" data-x= 'c>d'>body</p>");
     assert_eq!(text, "body");
 }
+
+/// Multibyte text where the scanner steps over a non-tag character must not split it.
+#[test]
+fn multibyte_text_inside_and_after_hidden_elements() {
+    for case in ["<div hidden>é</div>after", "<div hidden>日本<p>x</p></div>after", "<div hidden>\u{1F600}", "é<p hidden>ü</p>after"] {
+        let text = html_to_text(case);
+        assert!(!text.contains('é') || case.starts_with('é'), "{case}: {text}");
+    }
+    assert_eq!(html_to_text("<div hidden>é</div>after"), "after");
+}
+
+/// Random pages built from the fragments the tokenizer branches on: no input may panic, and
+/// text planted inside a `hidden` element closed at the end never comes out. Deterministic
+/// (fixed seed), 20 000 pages.
+#[test]
+fn random_pages_never_panic_or_leak_a_closed_hidden_element() {
+    const PARTS: [&str; 22] = [
+        "<", ">", "\"", "'", "=", " ", "/", "é", "日", "\u{1F600}", "\u{200B}", "<div", "</div>",
+        "<div hidden>", "<script>", "</script", "<!--", "-->", "<?", "</ ", "<p title=", "x",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..20_000 {
+        let len = (next() % 24) as usize;
+        let noise: String = (0..len).map(|_| PARTS[(next() % PARTS.len() as u64) as usize]).collect();
+        let _ = html_to_text(&noise); // must not panic
+        // Noise without quotes or raw-text openers cannot reopen the element's start tag.
+        let tame = !noise.contains(['"', '\'', '<']);
+        if tame {
+            let page = format!("<div hidden>{noise}{PLANT}</div>");
+            assert!(!html_to_text(&page).contains(PLANT), "{page:?}");
+        }
+    }
+}

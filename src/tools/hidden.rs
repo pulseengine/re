@@ -200,7 +200,12 @@ fn skip_element(lower: &str, from: usize, name: &str) -> usize {
                 }
                 end
             }
-            None => lower[i + 1..].find('<').map_or(lower.len(), |n| i + 1 + n),
+            // Byte search: `i` may start a multibyte character, and `<` is ASCII, so the
+            // found offset is always a character boundary.
+            None => lower.as_bytes()[i + 1..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(lower.len(), |n| i + 1 + n),
         };
     }
     lower.len()
