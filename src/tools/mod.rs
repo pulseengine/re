@@ -1120,8 +1120,8 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         }
         Err(e) => return Err(anyhow!(e).context(format!("cannot read {}", path.display()))),
     };
-    let head = &content[..content.len().min(8192)];
-    if head.contains('\0') {
+    // Bytes, not a str slice: byte 8192 can fall inside a multibyte character.
+    if content.as_bytes()[..content.len().min(8192)].contains(&0) {
         bail!("{} is not a text file", path.display());
     }
     let lines: Vec<&str> = content.lines().collect();
@@ -1369,6 +1369,22 @@ mod tests {
         // invalid regex is a clean error
         let o = reg.run("search", &json!({"pattern":"("})).await;
         assert!(!o.ok && o.output.contains("invalid regex"), "{}", o.output);
+    }
+
+    /// A text file whose byte 8192 falls inside a multibyte character (common in CI logs:
+    /// box drawing, check marks) must read like any other text file.
+    #[tokio::test]
+    async fn read_handles_a_multibyte_char_across_the_binary_sniff_boundary() {
+        let dir = tmpdir("utf8");
+        let text = format!("{}\né tail\n", "a".repeat(8190));
+        assert!(
+            !text.is_char_boundary(8192),
+            "fixture must straddle byte 8192"
+        );
+        std::fs::write(dir.path.join("log.txt"), &text).unwrap();
+        let reg = Registry::new(dir.path.clone(), &["read".into()]);
+        let o = reg.run("read", &json!({"path":"log.txt"})).await;
+        assert!(o.ok && o.output.contains("é tail"), "{}", o.output);
     }
 
     #[tokio::test]
