@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
+mod confine;
 mod websearch;
 
 pub mod subagent;
@@ -83,6 +84,9 @@ pub struct Registry {
     /// Subagent runner (model + tools for spawned agents); set from the TUI after the agent
     /// is built. `None` disables the `task` tool entirely.
     subagents: Option<Arc<subagent::SubagentRunner>>,
+    /// Headless confinement (`Registry::confined`): every `path` argument must resolve inside
+    /// `root`, and a file must be regular and at most `READ_FILE_CAP_BYTES`.
+    confined: bool,
 }
 
 impl Registry {
@@ -106,6 +110,7 @@ impl Registry {
             mcp_servers: HashMap::new(),
             lsp: None,
             subagents: None,
+            confined: false,
         }
     }
 
@@ -189,6 +194,11 @@ impl Registry {
             return ToolOutcome::err(format!(
                 "tool `{name}` is not enabled (see agent.allow_tools)"
             ));
+        }
+        if self.confined {
+            if let Err(e) = confine::check(&self.root, args) {
+                return ToolOutcome::err(e);
+            }
         }
         // clone inputs so the blocking closure is 'static (spawn_blocking)
         let root = self.root.clone();
@@ -1120,8 +1130,8 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         }
         Err(e) => return Err(anyhow!(e).context(format!("cannot read {}", path.display()))),
     };
-    let head = &content[..content.len().min(8192)];
-    if head.contains('\0') {
+    // Bytes, not a str slice: byte 8192 can fall inside a multibyte character.
+    if content.as_bytes()[..content.len().min(8192)].contains(&0) {
         bail!("{} is not a text file", path.display());
     }
     let lines: Vec<&str> = content.lines().collect();
@@ -1369,6 +1379,22 @@ mod tests {
         // invalid regex is a clean error
         let o = reg.run("search", &json!({"pattern":"("})).await;
         assert!(!o.ok && o.output.contains("invalid regex"), "{}", o.output);
+    }
+
+    /// A text file whose byte 8192 falls inside a multibyte character (common in CI logs:
+    /// box drawing, check marks) must read like any other text file.
+    #[tokio::test]
+    async fn read_handles_a_multibyte_char_across_the_binary_sniff_boundary() {
+        let dir = tmpdir("utf8");
+        let text = format!("{}\né tail\n", "a".repeat(8190));
+        assert!(
+            !text.is_char_boundary(8192),
+            "fixture must straddle byte 8192"
+        );
+        std::fs::write(dir.path.join("log.txt"), &text).unwrap();
+        let reg = Registry::new(dir.path.clone(), &["read".into()]);
+        let o = reg.run("read", &json!({"path":"log.txt"})).await;
+        assert!(o.ok && o.output.contains("é tail"), "{}", o.output);
     }
 
     #[tokio::test]

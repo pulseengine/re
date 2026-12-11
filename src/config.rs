@@ -59,6 +59,9 @@ pub struct Config {
     pub context: ContextConfig,
     pub lsp: LspConfig,
     pub copilot: CopilotConfig,
+    /// Named OpenAI-compatible providers (`[[provider]]` tables), selected per run.
+    #[serde(rename = "provider", skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<crate::provider::ProviderConfig>,
 }
 
 /// GitHub Copilot as the model provider (instead of a local llmster server).
