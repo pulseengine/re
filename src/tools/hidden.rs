@@ -18,7 +18,10 @@
 //! The model is told that tool output is data (exec prompt), and what a page can make it do
 //! is bounded elsewhere.
 
-use html5gum::{DefaultEmitter, State, Token, Tokenizer};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use html5gum::{DefaultEmitter, Emitter, ForwardingEmitter, State, Token, Tokenizer};
 
 /// Elements whose content never renders as page text.
 const NEVER_SHOWN: [&str; 2] = ["head", "template"];
@@ -105,14 +108,20 @@ struct Filter {
 /// no attributes, no raw-text or foreign content, no hidden elements. Text keeps `&` and `<`
 /// escaped, so the text conversion that follows reads no tag out of it and decodes it once.
 pub(super) fn strip_hidden(html: &str) -> String {
-    let mut tokenizer = Tokenizer::new_with_emitter(html, DefaultEmitter::default());
+    let in_foreign = Rc::new(Cell::new(false));
+    let emitter = ForeignAware {
+        inner: DefaultEmitter::default(),
+        in_foreign: in_foreign.clone(),
+    };
+    let mut tokenizer = Tokenizer::new_with_emitter(html, emitter);
     let mut f = Filter::default();
     while let Some(Ok(token)) = tokenizer.next() {
         match token {
             Token::StartTag(tag) => {
                 let name = String::from_utf8_lossy(&tag.name).into_owned();
-                let ends_itself =
-                    VOID.contains(&name.as_str()) || (tag.self_closing && f.foreign.is_some());
+                // `/>` ends an element only in foreign content (svg and math themselves too).
+                let foreign = f.foreign.is_some() || FOREIGN.contains(&name.as_str());
+                let ends_itself = VOID.contains(&name.as_str()) || (tag.self_closing && foreign);
                 if let Some(state) = f.start_tag(name, ends_itself, &tag.attributes) {
                     tokenizer.set_state(state);
                 }
@@ -121,8 +130,28 @@ pub(super) fn strip_hidden(html: &str) -> String {
             Token::String(text) => f.text(&String::from_utf8_lossy(&text)),
             _ => {} // comments, doctypes, parse errors
         }
+        in_foreign.set(f.foreign.is_some());
     }
     f.out
+}
+
+/// html5gum's default emitter, told when the filter is inside svg/math: there `<![CDATA[`
+/// opens a CDATA section (text up to `]]>`), as in a browser, not a bogus comment.
+struct ForeignAware {
+    inner: DefaultEmitter,
+    in_foreign: Rc<Cell<bool>>,
+}
+
+impl ForwardingEmitter for ForeignAware {
+    type Token = Token;
+
+    fn inner(&mut self) -> &mut impl Emitter<Token = Self::Token> {
+        &mut self.inner
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&mut self) -> bool {
+        self.in_foreign.get()
+    }
 }
 
 impl Filter {
@@ -138,6 +167,14 @@ impl Filter {
             }
             self.foreign = None; // a breakout tag ends foreign content; read it as HTML
         }
+        // Foreign content is tracked before anything else, inside a hidden element too: it
+        // decides whether later tags switch the tokenizer and whether CDATA is text.
+        if FOREIGN.contains(&name.as_str()) {
+            if !ends_itself {
+                self.foreign = Some((name, 1));
+            }
+            return None;
+        }
         let state = raw_state(&name);
         if let Some((open, depth)) = self.skip.as_mut() {
             *depth += usize::from(*open == name && !ends_itself);
@@ -145,11 +182,6 @@ impl Filter {
             if !ends_itself {
                 self.skip = Some((name.clone(), 1));
             }
-        } else if FOREIGN.contains(&name.as_str()) {
-            if !ends_itself {
-                self.foreign = Some((name.clone(), 1));
-            }
-            return None;
         } else if state.is_none() {
             self.out.push_str(&format!("<{name}>"));
         }
@@ -172,8 +204,11 @@ impl Filter {
                 if *depth == 0 {
                     self.foreign = None;
                 }
-            } else if name == "p" || name == "br" {
-                self.foreign = None; // `</p>` and `</br>` end foreign content too
+            } else if name == "p" || name == "br" || self.skip.as_ref().is_some_and(|s| s.0 == name)
+            {
+                // `</p>` and `</br>` end foreign content, and so does the end tag of an open
+                // HTML element (the hidden one is known to be open): read it as HTML.
+                self.foreign = None;
                 self.end_tag(name);
             }
             return;
