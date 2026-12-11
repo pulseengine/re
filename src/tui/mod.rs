@@ -2185,6 +2185,9 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
                 }
             }
         }
+        // Headless-only events: the TUI meters context and usage its own way, and never sets
+        // a step limit.
+        AgentEvent::Usage { .. } | AgentEvent::StepLimit(_) => {}
         AgentEvent::Quota(q) => {
             match q {
                 Some(q) => {
