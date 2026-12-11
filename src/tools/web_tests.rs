@@ -226,3 +226,53 @@ async fn a_name_is_checked_before_connecting_so_a_proxy_cannot_skip_the_check() 
             .is_ok()
     );
 }
+
+fn registry_with(engines: Vec<crate::tools::engines::EngineConfig>) -> crate::tools::Registry {
+    let mut reg = crate::tools::Registry::new(std::env::temp_dir(), &["web_fetch".into()]);
+    reg.set_web(crate::tools::engines::WebConfig { engines });
+    reg
+}
+
+fn configured(kind: crate::tools::engines::EngineKind, url: String) -> crate::tools::engines::EngineConfig {
+    crate::tools::engines::EngineConfig { kind, url }
+}
+
+#[tokio::test]
+async fn a_query_goes_to_the_configured_engines_in_order() {
+    use crate::tools::engines::EngineKind;
+    let json = r#"{"results":[{"type":"organic","title":"Rust","url":"https://rust.example/","snippet":"S"}]}"#;
+    let base = server(vec![
+        ("/down?text=rust%20lang&limit=5", "503 Service Unavailable", "busy".into()),
+        ("/s?text=rust%20lang&limit=5", "200 OK", json.into()),
+    ])
+    .await;
+    let reg = registry_with(vec![
+        configured(EngineKind::Openserp, format!("{base}/down")),
+        configured(EngineKind::Openserp, format!("{base}/s")),
+    ]);
+    let args = serde_json::json!({"query": "rust lang", "max_results": 5});
+    let out = reg.run("web_fetch", &args).await;
+    assert!(out.ok, "{}", out.output);
+    assert!(out.output.contains("https://rust.example/"), "{}", out.output);
+}
+
+#[tokio::test]
+async fn every_engine_failing_names_each_one() {
+    use crate::tools::engines::EngineKind;
+    let base = server(vec![]).await;
+    let reg = registry_with(vec![
+        configured(EngineKind::Openserp, format!("{base}/a")),
+        configured(EngineKind::Searxng, format!("{base}/b")),
+    ]);
+    let out = reg.run("web_fetch", &serde_json::json!({"query": "x"})).await;
+    assert!(!out.ok);
+    assert!(out.output.contains("openserp: HTTP 404") && out.output.contains("searxng: HTTP 404"), "{}", out.output);
+}
+
+#[tokio::test]
+async fn an_invalid_web_config_refuses_instead_of_falling_back_to_bing() {
+    use crate::tools::engines::EngineKind;
+    let reg = registry_with(vec![configured(EngineKind::Openserp, String::new())]);
+    let out = reg.run("web_fetch", &serde_json::json!({"query": "x"})).await;
+    assert!(!out.ok && out.output.contains("openserp needs a url"), "{}", out.output);
+}

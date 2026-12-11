@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 mod confine;
+pub mod engines;
 mod hidden;
 mod web;
 mod websearch;
@@ -19,7 +20,7 @@ pub mod subagent;
 
 use crate::diff;
 use crate::mcp::McpServer;
-use websearch::{html_to_text, parse_bing_results, parse_ddg_results, percent_encode, WebResult};
+use websearch::{html_to_text, percent_encode, WebResult};
 
 const SEARCH_MAX_RESULTS_CAP: usize = 500;
 const READ_FILE_CAP_BYTES: u64 = 1_000_000; // skip files larger than ~1 MB in search
@@ -85,6 +86,8 @@ pub struct Registry {
     /// Headless confinement (`Registry::confined`): every `path` argument must resolve inside
     /// `root`, and a file must be regular and at most `READ_FILE_CAP_BYTES`.
     confined: bool,
+    /// Search engines for `web_fetch` queries (`[web]`; default Bing, then DuckDuckGo).
+    web: engines::WebConfig,
 }
 
 impl Registry {
@@ -105,6 +108,7 @@ impl Registry {
             lsp: None,
             subagents: None,
             confined: false,
+            web: engines::WebConfig::default(),
         }
     }
 
@@ -131,6 +135,11 @@ impl Registry {
     }
 
     /// Attach the LSP manager (called once from startup after config is loaded).
+    /// Search engines for `web_fetch` queries, from `[web]` in the config.
+    pub fn set_web(&mut self, web: engines::WebConfig) {
+        self.web = web;
+    }
+
     pub fn set_lsp(&mut self, mgr: Option<Arc<crate::lsp::LspManager>>) {
         self.lsp = mgr;
     }
@@ -405,8 +414,8 @@ impl Registry {
         }
     }
 
-    /// Web search over keyless HTML endpoints, in process (`web.rs`). A fixed
-    /// timeout keeps the agent loop responsive when the network is slow or blocked. Provider
+    /// Web search, in process (`web.rs`), over the engines in `[web]` (`engines.rs`). A fixed
+    /// timeout keeps the agent loop responsive when the network is slow or blocked. Default
     /// chain: Bing first (works from most networks, incl. datacenter), DuckDuckGo as fallback —
     /// both are best-effort and can be rate-limited per IP or challenge a client (some answer
     /// 202 with a JS page instead of results); a challenge counts as blocked, not "no results".
@@ -424,37 +433,31 @@ impl Registry {
         if query.trim().is_empty() {
             return ToolOutcome::err("query is empty");
         }
+        // Invalid `[web]` refuses rather than falling back to the default engines, so a query
+        // meant for a self-hosted service never goes to Bing.
+        if let Err(e) = self.web.validate() {
+            return ToolOutcome::err(e);
+        }
         let max_results = (args
             .get("max_results")
             .and_then(Value::as_u64)
             .unwrap_or(WEB_FETCH_DEFAULT_RESULTS as u64) as usize)
             .clamp(1, WEB_FETCH_MAX_RESULTS_CAP);
 
-        // (name, url with query already percent-encoded) per provider, tried in order.
+        // Configured engines (`[web]`, default Bing then DuckDuckGo), tried in order.
         let q = percent_encode(query.as_bytes());
-        let providers: [(&str, String); 2] = [
-            ("bing", format!("https://www.bing.com/search?q={q}")),
-            (
-                "duckduckgo",
-                format!("https://html.duckduckgo.com/html/?q={q}"),
-            ),
-        ];
-
         let mut blocked: Vec<String> = Vec::new();
-        for (name, url) in providers {
-            match engine_body(&url).await {
+        for engine in &self.web.engines {
+            let name = engine.name();
+            match engine_body(&engine.request_url(&q, max_results)).await {
                 Err(e) => {
                     blocked.push(format!("{name}: {e}"));
                     continue;
                 }
                 Ok(body) => {
                     // known bot-challenge markers → treat as blocked, not "no results"
-                    let challenged = body.contains("challenge-form") || body.contains("anomaly.js");
-                    let results = if name == "bing" {
-                        parse_bing_results(&body)
-                    } else {
-                        parse_ddg_results(&body)
-                    };
+                    let challenged = engine.challenged(&body);
+                    let results = engine.parse(&body);
                     if !results.is_empty() {
                         return self.format_web_results(&query, &results, max_results);
                     }

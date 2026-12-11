@@ -59,6 +59,8 @@ pub struct SubagentRunner {
     model: String,
     scout_model: String,
     max_parallel: usize,
+    /// Search engines for the subagents' web_fetch (the parent's `[web]`).
+    web: super::engines::WebConfig,
 }
 
 impl SubagentRunner {
@@ -78,6 +80,7 @@ impl SubagentRunner {
             model,
             scout_model,
             max_parallel: max_parallel.clamp(1, MAX_PARALLEL),
+            web: super::engines::WebConfig::default(),
         }
     }
 
@@ -139,6 +142,12 @@ impl SubagentRunner {
         }
     }
 
+    /// Search engines for the subagents' web_fetch: the parent's `[web]`.
+    pub fn with_web(mut self, web: super::engines::WebConfig) -> Self {
+        self.web = web;
+        self
+    }
+
     async fn run_one(&self, task: String, kind: String, cancel: Arc<AtomicBool>) -> Result<String, String> {
         let (tools, model): (Vec<String>, &str) = if kind == "worker" {
             (self.worker_tools.clone(), self.model.as_str())
@@ -146,7 +155,9 @@ impl SubagentRunner {
             (SCOUT_TOOLS.iter().map(|s| s.to_string()).collect(), self.scout_model.as_str())
         };
 
-        let registry = Arc::new(Registry::new(self.root.clone(), &tools));
+        let mut registry = Registry::new(self.root.clone(), &tools);
+        registry.set_web(self.web.clone());
+        let registry = Arc::new(registry);
         let agent = Agent::new(self.llm.clone(), registry);
         let system_prompt = crate::project_notes::system_prompt(SYSTEM_PROMPT, &self.root, "");
         let cfg = TurnConfig {

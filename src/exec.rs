@@ -154,7 +154,9 @@ impl Setup {
                 .and_then(ReasoningEffort::parse),
             system_prompt: crate::project_notes::system_prompt(&base_prompt, &root, ""),
         };
-        let registry = Registry::confined(root.clone(), &allowed);
+        let mut registry = Registry::confined(root.clone(), &allowed);
+        cfg.web.validate().map_err(anyhow::Error::msg)?;
+        registry.set_web(cfg.web.clone());
         let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         Ok(Self {

@@ -62,6 +62,9 @@ pub struct Config {
     /// Named OpenAI-compatible providers (`[[provider]]` tables), selected per run.
     #[serde(rename = "provider", skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<crate::provider::ProviderConfig>,
+    /// Search engines for web_fetch (`[[web.engine]]`); default Bing, then DuckDuckGo.
+    #[serde(skip_serializing_if = "crate::tools::engines::WebConfig::is_default")]
+    pub web: crate::tools::engines::WebConfig,
 }
 
 

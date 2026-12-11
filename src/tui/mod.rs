@@ -346,6 +346,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
         }
     }
     let mut registry = Registry::new(root.clone(), &cfg.agent.allow_tools);
+    registry.set_web(cfg.web.clone());
     let mut mcp_status: Vec<(String, bool)> = Vec::new();
     // Connected concurrently: startup waits for the slowest server (an npx one can take
     // seconds) instead of the sum of all of them. join_all keeps config order, so the
@@ -466,7 +467,7 @@ pub async fn run_app(config_override: Option<PathBuf>, new_session: bool) -> Res
             model,
             cfg.agent.scout_model.clone(),
             cfg.agent.max_parallel,
-        )));
+        ).with_web(cfg.web.clone())));
     }
     let agent = Arc::new(Agent::new(llm, Arc::new(registry)));
 
