@@ -55,7 +55,38 @@ const HARDEN: &[&str] = &[
     "core.hooksPath=/dev/null",
     "-c",
     "diff.external=",
+    "-c",
+    "diff.ignoreSubmodules=all",
+    "-c",
+    "status.submoduleSummary=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "protocol.file.allow=never",
 ];
+
+/// The first `.git` below `root` other than root's own, without following symlinks. A
+/// nested repository carries a config the worker wrote; git would read it when it looks
+/// at that directory, so the parent refuses to run git at all.
+fn nested_git(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if e.file_name() == ".git" && dir != root {
+                return Some(path);
+            }
+            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            if is_dir && !(dir == root && e.file_name() == ".git") {
+                stack.push(path);
+            }
+        }
+    }
+    None
+}
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(dir, &[], args).await
@@ -131,6 +162,12 @@ impl Worktree {
         let is_file = std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_file());
         if !is_file || std::fs::read_to_string(&dotgit).ok().as_ref() != Some(&self.dotgit) {
             bail!("worker: the worktree's .git was changed; refusing to run git in it");
+        }
+        if let Some(p) = nested_git(&self.path) {
+            bail!(
+                "worker: nested git repository at {}; refusing to run git in the worktree",
+                p.display()
+            );
         }
         let dir = format!("--git-dir={}", self.admin.display());
         let tree = format!("--work-tree={}", self.path.display());

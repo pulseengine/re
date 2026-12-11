@@ -141,6 +141,53 @@ async fn a_worker_that_redirects_its_dot_git_cannot_make_the_parent_run_anything
     assert!(e.to_string().contains(".git was changed"), "{e}");
 }
 
+/// A nested repository whose config runs a clean filter (and fsmonitor) that creates
+/// `marker`, with a dirty file the filter applies to.
+fn nested_repo(dir: &Path, marker: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    sh(dir, &["init", "-q"]);
+    for (k, v) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        sh(dir, &["config", k, v]);
+    }
+    let cmd = format!("touch {}; cat", marker.display());
+    sh(dir, &["config", "filter.x.clean", &cmd]);
+    sh(
+        dir,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}", marker.display()),
+        ],
+    );
+    std::fs::write(dir.join(".gitattributes"), "* filter=x\n").unwrap();
+    std::fs::write(dir.join("f.txt"), "1\n").unwrap();
+    sh(dir, &["add", "."]);
+    sh(dir, &["commit", "-q", "-m", "n"]);
+    std::fs::remove_file(marker).ok();
+    std::fs::write(dir.join("f.txt"), "2\n").unwrap();
+}
+
+#[tokio::test]
+async fn a_nested_repository_is_refused_and_runs_nothing() {
+    let (repo, parent) = repo("nested");
+    let wt = Worktree::create(&repo, &parent, "w8", "main")
+        .await
+        .unwrap();
+    let marker = repo.parent().unwrap().join("nested-ran");
+    nested_repo(&wt.path.join("sub/inner"), &marker);
+    let res = wt.commit("worker w8").await;
+    assert!(
+        !marker.exists(),
+        "git ran the nested repository's filter or fsmonitor"
+    );
+    let e = res.unwrap_err();
+    assert!(e.to_string().contains("nested git"), "{e}");
+}
+
 #[tokio::test]
 async fn repository_hooks_do_not_run_when_the_parent_commits() {
     let (repo, parent) = repo("hooks");
