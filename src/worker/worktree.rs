@@ -65,7 +65,7 @@ const HARDEN: &[&str] = &[
     "protocol.file.allow=never",
 ];
 
-/// The most files the parent commits for one worker.
+/// The most entries (files, directories, links) the parent commits for one worker.
 pub const MAX_FILES: u64 = 20_000;
 /// The most bytes (apparent size, so a sparse file counts in full) the parent commits.
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -76,7 +76,7 @@ pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120)
 /// - a `.git` below `root` other than root's own: a nested repository carries a config the
 ///   worker wrote, and git would read it when it looks at that directory;
 /// - a directory or entry the parent cannot read: what it holds cannot be checked;
-/// - more than [`MAX_FILES`] files or [`MAX_BYTES`] bytes.
+/// - more than [`MAX_FILES`] entries or [`MAX_BYTES`] bytes.
 fn scan(root: &Path) -> Result<()> {
     scan_within(root, MAX_FILES, MAX_BYTES)
 }
@@ -95,28 +95,29 @@ fn scan_within(root: &Path, max_files: u64, max_bytes: u64) -> Result<()> {
             }
             let meta = std::fs::symlink_metadata(&path)
                 .with_context(|| format!("worker: cannot read {}", path.display()))?;
-            if meta.is_dir() {
-                if !own {
-                    stack.push(path);
-                }
+            if own {
                 continue;
             }
+            // Every entry counts, directories too, so a tree of empty directories is bounded.
             files += 1;
-            bytes = bytes.saturating_add(meta.len());
+            bytes = bytes.saturating_add(if meta.is_dir() { 0 } else { meta.len() });
             if files > max_files || bytes > max_bytes {
                 bail!(
-                    "worker: the worktree holds more than {max_files} files or {max_bytes} bytes"
+                    "worker: the worktree holds more than {max_files} entries or {max_bytes} bytes"
                 );
+            }
+            if meta.is_dir() {
+                stack.push(path);
             }
         }
     }
     Ok(())
 }
 
-/// The first line of `git diff --raw` output that stages a gitlink (new mode 160000).
-fn gitlink(raw: &str) -> Option<&str> {
-    raw.lines()
-        .find(|l| l.split_whitespace().nth(1) == Some("160000"))
+/// The first line of `git ls-files -s` output that is a gitlink (mode 160000). The index is
+/// read directly: `git diff` honours diff.ignoreSubmodules, which the hardening sets to all.
+fn gitlink(staged: &str) -> Option<&str> {
+    staged.lines().find(|l| l.starts_with("160000 "))
 }
 
 /// True for any name a case-insensitive file system, or HFS+ (which also drops some
@@ -226,8 +227,20 @@ impl Worktree {
         if !is_file || std::fs::read_to_string(&dotgit).ok().as_ref() != Some(&self.dotgit) {
             bail!("worker: the worktree's .git was changed; refusing to run git in it");
         }
-        if let Err(e) = scan(&self.path) {
-            bail!("{e:#}; refusing to run git in the worktree");
+        let root = self.path.clone();
+        let scanned = tokio::time::timeout(
+            GIT_TIMEOUT,
+            tokio::task::spawn_blocking(move || scan(&root)),
+        )
+        .await;
+        let why = match scanned {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+            Ok(Err(e)) => Some(format!("worker: the worktree scan failed: {e}")),
+            Err(_) => Some("worker: the worktree scan took too long".into()),
+        };
+        if let Some(why) = why {
+            bail!("{why}; refusing to run git in the worktree");
         }
         let dir = format!("--git-dir={}", self.admin.display());
         let tree = format!("--work-tree={}", self.path.display());
@@ -243,10 +256,8 @@ impl Worktree {
     pub async fn commit(&self, message: &str) -> Result<Committed> {
         self.wt_git(&["add", "-A"]).await?;
         // A gitlink (mode 160000) is a nested repository by another route; never commit one.
-        let staged_raw = self
-            .wt_git(&["diff", "--cached", "--raw", "--no-abbrev"])
-            .await?;
-        if let Some(line) = gitlink(&staged_raw) {
+        let index = self.wt_git(&["ls-files", "-s"]).await?;
+        if let Some(line) = gitlink(&index) {
             bail!("worker: refusing to commit a gitlink: {line}");
         }
         let staged = self.wt_git(&["diff", "--cached", "--name-only"]).await?;
