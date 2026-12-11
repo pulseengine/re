@@ -9,6 +9,7 @@ mod mention;
 mod queue;
 mod render;
 mod replay;
+mod resume;
 mod scroll;
 mod suggest;
 pub mod theme;
@@ -967,6 +968,9 @@ async fn main_keys(app: &mut App, k: KeyEvent, ctrl: bool) -> Result<Action> {
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n')
     );
     if is_enter {
+        if let Some(cmd) = resume::tidy(&app.input.text()) {
+            app.input.set_text(&cmd);
+        }
         if let Some(action) = slash_command(app) {
             return Ok(action);
         }
@@ -1165,7 +1169,10 @@ fn jump_prompt(app: &mut App, forward: bool) {
 fn slash_command(app: &mut App) -> Option<Action> {
     let text = app.input.text();
     let name = text.trim().strip_prefix('/')?;
-    if !complete::SLASH_COMMANDS.iter().any(|(n, _)| *n == name) || name == "clear" {
+    if !complete::SLASH_COMMANDS.iter().any(|(n, _)| *n == name)
+        || name == "clear"
+        || name == "continue"
+    {
         return None;
     }
     let mut note = None;
@@ -2062,6 +2069,14 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
         return true;
     }
 
+    if resume::is_continue(&text) && !crate::agent::unanswered(&app.history) {
+        app.status_msg = Some((
+            "nothing to continue: the last turn ended with an answer".into(),
+            MsgKind::Info,
+        ));
+        return false;
+    }
+
     // Resolve the model for this request (settings may have changed the server). A pinned
     // Copilot id must survive a dark local server: trust the configured name in that case.
     let server = ServerClient::new(&app.cfg.server.url, &app.cfg.server.api_token);
@@ -2099,9 +2114,15 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
     }
 
     app.prompt_history.push(&text);
+    let resuming = resume::is_continue(&text);
     // @path mentions: the model gets the files' contents; the transcript shows what was typed.
     let (model_text, attached) = mention::expand(&text, &app.root);
-    app.transcript.push(Block::User(text.clone()));
+    if resuming {
+        app.transcript
+            .push(Block::Note(NoteKind::Info, resume::CONTINUING.into()));
+    } else {
+        app.transcript.push(Block::User(text.clone()));
+    }
     if let Some(line) = mention::summary(&attached) {
         app.transcript.push(Block::Footer(line));
     }
@@ -2144,10 +2165,16 @@ async fn start_turn(app: &mut App, text: String, from_input: bool) -> bool {
 
     let tx_task = tx.clone(); // run_turn owns this; the outer tx sends Finished
     tokio::spawn(async move {
-        match agent
-            .run_turn(history, &model_text, &cfg_snapshot, tx_task, cancel2)
-            .await
-        {
+        let ran = if resuming {
+            agent
+                .continue_turn(history, &cfg_snapshot, tx_task, cancel2)
+                .await
+        } else {
+            agent
+                .run_turn(history, &model_text, &cfg_snapshot, tx_task, cancel2)
+                .await
+        };
+        match ran {
             Ok((hist, usage, timing)) => {
                 let _ = tx.send(AgentEvent::Finished {
                     usage,
@@ -2188,6 +2215,8 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         // Headless-only events: the TUI meters context and usage its own way, and never sets
         // a step limit.
         AgentEvent::Usage { .. } | AgentEvent::StepLimit(_) | AgentEvent::TokenLimit(_) => {}
+        // Mid-turn: save each finished tool round, so a turn that dies later loses none.
+        AgentEvent::Checkpoint(history) => persist_session(app, &history),
         AgentEvent::Quota(q) => {
             match q {
                 Some(q) => {
@@ -2286,6 +2315,10 @@ fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         } => {
             // Turn boundary: mirror the (always protocol-consistent) history to disk.
             persist_session(app, &history);
+            if crate::agent::unanswered(&history) && !app.cancel.load(Ordering::Relaxed) {
+                app.transcript
+                    .push(Block::Note(NoteKind::Info, resume::HINT.into()));
+            }
             app.history = history;
             // Final throughput so tok/s stays visible after the turn. Preferred source is
             // the agent's decode-only measurement (server usage tokens / streaming time —

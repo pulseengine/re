@@ -34,6 +34,10 @@ const INDEX_TTL: Duration = Duration::from_secs(10);
 /// new command must be added here *and* handled there.
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("clear", "clear the screen (conversation stays in context)"),
+    (
+        "continue",
+        "resume a turn that stopped before the model answered",
+    ),
     ("diff", "open the next file-edit diff (ctrl+d)"),
     ("help", "keys and commands (F1)"),
     ("history", "search your past prompts (ctrl+r)"),
@@ -932,7 +936,7 @@ mod tests {
     #[test]
     fn enter_accepts_a_highlighted_slash_command_without_moving() {
         let (mut c, _t) = comp_with(&[]);
-        let mut e = ed("/c");
+        let mut e = ed("/cl");
         c.refresh(&e, false);
         assert_eq!(values(&c), ["/clear"]);
         assert!(
