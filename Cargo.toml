@@ -7,6 +7,7 @@ license = "Apache-2.0"
 rust-version = "1.85"   # edition 2024; older toolchains get a clear error, not a cryptic one
 
 [dependencies]
+html5gum = "0.9.2"
 anyhow = "1.0.105"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
