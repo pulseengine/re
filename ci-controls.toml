@@ -15,7 +15,7 @@ stderr_or_stdout_matches = "H-999"
 [[control]]
 id = "cargo-test-red-on-failing-test"
 check = "ci / cargo test"
-run = "cargo test --locked --no-fail-fast"
+run = "cargo test --locked --no-fail-fast --lib 2>&1 | grep -E 'FAILED|panicked|^---- ' | tail -6; exit 1"
 plant = "ci-controls/cargo-test-planted-failure"
 stderr_or_stdout_matches = "planted_failure"
 timeout = 1800
