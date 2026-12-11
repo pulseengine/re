@@ -92,7 +92,7 @@ fn request(id: u64, model: &str) -> String {
     format!(
         "{}\n",
         serde_json::json!({"type": "request", "v": 1, "id": id,
-            "body": {"model": model, "n": 3, "messages": [{"role": "user", "content": "hi"}]}})
+            "body": {"model": model, "messages": [{"role": "user", "content": "hi"}]}})
     )
 }
 
@@ -138,7 +138,10 @@ async fn a_request_goes_upstream_with_the_token_and_the_real_model_and_its_answe
     let lower = req.to_ascii_lowercase();
     assert!(lower.contains("authorization: bearer tok-123"), "{req}");
     assert!(req.contains("\"model\":\"fixed-model\""), "{req}");
-    assert!(!req.contains("\"n\":"), "n is dropped: {req}");
+    assert!(
+        req.contains("\"max_tokens\":16384"),
+        "max_tokens is set: {req}"
+    );
 }
 
 #[tokio::test]
@@ -327,5 +330,76 @@ async fn fields_the_provider_does_not_accept_are_dropped_before_forwarding() {
     assert!(
         req.contains("\"stream_options\""),
         "an accepted field stays: {req}"
+    );
+}
+
+/// Serve one request with `body` (and nothing else) through a fresh host.
+async fn one(body: serde_json::Value) -> (Result<End, Violation>, Vec<String>) {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut host = Host::new(up(url, "", 5)).unwrap();
+    let line = format!(
+        "{}\n",
+        serde_json::json!({"type": "request", "v": 1, "id": 1, "body": body})
+    );
+    let mut r = BufReader::new(line.as_bytes());
+    let mut out = Vec::new();
+    let end = host.serve(&mut r, &mut out, GAP, None).await;
+    let seen = seen.lock().unwrap().clone();
+    (end, seen)
+}
+
+#[tokio::test]
+async fn only_the_fields_re_sends_are_forwarded() {
+    for field in [
+        "n",
+        "models",
+        "provider",
+        "plugins",
+        "web_search_options",
+        "user",
+        "metadata",
+        "store",
+        "max_completion_tokens",
+    ] {
+        let mut body = serde_json::json!({"model": WORKER_MODEL, "messages": []});
+        body[field] = serde_json::json!(1);
+        let (end, seen) = one(body).await;
+        assert!(
+            matches!(&end, Err(Violation(w)) if w.contains(field)),
+            "{field}: {end:?}"
+        );
+        assert!(seen.is_empty(), "{field} reached the provider");
+    }
+}
+
+#[tokio::test]
+async fn fields_of_the_wrong_shape_are_violations() {
+    for body in [
+        serde_json::json!({"model": WORKER_MODEL}),
+        serde_json::json!({"model": WORKER_MODEL, "messages": "hi"}),
+        serde_json::json!({"model": WORKER_MODEL, "messages": [], "max_tokens": -1}),
+        serde_json::json!({"model": WORKER_MODEL, "messages": [], "stream": "yes"}),
+        serde_json::json!({"model": WORKER_MODEL, "messages": [],
+            "stream_options": {"include_usage": true, "x": 1}}),
+    ] {
+        let (end, seen) = one(body.clone()).await;
+        assert!(end.is_err(), "{body}: {end:?}");
+        assert!(seen.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn max_tokens_is_capped() {
+    let (url, seen) = upstream(Duration::ZERO).await;
+    let mut s = start(up(url, "", 5), GAP, 1 << 20);
+    let body = serde_json::json!({"model": WORKER_MODEL, "messages": [], "max_tokens": 999_999});
+    let line = serde_json::json!({"type": "request", "v": 1, "id": 1, "body": body});
+    s.send(&format!("{line}\n")).await;
+    let _ = s.answer().await;
+    let _ = s.end().await;
+    let req = seen.lock().unwrap()[0].clone();
+    assert!(
+        req.contains(&format!("\"max_tokens\":{MAX_OUTPUT_TOKENS}")),
+        "{req}"
     );
 }
