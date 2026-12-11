@@ -476,3 +476,51 @@ async fn a_request_after_the_stop_is_a_violation() {
     );
     assert!(seen.lock().unwrap().is_empty());
 }
+
+/// Duplicate keys cannot smuggle a second value past the checks: in the envelope they are a
+/// violation, and in the body only the value that was checked is forwarded, since the parent
+/// sends its own serialization, never the worker's bytes.
+#[tokio::test]
+async fn duplicate_keys_are_refused_or_collapse_to_the_checked_value() {
+    let line = |s: &str| format!("{s}\n");
+    for (bytes, forwarded) in [
+        (
+            line(
+                r#"{"type":"request","v":1,"id":1,"id":2,"body":{"model":"relay","messages":[]}}"#,
+            ),
+            false,
+        ),
+        (
+            line(
+                r#"{"type":"request","v":1,"id":1,"body":{"model":"evil","model":"relay","messages":[]}}"#,
+            ),
+            true,
+        ),
+        (
+            line(
+                r#"{"type":"request","v":1,"id":1,"body":{"model":"relay","model":"evil","messages":[]}}"#,
+            ),
+            false,
+        ),
+    ] {
+        let (url, seen) = upstream(Duration::ZERO).await;
+        let mut host = Host::new(up(url, "", 5)).unwrap();
+        let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+        let mut r = BufReader::new(host_in);
+        let mut out = Vec::new();
+        to_host.write_all(bytes.as_bytes()).await.unwrap();
+        let end = host
+            .serve(&mut r, &mut out, Duration::from_millis(300), None)
+            .await;
+        drop(to_host);
+        let seen = seen.lock().unwrap().clone();
+        if forwarded {
+            assert_eq!(seen.len(), 1, "{bytes} {end:?}");
+            assert_eq!(seen[0].matches("\"model\"").count(), 1, "{}", seen[0]);
+            assert!(!seen[0].contains("evil"), "{}", seen[0]);
+        } else {
+            assert!(end.is_err(), "{bytes} {end:?}");
+            assert!(seen.is_empty(), "{bytes} {seen:?}");
+        }
+    }
+}
