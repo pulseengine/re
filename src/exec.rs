@@ -165,6 +165,7 @@ impl Setup {
             crate::exec_prompt::compose(&base_prompt, &root, &registry.openai_specs());
         let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
+        agent.set_max_tokens(args.max_tokens);
         Ok(Self {
             agent: Arc::new(agent),
             turn,
@@ -430,6 +431,10 @@ impl Tally {
             AgentEvent::StepLimit(max) => {
                 self.budget = Some("max_steps".into());
                 Some(json!({ "type": "budget", "reason": "max_steps", "limit": max }))
+            }
+            AgentEvent::TokenLimit(max) => {
+                self.budget = Some("max_tokens".into());
+                Some(json!({ "type": "budget", "reason": "max_tokens", "limit": max }))
             }
             AgentEvent::Note(kind, text) => {
                 let level = if kind == NoteKind::Error {

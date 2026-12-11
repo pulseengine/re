@@ -324,6 +324,44 @@ async fn the_token_limit_stops_the_turn() {
     );
 }
 
+/// The agent enforces the token budget itself, before each call. Nobody reads its events
+/// here, so a check that lived only in the event consumer would let call 2 through.
+#[tokio::test]
+async fn the_agent_sends_no_call_past_its_token_budget() {
+    let w = ws("agent-tokens");
+    let s = stub(vec![
+        tool_call("read", json!({"path":"a.txt"}), (40, 5)),
+        text("late", (5, 5)),
+    ])
+    .await;
+    let tools = Registry::confined(w.root.clone(), &["read".to_string()]);
+    let mut agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+    agent.set_max_tokens(Some(30));
+    let turn = TurnConfig {
+        model: "m".into(),
+        params: SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            max_tokens: None,
+        },
+        system_prompt: String::new(),
+        reasoning_effort: None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    agent
+        .run_turn(Vec::new(), "go", &turn, tx, cancel)
+        .await
+        .unwrap();
+    assert_eq!(s.requests().len(), 1, "call 2 was sent past the budget");
+    let mut limited = false;
+    while let Ok(ev) = rx.try_recv() {
+        limited |= matches!(ev, AgentEvent::TokenLimit(30));
+    }
+    assert!(limited, "the turn must end with TokenLimit");
+}
+
 #[tokio::test]
 async fn the_timeout_stops_a_hanging_server() {
     let w = ws("timeout");

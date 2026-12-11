@@ -107,6 +107,10 @@ pub enum AgentEvent {
     /// The turn was stopped before its next model call because it had used `max_steps`
     /// (see [`Agent::set_max_steps`]). The history is rolled back as on cancel.
     StepLimit(u32),
+    /// The turn was stopped before its next model call because its calls so far used more
+    /// than `max_tokens` prompt + completion tokens (see [`Agent::set_max_tokens`]). The
+    /// history is rolled back as on cancel.
+    TokenLimit(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +129,8 @@ pub struct Agent {
     tools: Arc<Registry>,
     /// Model calls allowed per turn; `None` = unlimited (the interactive default).
     max_steps: Option<u32>,
+    /// Prompt + completion tokens allowed per turn, summed over its calls; `None` = unlimited.
+    max_tokens: Option<u64>,
 }
 
 impl Agent {
@@ -133,6 +139,7 @@ impl Agent {
             llm: std::sync::Mutex::new(llm),
             tools,
             max_steps: None,
+            max_tokens: None,
         }
     }
 
@@ -140,6 +147,13 @@ impl Agent {
     /// [`AgentEvent::StepLimit`] instead of making call `max + 1`.
     pub fn set_max_steps(&mut self, max: Option<u32>) {
         self.max_steps = max;
+    }
+
+    /// Cap the tokens per turn (headless runs). Checked before each model call, in the
+    /// turn itself, so no call is sent once the budget is spent; the turn ends with
+    /// [`AgentEvent::TokenLimit`].
+    pub fn set_max_tokens(&mut self, max: Option<u64>) {
+        self.max_tokens = max;
     }
 
     /// Replace the client in place (e.g. after re-resolving the Copilot connection).
@@ -168,6 +182,7 @@ impl Agent {
         let mut gen_tokens: u64 = 0;
         let mut decode_ns: u128 = 0;
         let mut steps: u32 = 0;
+        let mut used: u64 = 0;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -178,6 +193,11 @@ impl Agent {
             if let Some(max) = self.max_steps.filter(|m| steps > *m) {
                 self.abort(&mut history, start_len);
                 let _ = tx.send(AgentEvent::StepLimit(max));
+                return Ok((history, last_usage, None));
+            }
+            if let Some(max) = self.max_tokens.filter(|m| used > *m) {
+                self.abort(&mut history, start_len);
+                let _ = tx.send(AgentEvent::TokenLimit(max));
                 return Ok((history, last_usage, None));
             }
 
@@ -282,6 +302,7 @@ impl Agent {
 
             last_usage = turn.usage.or(last_usage);
             if let Some((prompt, completion)) = turn.usage {
+                used += prompt + completion;
                 let _ = tx.send(AgentEvent::Usage { prompt, completion });
             }
 
