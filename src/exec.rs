@@ -86,6 +86,11 @@ pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i
             return outcome.exit_code;
         }
     };
+    tracing::info!(
+        model = %setup.turn.model,
+        tools = ?setup.allowed,
+        "re exec: start"
+    );
     out.emit(&json!({
         "type": "start",
         "model": setup.turn.model,
