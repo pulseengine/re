@@ -772,3 +772,86 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-11T12:00:00Z
+
+  # ---- web without curl (PR 7, 2026-12-11) ----
+
+  - id: REQ-WEB-001
+    type: requirement
+    title: Headless runs fetch only URLs from the task or a shown search result
+    status: draft
+    description: >
+      In re exec, web_fetch shall open a page only if its URL (parsed, without fragment)
+      appeared in the task prompt or in a search result shown to the model earlier in the
+      run, and shall refuse any other URL before connecting, telling the model why.
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: satisfies
+        target: SSC-009
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T18:00:00Z
+
+  - id: REQ-WEB-002
+    type: requirement
+    title: Queries pass a guard and every web request is recorded
+    status: draft
+    description: >
+      In re exec, a search query shall be refused when longer than 200 characters or when it
+      contains a key block, a local or home path, a known token prefix, a long random-looking
+      string or a JWT, read over token runs so punctuation cannot hide one; every query and
+      page fetch, sent or refused, shall appear in full in the final record's web log.
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: satisfies
+        target: SSC-009
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T18:00:00Z
+
+  - id: REQ-WEB-003
+    type: requirement
+    title: Page text is stripped of hidden content and framed as untrusted
+    status: draft
+    description: >
+      Page text shall reach the model without comments, head, template, raw-text, svg/math
+      and hidden elements, with tags read by a WHATWG tokenizer; in re exec it shall be framed
+      in markers with a fresh id per call, and the start record shall warn when web_fetch is
+      allowed together with write, edit or bash.
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: satisfies
+        target: SSC-001
+      - type: satisfies
+        target: SSC-009
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T18:00:00Z
+
+  - id: REQ-WEB-004
+    type: requirement
+    title: Page fetches reach only globally reachable addresses, proved
+    status: draft
+    description: >
+      web_fetch shall connect only to addresses outside the IANA special-purpose blocks (IPv4
+      and IPv6, with mapped, NAT64 and 6to4 forms judged by their IPv4 address), checked before
+      connecting and on every redirect hop, including when a proxy is configured; the check
+      shall be proved equal to the written block list for every address (Kani).
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: satisfies
+        target: SSC-004
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T18:00:00Z
