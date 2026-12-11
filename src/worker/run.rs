@@ -229,10 +229,12 @@ struct Group {
     child: Child,
     keeper: Child,
     pgid: u32,
+    /// The copy of the worker's stderr into its log.
+    log: tokio::task::JoinHandle<()>,
 }
 
 async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, ChildStdin))> {
-    let log = std::fs::File::create(at.dir.join("stderr.log"))?;
+    let log = tokio::fs::File::create(at.dir.join("stderr.log")).await?;
     let keeper = Command::new("/bin/sleep")
         .arg("86400")
         .env_clear()
@@ -255,11 +257,13 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, Chil
         .current_dir(&at.wt.path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(pgid as i32)
         .spawn()
         .context("worker: cannot start zwinger")?;
+    let err = child.stderr.take().context("worker: no stderr")?;
+    let log = tokio::spawn(keep_log(err, log, MAX_STDERR_LOG));
     let stdin = child.stdin.take().context("worker: no stdin")?;
     let out = child.stdout.take().context("worker: no stdout")?;
     Ok((
@@ -267,6 +271,7 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, Chil
             child,
             keeper,
             pgid,
+            log,
         },
         (out, stdin),
     ))
@@ -344,6 +349,8 @@ async fn watch(
     signal_group(g.pgid, libc::SIGKILL);
     let _ = g.keeper.start_kill();
     let _ = tokio::time::timeout(grace, g.keeper.wait()).await;
+    // The log is complete once every holder of the pipe is gone; a stray one gets the grace.
+    let _ = tokio::time::timeout(grace, g.log).await;
     o
 }
 
@@ -359,6 +366,21 @@ fn session_left(s: &std::process::ExitStatus) -> Option<String> {
         (None, None) => Some("zwinger ended without an exit code".into()),
         _ => None,
     }
+}
+
+/// The most of a worker's stderr kept in `stderr.log`; the rest is read and dropped, so a
+/// worker can neither fill the disk nor block on a full pipe.
+const MAX_STDERR_LOG: u64 = 1 << 20;
+
+/// Copy `from` into `log` up to `max` bytes, then drain it to its end.
+async fn keep_log<R: tokio::io::AsyncRead + Unpin>(
+    mut from: R,
+    mut log: tokio::fs::File,
+    max: u64,
+) {
+    use tokio::io::AsyncReadExt;
+    let _ = tokio::io::copy(&mut (&mut from).take(max), &mut log).await;
+    let _ = tokio::io::copy(&mut from, &mut tokio::io::sink()).await;
 }
 
 /// Signal the worker's whole process group (the keeper leads it). A group that is already

@@ -382,3 +382,27 @@ async fn a_busy_worker_is_stopped_at_its_time_limit() {
         "{el:?}"
     );
 }
+
+#[tokio::test]
+async fn a_log_keeps_at_most_its_cap_and_drains_the_rest() {
+    let dir = std::env::temp_dir().join(format!("re-log-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stderr.log");
+    let log = tokio::fs::File::create(&path).await.unwrap();
+    let (mut w, r) = tokio::io::duplex(64);
+    let copy = tokio::spawn(keep_log(r, log, 100));
+    use tokio::io::AsyncWriteExt;
+    // Far more than the pipe holds: the writer finishes only if the rest is drained.
+    let writer = async {
+        for _ in 0..100 {
+            w.write_all(&[b'e'; 1000]).await.unwrap();
+        }
+        drop(w);
+    };
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("the writer blocked: the log stopped reading at its cap");
+    copy.await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
