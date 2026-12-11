@@ -387,6 +387,20 @@ fn url_rules() {
         assert!(check_url(lan, true).is_err(), "{lan} with --require-https");
     }
     assert!(check_url("http://localhost.evil.com", true).is_err());
+    // The host is what the HTTP client connects to, not the text before the first ':'.
+    for sneaky in [
+        "http://127.0.0.1:1@evil.com/",
+        "http://localhost@evil.com",
+        "http://[::1]@evil.com",
+    ] {
+        assert!(check_url(sneaky, true).is_err(), "{sneaky}");
+    }
+    // Credentials in the URL are refused outright: the token belongs in $RE_API_TOKEN.
+    assert!(check_url("https://user:pw@api.example.com", false).is_err());
+    assert!(
+        check_url("http://127.0.0.2:8080", true).is_ok(),
+        "all of 127/8 is loopback"
+    );
     assert!(check_url("ftp://x", false).is_err());
 }
 
