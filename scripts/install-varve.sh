@@ -44,7 +44,14 @@ trap 'rm -rf "$W"' EXIT
 "$VARVE_INSTALL_DIR/varve" --version
 # Installing the varve binary is not installing the layer.
 "$VARVE_INSTALL_DIR/varve" install
+# A runner may carry its own copies of layer tools (warte, zwinger) on PATH.
+# The layer's shims go first, so a bare tool name runs the pinned binary and
+# `varve verify` finds no shadowing (REQ-SHADOW-001).
+"$VARVE_INSTALL_DIR/varve" shim install
+export PATH="$VARVE_ROOT/shims:$VARVE_INSTALL_DIR:$PATH"
 "$VARVE_INSTALL_DIR/varve" verify
 if [ -n "${GITHUB_PATH:-}" ]; then
+  # GITHUB_PATH prepends in order, so the line written last comes first.
   echo "$VARVE_INSTALL_DIR" >> "$GITHUB_PATH"
+  echo "$VARVE_ROOT/shims" >> "$GITHUB_PATH"
 fi
