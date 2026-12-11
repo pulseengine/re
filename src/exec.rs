@@ -378,7 +378,7 @@ async fn drive<W: Write>(
         s.prompt.clone(),
         cancel.clone(),
     );
-    let mut handle =
+    let handle =
         tokio::spawn(async move { agent.run_turn(Vec::new(), &prompt, &turn, tx, c2).await });
 
     let mut tally = Tally::new(s.allowed.clone(), s.max_tokens, s.turn.model.clone());

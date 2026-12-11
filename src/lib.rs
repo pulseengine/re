@@ -16,6 +16,7 @@ pub mod provider;
 pub mod session;
 pub mod tools;
 pub mod tui;
+pub mod worker;
 
 /// Lock a mutex, recovering from poisoning instead of panicking. `re` treats poisoned
 /// locks as "the data was mid-update but is still usable" — every guarded structure
