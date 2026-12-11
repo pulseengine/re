@@ -235,6 +235,15 @@ pub struct EventSource {
 }
 
 impl EventSource {
+    fn from_body(body: Body) -> Self {
+        Self {
+            body,
+            buf: String::new(),
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
+
     /// Next parsed event, or `None` when the stream ended (`[DONE]`, EOF, or cancel).
     pub async fn next_event(&mut self, cancel: &AtomicBool) -> Result<Option<ChunkEvent>> {
         let mut last_data = Instant::now();
@@ -314,6 +323,9 @@ pub struct LlmClient {
     /// picker). When set and the requested model id is in `models`, the request goes to
     /// this base with Copilot identity headers instead of the local server.
     copilot_backend: Option<CopilotBackend>,
+    /// When set, requests go to the parent over the model channel instead of HTTP
+    /// (`re exec --model-channel stdio`, see `crate::channel`).
+    channel: Option<std::sync::Arc<crate::channel::StdioChannel>>,
 }
 
 /// Copilot endpoint details kept alongside a local-server client so one LlmClient can serve
@@ -366,7 +378,14 @@ impl LlmClient {
             minimal_params: false,
             caps: crate::provider::Caps::default(),
             copilot_backend: None,
+            channel: None,
         }
+    }
+
+    /// Send every request over the model channel instead of HTTP.
+    pub fn with_channel(mut self, channel: std::sync::Arc<crate::channel::StdioChannel>) -> Self {
+        self.channel = Some(channel);
+        self
     }
 
     /// Chat path under the base URL (default `/v1/chat/completions`).
@@ -461,6 +480,30 @@ impl LlmClient {
             body["tools"] = Value::Array(tools.to_vec());
         }
 
+        if let Some(ch) = &self.channel {
+            let (status, text) = ch.call(&body).await?;
+            if !(200..300).contains(&status) {
+                return Err(anyhow!(
+                    "chat request failed: HTTP {status}: {}",
+                    snippet(&text)
+                ));
+            }
+            return Ok(EventSource::from_body(
+                futures_util::stream::iter([Ok(bytes::Bytes::from(text))]).boxed(),
+            ));
+        }
+        self.send_http(base, path, token, minimal, &body).await
+    }
+
+    /// POST `body` to the chat endpoint and open its event stream.
+    async fn send_http(
+        &self,
+        base: &str,
+        path: &str,
+        token: Option<&str>,
+        minimal: bool,
+        body: &Value,
+    ) -> Result<EventSource> {
         let mut req = self.http.post(format!("{}{}", base, path));
         if minimal {
             // Copilot identity headers on routed requests.
@@ -475,7 +518,7 @@ impl LlmClient {
         if let Some(t) = token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
         }
-        let resp = req.json(&body).send().await.with_context(|| {
+        let resp = req.json(body).send().await.with_context(|| {
             format!(
                 "cannot reach server at {} (is llmster running? try `re probe`)",
                 base
@@ -492,12 +535,7 @@ impl LlmClient {
             ));
         }
 
-        Ok(EventSource {
-            body: resp.bytes_stream().boxed(),
-            buf: String::new(),
-            pending: VecDeque::new(),
-            done: false,
-        })
+        Ok(EventSource::from_body(resp.bytes_stream().boxed()))
     }
 }
 

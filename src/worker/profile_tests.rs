@@ -5,27 +5,28 @@ fn spec<'a>(wt: &'a Path, git: &'a Path) -> ProfileSpec<'a> {
         worktree: wt,
         git_dir: git,
         reads: vec![PathBuf::from("/opt/re/bin/re")],
-        relay_port: 18555,
     }
 }
 
 #[test]
-fn the_worktree_is_the_only_write_grant_and_the_relay_the_only_network() {
+fn the_worktree_is_the_only_write_grant_and_there_is_no_network() {
     let text = render(&spec(Path::new("/w/wt1"), Path::new("/w/main/.git"))).unwrap();
     assert!(
         text.contains("write: [\"/w/wt1\", \"/dev/null\"]\n"),
         "{text}"
     );
-    assert!(
-        text.contains("\"/private/etc\", \"/opt/re/bin/re\"]"),
-        "{text}"
-    );
+    assert!(text.contains("read: [\"/opt/re/bin/re\"]\n"), "{text}");
     assert!(
         text.contains("\"~/Library/Keychains\", \"/w/main/.git\"]"),
         "{text}"
     );
+    assert!(text.ends_with("network:\n  mode: none\n"), "{text}");
     assert!(
-        text.contains("  mode: none\n  allow_loopback_ports: [18555]\n"),
+        !text.contains("allow"),
+        "no network grant of any kind: {text}"
+    );
+    assert!(
+        text.contains("read_if_present: [\"/usr\", \"/bin\", \"/sbin\", \"/lib\""),
         "{text}"
     );
     assert!(

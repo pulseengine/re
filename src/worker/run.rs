@@ -1,11 +1,13 @@
 //! Run one confined worker to the end and report what it left.
 //!
-//! The parent starts a relay, adds a worktree, writes and checks a zwinger profile, and
-//! starts `zwinger run PROFILE -- re exec ...` with a cleaned environment. The worker's
-//! only token is the relay's secret; its only writable place is its worktree. Each JSON
-//! line it prints counts as progress. After `no_progress` with no line, the parent sends
-//! SIGTERM (re exec then writes its final record with budget "stopped"); after `grace`
-//! more, it kills the process. Whatever happened, the parent commits the worktree,
+//! The parent adds a worktree, writes and checks a zwinger profile, and starts
+//! `zwinger run PROFILE -- re exec --model-channel stdio ...` with a cleaned environment. The
+//! worker holds no token and has no network; its only writable place is its worktree. It
+//! reaches the model through the parent over its stdin and stdout ([`super::host`]), and a
+//! break of that protocol gets it killed. Each message counts as progress; time spent waiting
+//! on the provider does not count against it. After `no_progress` with no message, the parent
+//! sends SIGTERM (re exec then sends its final record with budget "stopped"); after `grace`
+//! more, it kills the process group. Whatever happened, the parent commits the worktree,
 //! removes it, and returns a [`Report`] naming the branch and the status.
 
 use std::path::{Path, PathBuf};
@@ -15,12 +17,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdout, Command};
-use tokio::time::{Instant, timeout_at};
+use tokio::io::BufReader;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::Instant;
 
+use super::host::{End, Host, Upstream, Violation, WORKER_MODEL};
 use super::profile::{self, ProfileSpec};
-use super::relay::{self, Upstream};
 use super::worktree::{self, Worktree};
 
 /// What one worker is asked to do, and with what limits.
@@ -72,9 +74,12 @@ pub struct Report {
     pub exit_code: Option<i32>,
     /// Why the parent stopped the worker, if it did.
     pub stopped: Option<String>,
-    /// Model requests the relay forwarded and refused.
+    /// Model requests the parent forwarded, and protocol violations it refused.
     pub forwarded: u64,
     pub refused: u64,
+    /// The worktree, left as it is when a process of the session may still run in it (zwinger
+    /// exit 75, or zwinger ended by a signal): the parent ran no git on it.
+    pub left_worktree: Option<PathBuf>,
 }
 
 /// Map re exec's final record (or its absence) to a status.
@@ -87,11 +92,10 @@ pub fn status_of(last: Option<&Value>) -> Status {
 }
 
 /// Environment the worker gets: nothing inherited but a fixed PATH and the locale.
-pub fn worker_env(home: &Path, secret: &str) -> Vec<(String, String)> {
+pub fn worker_env(home: &Path) -> Vec<(String, String)> {
     let mut env = vec![
         ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
         ("HOME".into(), home.display().to_string()),
-        ("RE_API_TOKEN".into(), secret.to_string()),
     ];
     if let Ok(lang) = std::env::var("LANG") {
         env.push(("LANG".into(), lang));
@@ -101,40 +105,38 @@ pub fn worker_env(home: &Path, secret: &str) -> Vec<(String, String)> {
 
 /// Run the worker described by `spec` to the end.
 pub async fn run(spec: &Spec) -> Result<Report> {
-    let relay = relay::start(spec.upstream.clone()).await?;
+    let mut host = Host::new(spec.upstream.clone())?;
     let wt = Worktree::create(&spec.repo, &spec.workers_dir, &spec.name, &spec.base).await?;
     let dir = spec.workers_dir.join(format!("{}.d", spec.name));
     std::fs::create_dir(&dir).context("worker: cannot create its directory")?;
     let dir = dir.canonicalize()?;
-    let outcome = match prepare(spec, &wt, &dir, relay.port).await {
+    let outcome = match prepare(spec, &wt, &dir).await {
         Ok(profile) => {
             let at = Place {
                 wt: &wt,
                 dir: &dir,
                 profile: &profile,
-                port: relay.port,
-                secret: relay.secret(),
             };
-            supervise(spec, &at).await
+            supervise(spec, &at, &mut host).await
         }
         Err(e) => Outcome::failed(e.to_string()),
     };
     let mut report = finish(spec, &wt, outcome).await?;
-    report.forwarded = relay.forwarded();
-    report.refused = relay.refused();
+    report.forwarded = host.forwarded;
+    report.refused = host.refused;
     Ok(report)
 }
 
-/// Write the config and the profile; zwinger must confirm the worktree is writable.
-async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path, port: u16) -> Result<PathBuf> {
+/// Write the config, the prompt and the profile; zwinger must confirm the worktree is writable.
+async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
     std::fs::write(dir.join("config.toml"), "")?;
+    std::fs::write(dir.join("prompt.txt"), &spec.prompt)?;
     let reads = vec![spec.re_bin.canonicalize()?, dir.to_path_buf()];
     let git_dir = worktree::git_dir(&wt.repo).await?;
     let text = profile::render(&ProfileSpec {
         worktree: &wt.path,
         git_dir: &git_dir,
         reads,
-        relay_port: port,
     })?;
     let path = profile::write(dir, &text)?;
     let want = [format!("write:{}", wt.path.display())];
@@ -145,32 +147,32 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path, port: u16) -> Result<Pa
 }
 
 /// What the supervised process produced.
+#[derive(Default)]
 struct Outcome {
     last: Option<Value>,
     exit_code: Option<i32>,
     stopped: Option<String>,
     error: Option<String>,
+    /// Why git must not touch the worktree: a process of the session may still run in it.
+    untrusted: Option<String>,
 }
 
 impl Outcome {
     fn failed(error: String) -> Self {
         Self {
-            last: None,
-            exit_code: None,
-            stopped: None,
             error: Some(error),
+            ..Self::default()
         }
     }
 }
 
-fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path, port: u16) -> Vec<String> {
-    let mut a: Vec<String> = vec![
-        "--config".into(),
-        dir.join("config.toml").display().to_string(),
-    ];
-    a.extend(["exec".into(), "--file".into(), "-".into()]);
-    a.extend(["--server-url".into(), format!("http://127.0.0.1:{port}")]);
-    a.extend(["--model".into(), "relay".into()]);
+fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path) -> Vec<String> {
+    let file = |n: &str| dir.join(n).display().to_string();
+    let mut a: Vec<String> = vec!["--config".into(), file("config.toml"), "exec".into()];
+    a.extend(["--model-channel".into(), "stdio".into()]);
+    a.extend(["--file".into(), file("prompt.txt")]);
+    a.extend(["--events".into(), file("events.jsonl")]);
+    a.extend(["--model".into(), WORKER_MODEL.into()]);
     a.extend(["--root".into(), wt.path.display().to_string()]);
     a.extend(["--max-steps".into(), spec.max_steps.to_string()]);
     a.extend(["--timeout".into(), spec.timeout.as_secs().to_string()]);
@@ -183,18 +185,16 @@ fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path, port: u16) -> Vec<String> {
     a
 }
 
-/// Where the worker runs: its worktree, its directory, its profile, and the relay it may reach.
+/// Where the worker runs: its worktree, its directory and its profile.
 struct Place<'a> {
     wt: &'a Worktree,
     dir: &'a Path,
     profile: &'a Path,
-    port: u16,
-    secret: &'a str,
 }
 
-async fn supervise(spec: &Spec, at: &Place<'_>) -> Outcome {
+async fn supervise(spec: &Spec, at: &Place<'_>, host: &mut Host) -> Outcome {
     match spawn(spec, at).await {
-        Ok((group, out)) => watch(group, out, spec.no_progress, spec.grace).await,
+        Ok((group, io)) => watch(group, io, host, spec.no_progress, spec.grace).await,
         Err(e) => Outcome::failed(e.to_string()),
     }
 }
@@ -207,7 +207,7 @@ struct Group {
     pgid: u32,
 }
 
-async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, ChildStdout)> {
+async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, ChildStdin))> {
     let log = std::fs::File::create(at.dir.join("stderr.log"))?;
     let keeper = Command::new("/bin/sleep")
         .arg("86400")
@@ -225,9 +225,9 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, ChildStdout)> {
         .arg(at.profile)
         .arg("--")
         .arg(&spec.re_bin)
-        .args(exec_args(spec, at.wt, at.dir, at.port))
+        .args(exec_args(spec, at.wt, at.dir))
         .env_clear()
-        .envs(worker_env(at.dir, at.secret))
+        .envs(worker_env(at.dir))
         .current_dir(&at.wt.path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -236,9 +236,7 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, ChildStdout)> {
         .process_group(pgid as i32)
         .spawn()
         .context("worker: cannot start zwinger")?;
-    let mut stdin = child.stdin.take().context("worker: no stdin")?;
-    stdin.write_all(spec.prompt.as_bytes()).await?;
-    drop(stdin);
+    let stdin = child.stdin.take().context("worker: no stdin")?;
     let out = child.stdout.take().context("worker: no stdout")?;
     Ok((
         Group {
@@ -246,30 +244,55 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, ChildStdout)> {
             keeper,
             pgid,
         },
-        out,
+        (out, stdin),
     ))
 }
 
-/// Read JSON lines until the process ends. Silence for `no_progress` sends SIGTERM;
-/// `grace` after that, the process is killed.
-async fn watch(mut g: Group, out: ChildStdout, no_progress: Duration, grace: Duration) -> Outcome {
-    let mut lines = BufReader::new(out).lines();
-    let mut o = Outcome {
-        last: None,
-        exit_code: None,
-        stopped: None,
-        error: None,
-    };
-    if !read_until(&mut lines, &mut o.last, None, no_progress).await {
+/// Serve the worker until it ends. Silence for `no_progress` sends SIGTERM, and `grace` after
+/// that the group is killed. A protocol violation kills it at once.
+async fn watch(
+    mut g: Group,
+    io: (ChildStdout, ChildStdin),
+    host: &mut Host,
+    no_progress: Duration,
+    grace: Duration,
+) -> Outcome {
+    let (out, mut input) = io;
+    let mut reader = BufReader::new(out);
+    let mut o = Outcome::default();
+    let mut end = host.serve(&mut reader, &mut input, no_progress, None).await;
+    if end == Ok(End::Silent) {
         o.stopped = Some(format!("no progress for {} s", no_progress.as_secs()));
         signal_group(g.pgid, "-TERM");
-        let deadline = Instant::now() + grace;
-        if !read_until(&mut lines, &mut o.last, Some(deadline), grace).await {
+        let deadline = Some(Instant::now() + grace);
+        end = host.serve(&mut reader, &mut input, grace, deadline).await;
+        if end == Ok(End::Silent) {
             signal_group(g.pgid, "-KILL");
             o.error = Some("killed after the stop grace period".into());
         }
     }
-    o.exit_code = g.child.wait().await.ok().and_then(|s| s.code());
+    match end {
+        Ok(End::Final(record)) => o.last = Some(record),
+        Err(Violation(why)) => {
+            signal_group(g.pgid, "-KILL");
+            o.error = Some(format!("killed for breaking the model channel: {why}"));
+        }
+        Ok(_) => {}
+    }
+    drop(input);
+    // A worker that lingers after its final record gets the grace period, then the kill.
+    let status = match tokio::time::timeout(grace, g.child.wait()).await {
+        Ok(s) => s,
+        Err(_) => {
+            signal_group(g.pgid, "-KILL");
+            g.child.wait().await
+        }
+    };
+    o.untrusted = match &status {
+        Ok(s) => session_left(s),
+        Err(e) => Some(format!("the parent could not wait for zwinger: {e}")),
+    };
+    o.exit_code = status.ok().and_then(|s| s.code());
     // Anything the worker left in its group goes too, before the parent commits. The keeper
     // is still unreaped, so the group id is still this group's.
     signal_group(g.pgid, "-KILL");
@@ -277,28 +300,17 @@ async fn watch(mut g: Group, out: ChildStdout, no_progress: Duration, grace: Dur
     o
 }
 
-/// Read lines, keeping the last `final` record. True at end of output; false when a gap
-/// of `gap` passes with no line, or `deadline` passes.
-async fn read_until(
-    lines: &mut Lines<BufReader<ChildStdout>>,
-    last: &mut Option<Value>,
-    deadline: Option<Instant>,
-    gap: Duration,
-) -> bool {
-    loop {
-        let by = deadline.map_or(Instant::now() + gap, |d| d.min(Instant::now() + gap));
-        match timeout_at(by, lines.next_line()).await {
-            Err(_) => return false,
-            Ok(Ok(Some(line))) => {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if v["type"] == "final" {
-                    *last = Some(v);
-                }
-            }
-            Ok(_) => return true,
+/// zwinger exits 75 when it could not end every process of the session. If it exits 75, or
+/// itself ends by a signal, a process may still be writing in the worktree, so it is untrusted.
+fn session_left(s: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    match (s.code(), s.signal()) {
+        (Some(75), _) => {
+            Some("zwinger could not end every process of the session (exit 75)".into())
         }
+        (None, Some(sig)) => Some(format!("zwinger ended by signal {sig}")),
+        (None, None) => Some("zwinger ended without an exit code".into()),
+        _ => None,
     }
 }
 
@@ -311,6 +323,9 @@ fn signal_group(pid: u32, sig: &str) {
 
 /// Commit what the worker left, remove its worktree, and build the report.
 async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
+    if let Some(why) = &o.untrusted {
+        return Ok(left_as_is(spec, wt, &o, why));
+    }
     // No final record means Failed, whatever error the parent recorded.
     let status = status_of(o.last.as_ref());
     let first = spec.prompt.lines().next().unwrap_or("").chars().take(72);
@@ -340,7 +355,34 @@ async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
         stopped: o.stopped,
         forwarded: 0,
         refused: 0,
+        left_worktree: None,
     })
+}
+
+/// The report when git must not touch the worktree: Failed, no branch, the worktree named.
+fn left_as_is(spec: &Spec, wt: &Worktree, o: &Outcome, why: &str) -> Report {
+    let error = match &o.error {
+        Some(e) => format!("{e}; worktree left without git: {why}"),
+        None => format!("worktree left without git: {why}"),
+    };
+    Report {
+        name: spec.name.clone(),
+        status: Status::Failed,
+        branch: None,
+        commit: None,
+        stat: String::new(),
+        answer: o
+            .last
+            .as_ref()
+            .and_then(|v| v["answer"].as_str())
+            .map(String::from),
+        error: Some(error),
+        exit_code: o.exit_code,
+        stopped: o.stopped.clone(),
+        forwarded: 0,
+        refused: 0,
+        left_worktree: Some(wt.path.clone()),
+    }
 }
 
 #[cfg(test)]

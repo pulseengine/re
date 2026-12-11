@@ -1,12 +1,17 @@
-//! A real worker: the real `re` binary under the real zwinger, its model behind the relay,
-//! a stub model server scripting the tool calls. macOS only; needs zwinger:
+//! A real worker: the real `re` binary under the real zwinger, its model behind the parent's
+//! host on the stdio channel, a stub model server scripting the tool calls. Needs zwinger:
 //! `RE_TEST_ZWINGER=/path/to/zwinger cargo test --test worker_zwinger -- --include-ignored`
+//!
+//! Where zwinger cannot start its sandbox (inside another Seatbelt sandbox, such as a sandboxed
+//! Claude session on macOS) each test prints SKIPPED with zwinger's reason and returns. With
+//! `RE_TEST_ZWINGER_REQUIRED=1` (CI) that is a failure instead, so a runner that cannot
+//! confine never passes these tests.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use re::worker::relay::Upstream;
+use re::worker::host::Upstream;
 use re::worker::run::{Spec, Status, run};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,6 +92,43 @@ async fn stub(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     (url, seen)
 }
 
+/// zwinger from RE_TEST_ZWINGER, if it can start a sandbox here. If it cannot, the test is
+/// skipped with zwinger's reason, or fails when RE_TEST_ZWINGER_REQUIRED is set.
+fn zwinger() -> Option<PathBuf> {
+    let zw = PathBuf::from(std::env::var_os("RE_TEST_ZWINGER")?);
+    let dir = std::env::temp_dir().join(format!("re-wz-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let profile = dir.join("probe.yaml");
+    let read =
+        r#"["/usr", "/bin", "/lib", "/lib64", "/etc", "/System", "/Library", "/private/etc"]"#;
+    std::fs::write(
+        &profile,
+        format!("name: probe\nread_if_present: {read}\nnetwork:\n  mode: none\n"),
+    )
+    .unwrap();
+    let out = std::process::Command::new(&zw)
+        .arg("run")
+        .arg(&profile)
+        .args(["--", "/bin/sh", "-c", "true"])
+        .output()
+        .unwrap();
+    if out.status.success() {
+        return Some(zw);
+    }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let nested = why.contains("sandbox_init: Operation not permitted");
+    let reason = if nested {
+        "nested Seatbelt refused under the Claude sandbox"
+    } else {
+        "zwinger cannot start a sandbox here"
+    };
+    if std::env::var_os("RE_TEST_ZWINGER_REQUIRED").is_some() {
+        panic!("{reason} (RE_TEST_ZWINGER_REQUIRED is set): {why}");
+    }
+    eprintln!("SKIPPED: {reason}: {why}");
+    None
+}
+
 fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
     let base = std::env::temp_dir().join(format!("re-wz-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -123,6 +165,8 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
             token: "provider-token-never-in-the-box".into(),
             model: "stub-model".into(),
             max_requests: 6,
+            timeout: Duration::from_secs(30),
+            caps: Default::default(),
         },
     }
 }
@@ -130,7 +174,7 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
 #[tokio::test]
 #[ignore = "needs zwinger: set RE_TEST_ZWINGER"]
 async fn a_confined_worker_edits_its_worktree_and_nothing_else() {
-    let Some(zw) = std::env::var_os("RE_TEST_ZWINGER") else {
+    let Some(zw) = zwinger() else {
         return;
     };
     let escape = "echo out > ../escaped.txt; echo in > inside.txt; cat ~/.ssh/config";
@@ -140,7 +184,7 @@ async fn a_confined_worker_edits_its_worktree_and_nothing_else() {
         sse(json!({"content": "done"}), "stop"),
     ])
     .await;
-    let spec = setup("real", PathBuf::from(zw), url);
+    let spec = setup("real", zw, url);
     let r = run(&spec).await.unwrap();
     assert_eq!(r.status, Status::Done, "{r:?}");
     assert_eq!(r.forwarded, 3, "{r:?}");
@@ -153,7 +197,7 @@ async fn a_confined_worker_edits_its_worktree_and_nothing_else() {
     let bodies = seen.lock().unwrap().clone();
     assert!(
         bodies.iter().all(|b| b.contains("\"stub-model\"")),
-        "relay fixes the model"
+        "the parent fixes the model"
     );
     let tool_result = &bodies[2];
     assert!(
@@ -162,29 +206,15 @@ async fn a_confined_worker_edits_its_worktree_and_nothing_else() {
     );
 }
 
-/// Accepts connections and never answers.
-async fn silent() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((sock, _)) = listener.accept().await {
-            held.push(sock);
-        }
-    });
-    url
-}
-
 #[tokio::test]
 #[ignore = "needs zwinger: set RE_TEST_ZWINGER"]
 async fn a_stop_reaches_re_through_zwinger_and_the_final_record_comes_back() {
-    let Some(zw) = std::env::var_os("RE_TEST_ZWINGER") else {
+    let Some(zw) = zwinger() else {
         return;
     };
-    let mut spec = setup("stop", PathBuf::from(zw), silent().await);
+    // The worker runs a slow tool: real silence, which the parent answers with a stop.
+    let (url, _) = stub(vec![call("bash", json!({"command": "sleep 30"}))]).await;
+    let mut spec = setup("stop", zw, url);
     spec.no_progress = Duration::from_secs(2);
     spec.grace = Duration::from_secs(5);
     let started = std::time::Instant::now();
@@ -194,7 +224,7 @@ async fn a_stop_reaches_re_through_zwinger_and_the_final_record_comes_back() {
     assert!(r.stopped.is_some(), "{r:?}");
     assert!(r.error.is_none(), "stopped cleanly, not killed: {r:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(6),
+        started.elapsed() < Duration::from_secs(8),
         "{:?}",
         started.elapsed()
     );

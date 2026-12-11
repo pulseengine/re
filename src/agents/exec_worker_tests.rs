@@ -126,14 +126,22 @@ mod child {
         assert!(out.text.starts_with("worker: "), "{}", out.text);
     }
 
-    /// Gone, or a zombie waiting to be reaped: either way it no longer runs.
+    /// The stand-in no longer runs. It is this test process's own child (`exec sleep` keeps
+    /// the pid), so waitpid answers for it: 0 while it runs, its pid once it has exited (and
+    /// is now reaped). If tokio reaped it first, waitpid fails and kill(pid, 0) says ESRCH.
+    /// No /bin/ps: it is setuid, and sandboxes refuse it.
     fn stopped(pid: &str) -> bool {
-        let ps = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&ps.stdout);
-        stat.trim().is_empty() || stat.trim().starts_with('Z')
+        let pid: libc::pid_t = pid.parse().unwrap();
+        let mut status = 0;
+        // SAFETY: waitpid and kill take plain integers and a valid pointer to a local.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => false,
+            p if p == pid => true,
+            _ => {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,24 +2,25 @@
 //!
 //! One profile per worker. It grants write on the worker's own worktree and nothing else
 //! besides `/dev/null` and zwinger's per-session temp directory; read on the system, the `re`
-//! binary, the repository's `.git` and the worker's directory (config, prompt); and network
-//! only to the relay's loopback port. Credentials directories are denied outright. Paths are
-//! written as JSON strings, which YAML 1.2 reads as double-quoted scalars, so no path can add a
-//! key or a grant.
-//!
-//! macOS only for now: on Linux zwinger refuses `allow_loopback_ports` (Landlock filters ports,
-//! not addresses), so a Linux worker needs the relay on a UNIX socket instead.
+//! binary and the worker's directory (config, prompt); and no network at all: the worker
+//! reaches the model over its stdin and stdout (`crate::channel`). The repository's `.git` and
+//! credentials directories are denied outright. Paths are written as JSON strings, which YAML
+//! 1.2 reads as double-quoted scalars, so no path can add a key or a grant.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// System directories a dynamically linked `re` needs to start.
+/// System directories a dynamically linked `re` needs to start, on macOS and Linux. Each is
+/// granted when it exists (`read_if_present`), so one list serves both.
 const SYSTEM_READ: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
     "/System",
     "/Library",
     "/private/etc",
@@ -37,13 +38,12 @@ pub struct ProfileSpec<'a> {
     pub git_dir: &'a Path,
     /// Further read grants: the `re` binary and the worker's directory.
     pub reads: Vec<PathBuf>,
-    /// The relay's loopback port: the worker's only network.
-    pub relay_port: u16,
 }
 
 /// The profile text for `spec`.
 pub fn render(spec: &ProfileSpec) -> Result<String> {
-    let mut read: Vec<String> = SYSTEM_READ.iter().map(|s| quote_str(s)).collect();
+    let system: Vec<String> = SYSTEM_READ.iter().map(|s| quote_str(s)).collect();
+    let mut read = Vec::new();
     for p in &spec.reads {
         read.push(quote(p)?);
     }
@@ -51,15 +51,16 @@ pub fn render(spec: &ProfileSpec) -> Result<String> {
     deny.push(quote(spec.git_dir)?);
     Ok(format!(
         "name: re-worker\n\
+         read_if_present: [{}]\n\
          read: [{}]\n\
          session_tmp: true\n\
          write: [{}, \"/dev/null\"]\n\
          deny_read: [{}]\n\
-         network:\n  mode: none\n  allow_loopback_ports: [{}]\n",
+         network:\n  mode: none\n",
+        system.join(", "),
         read.join(", "),
         quote(spec.worktree)?,
         deny.join(", "),
-        spec.relay_port
     ))
 }
 

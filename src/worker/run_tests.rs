@@ -28,32 +28,45 @@ shift 3
 exec "$@"
 "#;
 
-/// A fake `re`: the prompt on stdin picks the behaviour.
+/// A fake `re` that speaks the model channel: the prompt in `--file` picks the behaviour.
 const FAKE_RE: &str = r#"
-p=$(cat)
+while [ $# -gt 0 ]; do [ "$1" = --file ] && pf="$2"; shift; done
+p=$(cat "$pf")
+fin() { printf '{"type":"final","v":1,"record":%s}\n' "$1"; }
 case "$p" in
 linger*)
   m=${p#linger }
   (sleep 1; touch "$m") </dev/null >/dev/null 2>&1 &
-  echo '{"type":"final","status":"answered","exit_code":0,"answer":"bye"}'
+  fin '{"status":"answered","exit_code":0,"answer":"bye"}'
   exit 0 ;;
 env*)
   env > env.txt
-  echo '{"type":"final","status":"answered","exit_code":0,"answer":"env"}'
+  fin '{"status":"answered","exit_code":0,"answer":"env"}'
   exit 0 ;;
 answer*)
-  echo '{"type":"start"}'
   echo edited > out.txt
-  echo '{"type":"final","status":"answered","exit_code":0,"answer":"did it"}'
+  fin '{"status":"answered","exit_code":0,"answer":"did it"}'
   exit 0 ;;
-stall*)
-  trap 'echo "{\"type\":\"final\",\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
+ask*)
+  printf '{"type":"request","v":1,"id":1,"body":{"model":"relay","messages":[]}}\n'
+  read -r resp
+  printf '%s\n' "$resp" > resp.txt
+  fin '{"status":"answered","exit_code":0,"answer":"asked"}'
+  exit 0 ;;
+chatter*)
   echo '{"type":"start"}'
+  echo chatter > chatter.txt
+  sleep 30 ;;
+stall*)
+  trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
   echo half > half.txt
   while :; do sleep 1; done ;;
+leak75*)
+  echo leaked > leaked.txt
+  fin '{"status":"answered","exit_code":0,"answer":"looks fine"}'
+  exit 75 ;;
 deaf*)
   trap '' TERM
-  echo '{"type":"start"}'
   while :; do sleep 1; done ;;
 *)
   echo "boom" >&2
@@ -102,6 +115,8 @@ fn setup(tag: &str, prompt: &str) -> Spec {
             token: String::new(),
             model: "m".into(),
             max_requests: 3,
+            timeout: Duration::from_secs(10),
+            caps: Default::default(),
         },
     }
 }
@@ -158,6 +173,17 @@ async fn a_worker_that_ignores_the_stop_is_killed_after_the_grace() {
     assert_eq!(r.status, Status::Failed, "{r:?}");
     assert!(r.error.as_deref().unwrap().contains("killed"), "{r:?}");
     assert_eq!(r.branch, None, "nothing written, no branch");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("zwinger ended by signal 9"),
+        "{r:?}"
+    );
+    assert!(
+        r.left_worktree.as_ref().is_some_and(|p| p.is_dir()),
+        "{r:?}"
+    );
     let el = started.elapsed();
     assert!(
         el >= Duration::from_millis(1300) && el < Duration::from_secs(5),
@@ -187,14 +213,11 @@ fn the_final_record_decides_the_status() {
 }
 
 #[test]
-fn the_worker_environment_holds_no_parent_secret() {
-    let env = worker_env(Path::new("/w/x.d"), "relay-secret");
-    let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-    for k in &keys {
-        assert!(["PATH", "HOME", "RE_API_TOKEN", "LANG"].contains(k), "{k}");
+fn the_worker_environment_holds_no_token_at_all() {
+    let env = worker_env(Path::new("/w/x.d"));
+    for (k, _) in &env {
+        assert!(["PATH", "HOME", "LANG"].contains(&k.as_str()), "{k}");
     }
-    let token = env.iter().find(|(k, _)| k == "RE_API_TOKEN").unwrap();
-    assert_eq!(token.1, "relay-secret");
 }
 
 #[tokio::test]
@@ -207,11 +230,10 @@ async fn the_spawned_worker_sees_only_the_clean_environment() {
         !env.contains("CARGO"),
         "cargo's variables leaked into the worker: {env}"
     );
-    let token = env
-        .lines()
-        .find_map(|l| l.strip_prefix("RE_API_TOKEN="))
-        .unwrap();
-    assert_eq!(token.len(), 32, "the relay secret, not a provider token");
+    assert!(
+        !env.contains("TOKEN") && !env.contains("KEY"),
+        "no token of any kind reaches the worker: {env}"
+    );
     assert!(env.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), "{env}");
 }
 
@@ -245,10 +267,11 @@ async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
     let config = dir.join("config.toml");
     for want in [
         format!(
-            "--config {} exec --file - --server-url http://127.0.0.1:",
-            config.display()
+            "--config {} exec --model-channel stdio --file {} --events {} --model relay --root ",
+            config.display(),
+            dir.join("prompt.txt").display(),
+            dir.join("events.jsonl").display()
         ),
-        " --model relay --root ".into(),
         " --max-steps 5 --timeout 60 --max-tokens 500 --tools read,write".into(),
     ] {
         assert!(rest.contains(&want), "{want:?} not in {rest:?}");
@@ -259,4 +282,66 @@ async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
     run(&spec).await.unwrap();
     let argv = std::fs::read_to_string(spec.workers_dir.join("argv2.d/argv.txt")).unwrap();
     assert!(!argv.contains("--tools"), "{argv}");
+}
+
+#[tokio::test]
+async fn a_worker_asks_the_model_through_the_parent_and_gets_its_answer_on_stdin() {
+    let spec = setup("ask", "ask the model");
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    assert_eq!((r.forwarded, r.refused), (1, 0));
+    let resp = sh(&spec.repo, &["show", "re-worker/ask:resp.txt"]);
+    // The setup's upstream is unreachable, so the parent answers with its generic 502.
+    assert!(
+        resp.contains("\"type\":\"response\"") && resp.contains("\"status\":502"),
+        "{resp}"
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_writes_anything_but_the_protocol_is_killed() {
+    let spec = setup("chatter", "chatter away");
+    let started = std::time::Instant::now();
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.as_deref().unwrap();
+    assert!(e.contains("breaking the model channel"), "{e}");
+    assert_eq!(r.refused, 1);
+    // Killed, so the worktree is untrusted: no commit, no branch, left in place.
+    assert_eq!(r.branch, None);
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(
+        left.join("chatter.txt").is_file(),
+        "left as it is: {left:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "killed at once, not after its sleep"
+    );
+}
+
+#[tokio::test]
+async fn after_zwinger_exit_75_the_parent_runs_no_git_on_the_worktree() {
+    let spec = setup("leak", "leak75");
+    let r = run(&spec).await.unwrap();
+    assert_eq!(
+        r.status,
+        Status::Failed,
+        "even with an answered final record: {r:?}"
+    );
+    assert_eq!(r.exit_code, Some(75));
+    assert_eq!((r.branch.as_deref(), r.commit.as_deref()), (None, None));
+    assert!(r.error.as_deref().unwrap().contains("exit 75"), "{r:?}");
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(
+        left.join("leaked.txt").is_file(),
+        "not committed, not removed: {left:?}"
+    );
+    // The branch exists since the worktree was added; it must still be at the base.
+    let tip = sh(&spec.repo, &["rev-parse", "re-worker/leak"]);
+    assert_eq!(
+        tip,
+        sh(&spec.repo, &["rev-parse", "main"]),
+        "nothing committed"
+    );
 }

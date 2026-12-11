@@ -50,7 +50,13 @@ enum Command {
     },
     /// Run one agent turn without the TUI: prompt in, JSON lines out (see `re exec --help`).
     /// Exit 0 answered, 1 error, 2 bad arguments, 3 budget stop, 4 tool refused
-    Exec(re::exec::ExecArgs),
+    Exec(Box<re::exec::ExecArgs>),
+    /// Run one confined worker from a YAML task file and print its report
+    /// as JSON. Exit 0 done, 1 failed, 2 bad task or config, 3 incomplete
+    Worker {
+        /// The task file (YAML)
+        task: std::path::PathBuf,
+    },
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
     McpServe(re::mcp_serve::McpServeArgs),
@@ -83,10 +89,10 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    // exec and mcp-serve: stdout is the protocol, logs go to stderr
+    // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
     init_logging(matches!(
         cli.command,
-        Some(Command::Exec(_) | Command::McpServe(_))
+        Some(Command::Exec(_) | Command::Worker { .. } | Command::McpServe(_))
     ));
 
     if let Err(e) = run(cli).await {
@@ -101,7 +107,11 @@ async fn run(cli: Cli) -> Result<()> {
         None => tui::run_app(cli.config, new_session).await,
         Some(Command::Probe) => probe(cli.config).await,
         Some(Command::Exec(args)) => {
-            let code = re::exec::run(args, cli.config, std::io::stdout().lock()).await;
+            let code = re::exec::run_cli(*args, cli.config).await;
+            std::process::exit(code);
+        }
+        Some(Command::Worker { task }) => {
+            let code = re::worker::cli::run_cli(&task, cli.config).await;
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,

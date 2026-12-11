@@ -156,6 +156,8 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         max_steps: 20,
         max_tokens: None,
         timeout: 10,
+        model_channel: None,
+        events: None,
     }
 }
 
