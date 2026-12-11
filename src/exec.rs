@@ -152,7 +152,7 @@ impl Setup {
                 .with_context(|| format!("system prompt {}", p.display()))?,
             None => cfg.system.prompt.clone(),
         };
-        let turn = TurnConfig {
+        let mut turn = TurnConfig {
             model,
             params: SamplingParams {
                 temperature: cfg.model.temperature,
@@ -165,9 +165,12 @@ impl Setup {
                 .reasoning_effort
                 .as_deref()
                 .and_then(ReasoningEffort::parse),
-            system_prompt: crate::project_notes::system_prompt(&base_prompt, &root, ""),
+            system_prompt: String::new(),
         };
         let registry = Registry::confined(root.clone(), &allowed);
+        // Generated from the registry, so the prompt names exactly the tools that exist.
+        turn.system_prompt =
+            crate::exec_prompt::compose(&base_prompt, &root, &registry.openai_specs());
         let mut agent = Agent::new(LlmClient::new(&url, &token), Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         Ok(Self {
