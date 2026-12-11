@@ -88,3 +88,36 @@ fn invisible_characters_written_as_entities_are_removed_too() {
     let text = html_to_text("<p>a&#8203;b&#x200B;c&shy;d</p>");
     assert!(!text.chars().any(is_invisible), "{text:?}");
 }
+
+/// Adversarial pages: each shape made an O(n²) scan. 400 KB each; a linear scan takes
+/// milliseconds even in a debug build, a quadratic one tens of seconds.
+fn adversarial_pages() -> Vec<(&'static str, String)> {
+    let n = 400_000;
+    vec![
+        ("tags without '>'", "<a".repeat(n / 2)),
+        ("nested hidden opens, closes at the end", {
+            let k = n / 20;
+            format!(
+                "<div hidden>{}{}",
+                "<div>".repeat(k),
+                "</div>".repeat(k + 1)
+            )
+        }),
+        ("script opens without a close", "<script".repeat(n / 7)),
+        ("hidden opens without a close", "<p hidden>x".repeat(n / 11)),
+    ]
+}
+
+#[test]
+fn adversarial_pages_are_stripped_in_linear_time() {
+    for (shape, html) in adversarial_pages() {
+        let t = std::time::Instant::now();
+        let _ = html_to_text(&html);
+        let took = t.elapsed();
+        eprintln!("{shape}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "{shape}: {took:?}"
+        );
+    }
+}

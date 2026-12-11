@@ -207,3 +207,22 @@ async fn only_http_urls_without_credentials_are_fetched() {
         assert_eq!(fetch_page(url).await.err().unwrap(), want, "{url}");
     }
 }
+
+#[tokio::test]
+async fn a_name_is_checked_before_connecting_so_a_proxy_cannot_skip_the_check() {
+    // With a proxy the client never asks CheckedResolver; the check before connecting must
+    // still refuse. Called directly, as the proxy path would see it.
+    let e = check_target("http://localhost:1/", is_public_ip)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        e.contains("refusing to fetch localhost: resolves to non-public address"),
+        "{e}"
+    );
+    assert!(
+        check_target("http://localhost:1/", any_address)
+            .await
+            .is_ok()
+    );
+}

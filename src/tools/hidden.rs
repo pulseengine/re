@@ -54,7 +54,10 @@ fn open_tag(lower: &str, i: usize) -> Option<(&str, usize)> {
     if len == 0 {
         return None;
     }
-    let end = i + lower[i..].find('>')? + 1;
+    // The tag ends before the next '<'; searching further would rescan the page from every
+    // '<' (quadratic on a page of `<a<a<a…`).
+    let stop = rest.find('<').unwrap_or(rest.len());
+    let end = i + 1 + rest[..stop].find('>')? + 1;
     Some((&rest[..len], end))
 }
 
@@ -62,21 +65,26 @@ fn open_tag(lower: &str, i: usize) -> Option<(&str, usize)> {
 /// elements of the same name. An element that never closes hides the rest of the page.
 fn skip_element(lower: &str, from: usize, name: &str) -> usize {
     let (open, close) = (format!("<{name}"), format!("</{name}"));
+    // Both positions are found once and searched again only after `i` passes them, so the
+    // scan stays linear however deeply the element nests.
     let mut depth = 1;
     let mut i = from;
+    let mut next_open = find_tag(lower, i, &open);
+    let mut next_close = lower[i..].find(&close).map(|n| i + n);
     while depth > 0 {
-        let next_open = find_tag(lower, i, &open);
-        let Some(c) = lower[i..].find(&close).map(|n| i + n) else {
+        let Some(c) = next_close else {
             return lower.len();
         };
         match next_open.filter(|o| *o < c) {
             Some(o) => {
                 depth += 1;
                 i = o + open.len();
+                next_open = find_tag(lower, i, &open);
             }
             None => {
                 depth -= 1;
                 i = lower[c..].find('>').map_or(lower.len(), |g| c + g + 1);
+                next_close = lower[i..].find(&close).map(|n| i + n);
             }
         }
     }

@@ -40,22 +40,27 @@ impl reqwest::dns::Resolve for CheckedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let (rule, host) = (self.rule, name.as_str().to_string());
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| format!("cannot resolve {host}: {e}"))?
-                .collect();
-            if addrs.is_empty() {
-                return Err(format!("cannot resolve {host}").into());
-            }
-            if let Some(bad) = addrs.iter().find(|a| !rule(&a.ip())) {
-                let msg = format!(
-                    "refusing to fetch {host}: resolves to non-public address {}",
-                    bad.ip()
-                );
-                return Err(msg.into());
-            }
+            let addrs = checked_addrs(&host, rule).await?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
+    }
+}
+
+/// Resolve `host`; every address must pass `rule`.
+async fn checked_addrs(host: &str, rule: AddressRule) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("cannot resolve {host}"));
+    }
+    match addrs.iter().find(|a| !rule(&a.ip())) {
+        Some(bad) => Err(format!(
+            "refusing to fetch {host}: resolves to non-public address {}",
+            bad.ip()
+        )),
+        None => Ok(addrs),
     }
 }
 
@@ -156,7 +161,7 @@ pub(super) async fn fetch_page(start: &str) -> Result<Response, String> {
 pub(super) async fn fetch_page_checked(start: &str, rule: AddressRule) -> Result<Response, String> {
     let mut url = start.to_string();
     for _ in 0..=MAX_HOPS {
-        check_target(&url, rule)?;
+        check_target(&url, rule).await?;
         let (resp, location) = get_once(&url, Some(rule)).await?;
         if let Some(loc) = location.filter(|_| (300..400).contains(&resp.status)) {
             url = redirect_target(&url, &loc)?;
@@ -170,9 +175,12 @@ pub(super) async fn fetch_page_checked(start: &str, rule: AddressRule) -> Result
     Err(format!("too many redirects (max {MAX_HOPS})"))
 }
 
-/// What can be judged before connecting, on the URL as reqwest parses it: the scheme, no
-/// credentials, and an IP-literal host (which no resolver sees) against the rule.
-fn check_target(url: &str, rule: AddressRule) -> Result<(), String> {
+/// Checked before connecting, on the URL as reqwest parses it: the scheme, no credentials,
+/// and the host against the rule: an IP literal directly (no resolver sees it), a name by
+/// resolving it here. The name check matters when a proxy is configured (`HTTPS_PROXY`, as
+/// zwinger's egress proxy is): the proxy resolves the name and `CheckedResolver` never runs.
+/// Without a proxy the resolver checks the connection's own resolution as well.
+async fn check_target(url: &str, rule: AddressRule) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http:// and https:// URLs are supported".into());
@@ -184,7 +192,8 @@ fn check_target(url: &str, rule: AddressRule) -> Result<(), String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     match bare.parse::<IpAddr>() {
         Ok(ip) if !rule(&ip) => Err(format!("refusing to fetch {host}: non-public address {ip}")),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(_) => checked_addrs(bare, rule).await.map(|_| ()),
     }
 }
 

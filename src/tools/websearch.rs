@@ -322,13 +322,11 @@ pub(super) fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut i = 0;
     let b = html.as_bytes();
+    let mut no_close = [false; SKIPPED_BLOCKS.len()];
     while i < b.len() {
         if b[i] == b'<' {
             let rest = &lower[i..];
-            let skip_to = ["script", "style", "noscript", "svg"].iter().find_map(|t| {
-                rest.strip_prefix('<').filter(|r| r.starts_with(t)).and_then(|_| rest.find(&format!("</{t}")))
-            });
-            if let Some(e) = skip_to {
+            if let Some(e) = skip_block(rest, &mut no_close) {
                 i += e;
             }
             let Some(close) = html[i..].find('>') else { break };
@@ -360,6 +358,25 @@ pub(super) fn html_to_text(html: &str) -> String {
         Some(t) if !t.is_empty() => format!("Title: {t}\n\n{body}"),
         _ => body,
     }
+}
+
+/// Blocks whose content is never page text.
+const SKIPPED_BLOCKS: [&str; 4] = ["script", "style", "noscript", "svg"];
+
+/// At a `<`: if a skipped block starts here, the offset of its closing tag. A block with no
+/// closing tag is remembered in `no_close`, so a page of `<script<script…` is not searched to
+/// its end again from every tag (quadratic).
+fn skip_block(rest: &str, no_close: &mut [bool; SKIPPED_BLOCKS.len()]) -> Option<usize> {
+    let (k, t) = SKIPPED_BLOCKS
+        .iter()
+        .enumerate()
+        .find(|(_, t)| rest[1..].starts_with(**t))?;
+    if no_close[k] {
+        return None;
+    }
+    let found = rest.find(&format!("</{t}"));
+    no_close[k] = found.is_none();
+    found
 }
 
 /// Collapse runs of whitespace (newlines/indentation from the HTML source).
