@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 mod confine;
 pub mod engines;
+mod seen;
 #[cfg(any(test, kani))]
 mod address_spec;
 mod hidden;
@@ -90,6 +91,8 @@ pub struct Registry {
     confined: bool,
     /// Search engines for `web_fetch` queries (`[web]`; default Bing, then DuckDuckGo).
     web: engines::WebConfig,
+    /// Headless runs: the only URLs `web_fetch` may open (`seen.rs`); `None` = any.
+    seen: Option<seen::SeenUrls>,
 }
 
 impl Registry {
@@ -111,6 +114,7 @@ impl Registry {
             subagents: None,
             confined: false,
             web: engines::WebConfig::default(),
+            seen: None,
         }
     }
 
@@ -137,6 +141,12 @@ impl Registry {
     }
 
     /// Attach the LSP manager (called once from startup after config is loaded).
+    /// From now on `web_fetch` opens only URLs written in `text` (the task prompt) or shown
+    /// in a search result since (`seen.rs`).
+    pub fn restrict_fetches_to_urls_in(&mut self, text: &str) {
+        self.seen = Some(seen::SeenUrls::from_text(text));
+    }
+
     /// Search engines for `web_fetch` queries, from `[web]` in the config.
     pub fn set_web(&mut self, web: engines::WebConfig) {
         self.web = web;
@@ -426,6 +436,15 @@ impl Registry {
             if args.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
                 return ToolOutcome::err("give exactly one of `url` or `query`, not both");
             }
+            if let Some(seen) = &self.seen {
+                if !seen.allows(url) {
+                    return ToolOutcome::err(format!(
+                        "not fetched: {} did not appear in the task or in a search result in this run; \
+                         only those URLs can be fetched",
+                        first_line_capped(url.trim(), 200)
+                    ));
+                }
+            }
             return self.fetch_page(url.trim()).await;
         }
         let query = match arg_str(args, "query") {
@@ -517,6 +536,9 @@ impl Registry {
         let mut out = String::new();
         for (i, r) in results.iter().take(shown).enumerate() {
             out.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
+            if let Some(seen) = &self.seen {
+                seen.add(&r.url);
+            }
             if !r.snippet.is_empty() {
                 let s: String = r.snippet.chars().take(WEB_SNIPPET_CAP_CHARS).collect();
                 out.push_str(&format!("   {s}\n"));

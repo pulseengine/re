@@ -157,6 +157,7 @@ impl Setup {
         let mut registry = Registry::confined(root.clone(), &allowed);
         cfg.web.validate().map_err(anyhow::Error::msg)?;
         registry.set_web(cfg.web.clone());
+        registry.restrict_fetches_to_urls_in(&prompt);
         let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         Ok(Self {
