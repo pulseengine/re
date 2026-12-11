@@ -49,7 +49,11 @@ pub struct ExecArgs {
     /// Workspace root the tools are confined to (default: the current directory)
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Model id (default: [model] name from the config)
+    /// Named provider from the config (a `[[provider]]` entry): URL, model, token variable
+    /// and capability flags
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Model id (default: the provider's model, else [model] name from the config)
     #[arg(long)]
     pub model: Option<String>,
     /// Server base URL (default: [server] url from the config). Token: $RE_API_TOKEN or the config
@@ -129,20 +133,8 @@ impl Setup {
     fn build(args: &ExecArgs, config: Option<&Path>) -> Result<Self> {
         let cfg = load_config(config)?;
         let prompt = read_prompt(args)?;
-        let url = args
-            .server_url
-            .clone()
-            .unwrap_or_else(|| cfg.server.url.clone());
-        check_url(&url, args.require_https)?;
-        let token = std::env::var("RE_API_TOKEN").unwrap_or_else(|_| cfg.server.api_token.clone());
-        let model = [
-            args.model.clone().unwrap_or_default(),
-            cfg.model.name.clone(),
-        ]
-        .into_iter()
-        .find(|m| !m.is_empty())
-        .context("no model: pass --model or set [model] name in the config")?;
         let allowed = check_tools(&args.tools)?;
+        let (client, model) = endpoint(args, &cfg, !allowed.is_empty())?;
         let root = args.root.clone().map_or_else(std::env::current_dir, Ok)?;
         let root = root
             .canonicalize()
@@ -171,7 +163,7 @@ impl Setup {
         // Generated from the registry, so the prompt names exactly the tools that exist.
         turn.system_prompt =
             crate::exec_prompt::compose(&base_prompt, &root, &registry.openai_specs());
-        let mut agent = Agent::new(LlmClient::new(&url, &token), Arc::new(registry));
+        let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         Ok(Self {
             agent: Arc::new(agent),
@@ -183,6 +175,51 @@ impl Setup {
             timeout: Duration::from_secs(args.timeout),
         })
     }
+}
+
+/// The client and model for this run: a named `--provider`, or `[server]` and `[model]` from
+/// the config. `--server-url` and `--model` override either.
+fn endpoint(
+    args: &ExecArgs,
+    cfg: &crate::config::Config,
+    wants_tools: bool,
+) -> Result<(LlmClient, String)> {
+    crate::provider::validate(&cfg.providers)?;
+    let (url, default_model, provider) = match &args.provider {
+        Some(name) => {
+            let p = crate::provider::find(&cfg.providers, name)?;
+            if wants_tools && !p.tools {
+                bail!("provider {name} does not support tools; drop --tools");
+            }
+            let url = args.server_url.clone().unwrap_or_else(|| p.url.clone());
+            (url, p.model.clone(), Some(p))
+        }
+        None => {
+            let url = args
+                .server_url
+                .clone()
+                .unwrap_or_else(|| cfg.server.url.clone());
+            (url, String::new(), None)
+        }
+    };
+    check_url(&url, args.require_https)?;
+    let client = match provider {
+        Some(p) => p.client(Some(&url))?,
+        None => {
+            let token =
+                std::env::var("RE_API_TOKEN").unwrap_or_else(|_| cfg.server.api_token.clone());
+            LlmClient::new(&url, &token)
+        }
+    };
+    let model = [
+        args.model.clone().unwrap_or_default(),
+        default_model,
+        cfg.model.name.clone(),
+    ]
+    .into_iter()
+    .find(|m| !m.is_empty())
+    .context("no model: pass --model, or set it in the provider or [model] name")?;
+    Ok((client, model))
 }
 
 /// The named config must exist; the default location is optional (a confined process may
