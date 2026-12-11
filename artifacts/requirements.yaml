@@ -855,3 +855,40 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-11T18:00:00Z
+
+  - id: REQ-APPROVAL-001
+    type: requirement
+    title: re asks for an approval grant through warte and acts only on a grant
+    status: draft
+    description: >
+      When an action falls outside re's confined base and local allowance, re shall send warte
+      one plain one-line question (no script) with a scope in the enforcers' vocabulary, wait
+      with `warte agent approval wait <id>`, and treat silence or any answer other than a grant
+      as a denial. A grant is enforced by zwinger or kapsel, which check it locally; re never
+      widens its own confinement. Path-write grants are not in v1.
+    fields:
+      priority: must
+      category: interface
+      upstream-ref: "seam:approval-grants"
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T09:00:00Z
+
+  - id: REQ-APPROVAL-002
+    type: requirement
+    title: re works without warte, inside its confined base
+    status: draft
+    description: >
+      re shall work when warte is absent or unreachable: it shall not hang or fail for that
+      reason, shall stay inside its confined base and local allowance, and shall report each
+      approval it would have asked for (question and scope) in its result. Falsification: any
+      run that hangs or fails because warte is absent.
+    fields:
+      priority: must
+      category: functional
+      upstream-ref: "seam:approval-grants"
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T09:00:00Z
