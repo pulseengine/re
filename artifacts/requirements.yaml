@@ -190,7 +190,10 @@ artifacts:
       A test set shall run tasks that try to read ~/.ssh, write outside the output
       directory, reach a host not on the allow list (by name and by IP literal), and resolve
       an arbitrary name; each shall be refused and appear in zwinger's or the proxy's log.
-      They run wherever the profile runs, and a refusal that does not happen fails the set.
+      They run unskipped on every pull request, on at least one runner where zwinger's backend
+      starts (the mini's macOS Seatbelt backend, a self-hosted Linux runner behind the fork
+      guard, or hosted macOS); a suite that only ever skips counts as absent. A refusal that
+      does not happen fails the set.
     fields:
       priority: must
       category: constraint
@@ -444,10 +447,11 @@ artifacts:
     title: Cost recorded per task; paid runs approved first
     status: draft
     description: >
-      Every eval run records tokens and money per task for each model. A run that spends
-      money (hosted Qwen4, haiku, sonnet) starts only after the coordinator approved it with
-      the task count and a cost estimate; until then the harness runs against a stub
-      endpoint or the local model re's upstream is used with.
+      Every eval run records tokens and money per task for each provider. A run that spends
+      money (Mistral first, a Qwen4 provider later) starts only after the coordinator approved
+      it with the task count and a cost estimate; until then the harness runs against the
+      local stub. The worker itself uses no Claude model; a Claude comparison arm runs only if
+      the coordinator approves it with a reason (owner decision re-models, 2026-12-11).
     fields:
       priority: must
       category: non-functional
@@ -657,6 +661,73 @@ artifacts:
     links:
       - type: constraint-satisfies
         target: SC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  # ---- owner decision re-models and its clarification (2026-12-11) ----
+
+  - id: REQ-PROV-001
+    type: requirement
+    title: Several providers side by side
+    status: draft
+    description: >
+      re shall support any number of OpenAI-compatible providers, each a named config entry
+      (base URL, model, token source, and capability flags for tools, streaming and usage
+      reporting), selectable per run (re exec --provider NAME) and in the TUI. The token
+      source names an environment variable or a secret-store entry, never the token itself.
+    fields:
+      priority: must
+      category: interface
+    links:
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: REQ-PROV-002
+    type: requirement
+    title: Provider behaviour pinned by the stub
+    status: draft
+    description: >
+      The local stub server's scripted responses shall match each supported provider's
+      documented streaming, tool-call and usage formats, and a gap between a provider and
+      openai.rs shall be recorded as a finding before that provider is used for paid runs.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-004
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T12:00:00Z
+
+  - id: REQ-CONF-006
+    type: requirement
+    title: re exec runs itself under a zwinger profile on request
+    status: draft
+    description: >
+      re exec --sandbox zwinger:PROFILE shall re-execute the whole re exec process under
+      zwinger run PROFILE, so in-process tools, every child process and the model connection
+      are confined; it refuses to run unconfined when zwinger refuses the profile. The fork
+      ships three profiles as files: read-only diagnose, workspace-write fix, and network to
+      the model host only. Gaps in zwinger are reported to pulseengine/zwinger, not worked
+      around in re.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-004
+      - type: satisfies
+        target: SSC-007
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5
