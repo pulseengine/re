@@ -521,3 +521,52 @@ async fn denied_paths_are_proven_refused_before_the_worker_starts() {
         "the worker started"
     );
 }
+
+/// `--check` proves the deny probes, starts no worker, asks no provider and leaves nothing
+/// behind: a real run of the same task follows and completes.
+#[tokio::test]
+async fn the_check_proves_the_probes_and_leaves_nothing_behind() {
+    let mut spec = setup("pre", "answer please");
+    let lock = spec.workers_dir.parent().unwrap().join("pre-lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    spec.secrets = vec![lock.clone()];
+    let p = crate::worker::preflight::check(&spec).await.unwrap();
+    assert!(p.ok, "{p:?}");
+    let lock = lock.display().to_string();
+    for access in ["read", "write"] {
+        assert!(
+            p.answers
+                .iter()
+                .any(|r| r.access == access && r.path == lock && !r.allowed),
+            "{access} {lock} not refused: {p:?}"
+        );
+    }
+    assert!(p.answers.iter().any(|r| r.access == "write" && r.allowed));
+    let dir = spec.workers_dir.join("pre.d");
+    assert!(!dir.exists(), "the worker's directory is left");
+    assert!(
+        !spec.workers_dir.join("pre").exists(),
+        "the worktree is left"
+    );
+    let branches = sh(&spec.repo, &["branch", "--list", "re-worker/pre"]);
+    assert!(branches.trim().is_empty(), "the branch is left: {branches}");
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "a run after the check: {r:?}");
+}
+
+/// A deny path zwinger would allow: the check says so and nothing starts.
+#[tokio::test]
+async fn the_check_reports_a_path_zwinger_would_allow() {
+    let mut spec = setup("preleak", "answer please");
+    let leaky = spec.workers_dir.parent().unwrap().join("leaky-pre");
+    std::fs::create_dir_all(&leaky).unwrap();
+    spec.secrets = vec![leaky];
+    let p = crate::worker::preflight::check(&spec).await.unwrap();
+    assert!(!p.ok, "{p:?}");
+    let e = p.error.unwrap();
+    assert!(
+        e.contains("does not deny") && e.contains("leaky-pre"),
+        "{e}"
+    );
+    assert!(!spec.workers_dir.join("preleak.d").exists());
+}

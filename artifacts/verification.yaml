@@ -337,3 +337,20 @@ artifacts:
     links:
       - type: verifies
         target: REQ-TLS-001
+
+  - id: VER-WORKER-017
+    type: verification
+    title: The check proves the probes, starts nothing and leaves nothing behind
+    status: draft
+    description: >
+      With a denied directory, the check reports ok with read and write on it refused and a
+      write grant allowed; the worker's directory, the worktree and the branch are gone, and a
+      run of the same task then completes. With a path the (fake) zwinger allows, the check is
+      not ok and names the path.
+    fields:
+      method: automated-test
+      test-name: the_check_proves_the_probes_and_leaves_nothing_behind, the_check_reports_a_path_zwinger_would_allow
+      test-location: src/worker/run_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-017

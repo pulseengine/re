@@ -242,6 +242,23 @@ fn meter_for(
     Ok(Some(Meter::new(price, cap)?))
 }
 
+/// `--check`: the pre-start record on stdout; 0 when the worker could start.
+async fn preflight(spec: &Spec) -> i32 {
+    match super::preflight::check(spec).await {
+        Ok(p) => {
+            println!(
+                "{}",
+                serde_json::to_string(&p).expect("a record serializes")
+            );
+            if p.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("re worker --check: {e:#}");
+            1
+        }
+    }
+}
+
 /// The exit code for a report's status.
 pub fn exit_code(status: Status) -> i32 {
     match status {
@@ -251,8 +268,9 @@ pub fn exit_code(status: Status) -> i32 {
     }
 }
 
-/// `re worker TASK`: the report on stdout, the exit code back.
-pub async fn run_cli(task_path: &Path, config: Option<PathBuf>) -> i32 {
+/// `re worker TASK`: the report on stdout, the exit code back. With `check`, only the checks
+/// before start: their record on stdout, exit 0 when the worker could start, 1 when not.
+pub async fn run_cli(task_path: &Path, config: Option<PathBuf>, check: bool) -> i32 {
     let prepared = (|| -> Result<Spec> {
         let task = load(task_path)?;
         let config = crate::exec::load_config(config.as_deref())?;
@@ -267,6 +285,9 @@ pub async fn run_cli(task_path: &Path, config: Option<PathBuf>) -> i32 {
             return 2;
         }
     };
+    if check {
+        return preflight(&spec).await;
+    }
     match run(&spec).await {
         Ok(report) => {
             println!(

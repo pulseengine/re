@@ -117,11 +117,11 @@ pub async fn run(spec: &Spec) -> Result<Report> {
     std::fs::create_dir(&dir).context("worker: cannot create its directory")?;
     let dir = dir.canonicalize()?;
     let outcome = match prepare(spec, &wt, &dir).await {
-        Ok(profile) => {
+        Ok(prepared) => {
             let at = Place {
                 wt: &wt,
                 dir: &dir,
-                profile: &profile,
+                profile: &prepared.profile,
             };
             supervise(spec, &at, &mut host).await
         }
@@ -148,7 +148,7 @@ fn capped(mut report: Report) -> Report {
 /// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
 /// the output directory are writable, and that every path in `spec.secrets` is neither readable
 /// nor writable.
-async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
+pub(super) async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<Prepared> {
     std::fs::write(dir.join("config.toml"), "")?;
     let out = out_dir(dir);
     std::fs::create_dir(&out).context("worker: cannot create its output directory")?;
@@ -167,9 +167,9 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
         format!("write:{}", wt.path.display()),
         format!("write:{}", out.display()),
     ];
-    profile::check(&spec.zwinger, &path, &want)
-        .await?
-        .verdict()?;
+    let grants = profile::check(&spec.zwinger, &path, &want).await?;
+    grants.verdict()?;
+    let mut answers = grants.requires;
     // Every path the worker must not touch: zwinger must refuse both read and write on it.
     let probe: Vec<String> = spec
         .secrets
@@ -182,11 +182,23 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
         })
         .collect();
     if !probe.is_empty() {
-        profile::check(&spec.zwinger, &path, &probe)
-            .await?
-            .refuses_all(probe.len())?;
+        let denied = profile::check(&spec.zwinger, &path, &probe).await?;
+        denied.refuses_all(probe.len())?;
+        for r in &denied.requires {
+            tracing::info!(access = %r.access, path = %r.path, "worker: zwinger refuses");
+        }
+        answers.extend(denied.requires);
     }
-    Ok(path)
+    Ok(Prepared {
+        profile: path,
+        answers,
+    })
+}
+
+/// A prepared worker: its profile, and zwinger's answer for every access asked about.
+pub(super) struct Prepared {
+    pub profile: PathBuf,
+    pub answers: Vec<profile::Require>,
 }
 
 /// What the supervised process produced.
