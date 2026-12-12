@@ -105,15 +105,30 @@ pub async fn run_cli(args: ExecArgs, config: Option<PathBuf>) -> i32 {
         Some(path) => match std::fs::File::create(&path) {
             Ok(f) => run(args, config, f).await,
             Err(e) => {
-                eprintln!(
-                    "re exec: cannot create the events file {}: {e}",
-                    path.display()
-                );
-                2
+                let why = format!("cannot create the events file {}: {e}", path.display());
+                eprintln!("re exec: {why}");
+                no_events_file(&args, why, std::io::stdout().lock())
             }
         },
         None => run(args, config, std::io::stdout().lock()).await,
     }
+}
+
+/// The events file could not be made: the final record still goes out on stdout, as a channel
+/// message under `--model-channel`, else as the usual record, so a reader always gets one.
+fn no_events_file<W: Write>(args: &ExecArgs, why: String, out: W) -> i32 {
+    let outcome = Outcome::bad_args(why);
+    let record = outcome.final_record(Instant::now());
+    let msg = match args.model_channel {
+        Some(_) => serde_json::to_value(crate::channel::WorkerMsg::Final {
+            v: crate::channel::VERSION,
+            record,
+        })
+        .unwrap_or(Value::Null),
+        None => record,
+    };
+    Emitter { w: out }.emit(&msg);
+    outcome.exit_code
 }
 
 pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i32 {

@@ -867,3 +867,26 @@ async fn a_token_limit_allows_no_call_after_one_without_usage() {
         assert_eq!(limited, limit.is_some(), "limit {limit:?}");
     }
 }
+
+/// An events file that cannot be made still leaves exactly one final record on stdout: a
+/// channel message under --model-channel, else the plain record.
+#[test]
+fn an_events_file_failure_still_writes_one_final_record() {
+    let w = ws("noevents");
+    let mut a = args(&w, "http://127.0.0.1:9");
+    for channel in [None, Some("stdio".to_string())] {
+        a.model_channel = channel.clone();
+        let mut out = Vec::new();
+        let code = no_events_file(&a, "cannot create".into(), &mut out);
+        assert_eq!(code, EXIT_BAD_ARGS);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let v: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(v["type"], "final", "{v}");
+        let record = if channel.is_some() { &v["record"] } else { &v };
+        assert_eq!(record["status"], "bad_args", "{v}");
+        if channel.is_some() {
+            assert_eq!(v["v"], crate::channel::VERSION, "{v}");
+        }
+    }
+}

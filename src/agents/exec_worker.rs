@@ -74,8 +74,16 @@ impl ExecWorker {
             let _ = stdin.write_all(body.as_bytes()).await;
         };
         let mut text = String::new();
-        let mut stdout = stdout.take(MAX_STDOUT);
-        let read = stdout.read_to_string(&mut text);
+        let read = async {
+            let mut stdout = stdout;
+            let read = (&mut stdout)
+                .take(MAX_STDOUT)
+                .read_to_string(&mut text)
+                .await;
+            // Past the cap the rest is drained, so the child never blocks on a full pipe.
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+            read
+        };
         let ((), read) = tokio::join!(write, read);
         read?;
         let status = child.wait().await?;
