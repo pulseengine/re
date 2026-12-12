@@ -110,6 +110,48 @@ pub async fn read_line<R: AsyncBufReadExt + Unpin>(
     Ok(Some(buf))
 }
 
+/// [`read_line`] that may be cancelled: the bytes of a line read so far stay in `buf`, so a
+/// read cut off by a timeout or a `select!` continues where it stopped instead of losing them.
+#[derive(Debug, Default)]
+pub struct LineReader {
+    buf: Vec<u8>,
+}
+
+impl LineReader {
+    /// The next line without its newline, `None` at the end of input. Errors as
+    /// [`read_line`]: a line over `max` bytes, or input that ends inside a line. Cancel-safe.
+    pub async fn read<R: AsyncBufReadExt + Unpin>(
+        &mut self,
+        r: &mut R,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        // self.buf never holds a newline: each chunk is taken only up to its first one.
+        loop {
+            // The only await point; fill_buf is cancel-safe, and what was read before it is
+            // already in self.buf.
+            let chunk = r.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                bail!("input ended inside a line");
+            }
+            let newline = chunk.iter().position(|b| *b == b'\n');
+            let take = newline.map_or(chunk.len(), |i| i + 1);
+            if self.buf.len() + newline.unwrap_or(take) > max {
+                self.buf.clear();
+                bail!("line longer than {max} bytes");
+            }
+            self.buf.extend_from_slice(&chunk[..take]);
+            r.consume(take);
+            if newline.is_some() {
+                self.buf.pop();
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+        }
+    }
+}
+
 /// The worker's end: requests out on stdout, answers in on stdin, one at a time.
 pub struct StdioChannel {
     // Separate locks, so writing the final record never waits behind a pending read. (A stop

@@ -900,3 +900,118 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T09:00:00Z
+
+  - id: REQ-WORKER-010
+    type: requirement
+    title: The parent runs git on a worker's worktree only after a bounded check
+    status: draft
+    description: >
+      Before the parent runs git on a worker's worktree, it shall check the whole tree and
+      refuse to run git when an entry cannot be read, when a nested repository or a staged
+      gitlink is present, or when the tree exceeds an entry or size cap. git shall run with
+      no global or system configuration, no terminal prompt, a closed stdin, attributes from
+      the base commit, a time limit, and its own committer identity without signing.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-WORKER-011
+    type: requirement
+    title: The parent forwards only request bodies of the shape re's client builds
+    status: draft
+    description: >
+      The parent shall forward a worker's request only when its body has the shape re's own
+      client builds: the known top-level fields with their types; messages with the roles
+      system, user, assistant or tool and text-only content; tool calls and tools of type
+      function only; tool_choice auto, none or required. max_tokens shall always be set and
+      capped. Any other body is a protocol violation and is not forwarded.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-004
+      - type: satisfies
+        target: SSC-008
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-WORKER-012
+    type: requirement
+    title: Tool commands cannot read the model channel
+    status: draft
+    description: >
+      A command the shell tool runs shall get a closed stdin, never re's own, because under a
+      worker re's stdin carries the model channel.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-008
+      - type: satisfies
+        target: SSC-001
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-WORKER-013
+    type: requirement
+    title: The parent bounds a worker's time, output and signals
+    status: draft
+    description: >
+      The parent shall stop a worker at its time limit whatever the worker does, including
+      while a request waits on the provider; after the stop it shall accept only the final
+      record. It shall signal the worker's process group with a checked call, bound every
+      wait after a kill, keep at most 1 MiB of the worker's stderr while draining the rest,
+      and keep a partly read line across a cut-off read.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-004
+      - type: constraint-satisfies
+        target: SC-008
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-WORKER-014
+    type: requirement
+    title: The worker's profile writes only its worktree and output, and denies every token file
+    status: draft
+    description: >
+      A worker's zwinger profile shall grant write on its worktree and its output directory
+      only, and shall deny read on the token file of every configured provider, under the
+      given path and, behind a link, the path it points to. No token value shall reach the
+      worker's environment or arguments.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T12:00:00Z

@@ -48,6 +48,8 @@ pub struct Spec {
     pub zwinger: PathBuf,
     pub re_bin: PathBuf,
     pub upstream: Upstream,
+    /// Files the worker must never read, such as the provider's token file; denied by its profile.
+    pub secrets: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,9 +144,12 @@ fn capped(mut report: Report) -> Report {
     report
 }
 
-/// Write the config, the prompt and the profile; zwinger must confirm the worktree is writable.
+/// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
+/// the output directory are writable.
 async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
     std::fs::write(dir.join("config.toml"), "")?;
+    let out = out_dir(dir);
+    std::fs::create_dir(&out).context("worker: cannot create its output directory")?;
     std::fs::write(dir.join("prompt.txt"), &spec.prompt)?;
     let reads = vec![spec.re_bin.canonicalize()?, dir.to_path_buf()];
     let git_dir = worktree::git_dir(&wt.repo).await?;
@@ -152,9 +157,14 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
         worktree: &wt.path,
         git_dir: &git_dir,
         reads,
+        out: &out,
+        deny: spec.secrets.clone(),
     })?;
     let path = profile::write(dir, &text)?;
-    let want = [format!("write:{}", wt.path.display())];
+    let want = [
+        format!("write:{}", wt.path.display()),
+        format!("write:{}", out.display()),
+    ];
     profile::check(&spec.zwinger, &path, &want)
         .await?
         .verdict()?;
@@ -181,12 +191,18 @@ impl Outcome {
     }
 }
 
+/// The worker's output directory: written by the worker (its events), read by the parent.
+fn out_dir(dir: &Path) -> PathBuf {
+    dir.join("out")
+}
+
 fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path) -> Vec<String> {
     let file = |n: &str| dir.join(n).display().to_string();
     let mut a: Vec<String> = vec!["--config".into(), file("config.toml"), "exec".into()];
     a.extend(["--model-channel".into(), "stdio".into()]);
     a.extend(["--file".into(), file("prompt.txt")]);
-    a.extend(["--events".into(), file("events.jsonl")]);
+    let events = out_dir(dir).join("events.jsonl");
+    a.extend(["--events".into(), events.display().to_string()]);
     a.extend(["--model".into(), WORKER_MODEL.into()]);
     a.extend(["--root".into(), wt.path.display().to_string()]);
     a.extend(["--max-steps".into(), spec.max_steps.to_string()]);
@@ -209,7 +225,15 @@ struct Place<'a> {
 
 async fn supervise(spec: &Spec, at: &Place<'_>, host: &mut Host) -> Outcome {
     match spawn(spec, at).await {
-        Ok((group, io)) => watch(group, io, host, spec.no_progress, spec.grace).await,
+        Ok((group, io)) => {
+            let limits = Limits {
+                no_progress: spec.no_progress,
+                grace: spec.grace,
+                // re exec stops itself at its timeout; the parent holds it to that, plus grace.
+                until: Instant::now() + spec.timeout + spec.grace,
+            };
+            watch(group, io, host, limits).await
+        }
         Err(e) => Outcome::failed(e.to_string()),
     }
 }
@@ -220,10 +244,12 @@ struct Group {
     child: Child,
     keeper: Child,
     pgid: u32,
+    /// The copy of the worker's stderr into its log.
+    log: tokio::task::JoinHandle<()>,
 }
 
 async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, ChildStdin))> {
-    let log = std::fs::File::create(at.dir.join("stderr.log"))?;
+    let log = tokio::fs::File::create(at.dir.join("stderr.log")).await?;
     let keeper = Command::new("/bin/sleep")
         .arg("86400")
         .env_clear()
@@ -246,11 +272,13 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, Chil
         .current_dir(&at.wt.path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(pgid as i32)
         .spawn()
         .context("worker: cannot start zwinger")?;
+    let err = child.stderr.take().context("worker: no stderr")?;
+    let log = tokio::spawn(keep_log(err, log, MAX_STDERR_LOG));
     let stdin = child.stdin.take().context("worker: no stdin")?;
     let out = child.stdout.take().context("worker: no stdout")?;
     Ok((
@@ -258,38 +286,58 @@ async fn spawn(spec: &Spec, at: &Place<'_>) -> Result<(Group, (ChildStdout, Chil
             child,
             keeper,
             pgid,
+            log,
         },
         (out, stdin),
     ))
 }
 
-/// Serve the worker until it ends. Silence for `no_progress` sends SIGTERM, and `grace` after
-/// that the group is killed. A protocol violation kills it at once.
+/// How long the parent lets a worker run.
+struct Limits {
+    no_progress: Duration,
+    grace: Duration,
+    /// The end of the worker's time, enforced by the parent whatever the worker does.
+    until: Instant,
+}
+
+/// Serve the worker until it ends. Silence for `no_progress`, or reaching `until`, sends
+/// SIGTERM, and `grace` after that the group is killed. A protocol violation kills it at once.
 async fn watch(
     mut g: Group,
     io: (ChildStdout, ChildStdin),
     host: &mut Host,
-    no_progress: Duration,
-    grace: Duration,
+    limits: Limits,
 ) -> Outcome {
+    let Limits {
+        no_progress,
+        grace,
+        until,
+    } = limits;
     let (out, mut input) = io;
     let mut reader = BufReader::new(out);
     let mut o = Outcome::default();
-    let mut end = host.serve(&mut reader, &mut input, no_progress, None).await;
+    let mut end = host
+        .serve(&mut reader, &mut input, no_progress, Some(until))
+        .await;
     if end == Ok(End::Silent) {
-        o.stopped = Some(format!("no progress for {} s", no_progress.as_secs()));
-        signal_group(g.pgid, "-TERM");
+        host.stop_sent();
+        o.stopped = Some(if Instant::now() >= until {
+            "past its time limit".into()
+        } else {
+            format!("no progress for {} s", no_progress.as_secs())
+        });
+        signal_group(g.pgid, libc::SIGTERM);
         let deadline = Some(Instant::now() + grace);
         end = host.serve(&mut reader, &mut input, grace, deadline).await;
         if end == Ok(End::Silent) {
-            signal_group(g.pgid, "-KILL");
+            signal_group(g.pgid, libc::SIGKILL);
             o.error = Some("killed after the stop grace period".into());
         }
     }
     match end {
         Ok(End::Final(record)) => o.last = Some(record),
         Err(Violation(why)) => {
-            signal_group(g.pgid, "-KILL");
+            signal_group(g.pgid, libc::SIGKILL);
             o.error = Some(format!("killed for breaking the model channel: {why}"));
         }
         Ok(_) => {}
@@ -299,8 +347,12 @@ async fn watch(
     let status = match tokio::time::timeout(grace, g.child.wait()).await {
         Ok(s) => s,
         Err(_) => {
-            signal_group(g.pgid, "-KILL");
-            g.child.wait().await
+            signal_group(g.pgid, libc::SIGKILL);
+            let _ = g.child.start_kill();
+            match tokio::time::timeout(grace, g.child.wait()).await {
+                Ok(s) => s,
+                Err(_) => Err(std::io::Error::other("zwinger did not exit after SIGKILL")),
+            }
         }
     };
     o.untrusted = match &status {
@@ -310,8 +362,11 @@ async fn watch(
     o.exit_code = status.ok().and_then(|s| s.code());
     // Anything the worker left in its group goes too, before the parent commits. The keeper
     // is still unreaped, so the group id is still this group's.
-    signal_group(g.pgid, "-KILL");
-    let _ = g.keeper.wait().await;
+    signal_group(g.pgid, libc::SIGKILL);
+    let _ = g.keeper.start_kill();
+    let _ = tokio::time::timeout(grace, g.keeper.wait()).await;
+    // The log is complete once every holder of the pipe is gone; a stray one gets the grace.
+    let _ = tokio::time::timeout(grace, g.log).await;
     o
 }
 
@@ -329,11 +384,35 @@ fn session_left(s: &std::process::ExitStatus) -> Option<String> {
     }
 }
 
-/// Signal the worker's whole process group (it was started as a group leader).
-fn signal_group(pid: u32, sig: &str) {
-    let _ = std::process::Command::new("/bin/kill")
-        .args([sig, "--", &format!("-{pid}")])
-        .status();
+/// The most of a worker's stderr kept in `stderr.log`; the rest is read and dropped, so a
+/// worker can neither fill the disk nor block on a full pipe.
+const MAX_STDERR_LOG: u64 = 1 << 20;
+
+/// Copy `from` into `log` up to `max` bytes, then drain it to its end.
+async fn keep_log<R: tokio::io::AsyncRead + Unpin>(
+    mut from: R,
+    mut log: tokio::fs::File,
+    max: u64,
+) {
+    use tokio::io::AsyncReadExt;
+    let _ = tokio::io::copy(&mut (&mut from).take(max), &mut log).await;
+    let _ = tokio::io::copy(&mut from, &mut tokio::io::sink()).await;
+}
+
+/// Signal the worker's whole process group (the keeper leads it). A group that is already
+/// gone (ESRCH) is fine; any other failure is logged, because the group may still run.
+fn signal_group(pgid: u32, sig: libc::c_int) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        tracing::error!(pgid, "worker: process group id out of range; not signalled");
+        return;
+    };
+    // SAFETY: killpg only sends a signal; pgid is the keeper's, which is not reaped yet.
+    if unsafe { libc::killpg(pgid, sig) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            tracing::error!(pgid, sig, error = %e, "worker: cannot signal the process group");
+        }
+    }
 }
 
 /// Commit what the worker left, remove its worktree, and build the report.

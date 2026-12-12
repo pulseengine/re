@@ -115,6 +115,49 @@ fn the_task_file_is_yaml_1_2_with_no_duplicate_keys() {
     );
 }
 
+#[test]
+fn the_token_file_is_a_secret_the_worker_is_denied() {
+    let d = dir("secret");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::write(d.join("tok"), "t0k\n").unwrap();
+    let mut cfg = config();
+    cfg.providers[0].token_file = d.join("tok").display().to_string();
+    let task = task_at(&d, TASK).unwrap();
+    let s = spec(task, &d, &cfg, PathBuf::new()).unwrap();
+    assert_eq!(s.upstream.token, "t0k");
+    assert_eq!(s.secrets, vec![d.join("tok")]);
+    let task = task_at(&d, TASK).unwrap();
+    assert!(
+        spec(task, &d, &config(), PathBuf::new())
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+}
+
+/// Every configured provider's token file is denied, not only the task's, and a linked token
+/// file is denied under the path it points to as well.
+#[cfg(unix)]
+#[test]
+fn every_providers_token_file_is_denied_also_behind_a_link() {
+    let d = dir("secrets-all");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::write(d.join("real-tok"), "other\n").unwrap();
+    let link = d.join("link-tok");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(d.join("real-tok"), &link).unwrap();
+    let mut cfg = config();
+    let mut other = cfg.providers[0].clone();
+    other.name = "other".into();
+    other.token_file = link.display().to_string();
+    cfg.providers.push(other);
+    let task = task_at(&d, TASK).unwrap();
+    let s = spec(task, &d, &cfg, PathBuf::new()).unwrap();
+    assert!(s.secrets.contains(&link), "{:?}", s.secrets);
+    let real = d.join("real-tok").canonicalize().unwrap();
+    assert!(s.secrets.contains(&real), "{:?}", s.secrets);
+}
+
 const PRICES: &str = "currency: EUR\nprices:\n  - provider: mistral\n    model: small\n    input_per_mtok: 0.1\n    output_per_mtok: 0.3\n";
 
 fn metered_spec(tag: &str, extra: &str, cfg: crate::config::Config) -> Result<Spec> {

@@ -121,6 +121,26 @@ pub fn load(path: &Path) -> Result<Task> {
 
 /// The run spec for `task`, read from `dir` (the task file's directory), with the provider
 /// from `config` and `re_bin` as the worker binary.
+/// The token files of every configured provider, not only the task's: each as an absolute path
+/// and, when it is a link, as the file it points to too.
+fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in providers.iter().filter_map(|q| q.token_path()) {
+        let Ok(abs) = std::path::absolute(&path) else {
+            continue;
+        };
+        if let Ok(real) = abs.canonicalize() {
+            if real != abs {
+                out.push(real);
+            }
+        }
+        out.push(abs);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn spec(
     task: Task,
     dir: &Path,
@@ -167,6 +187,7 @@ pub fn spec(
         zwinger: task.zwinger,
         re_bin,
         upstream,
+        secrets: secrets(&config.providers),
     })
 }
 

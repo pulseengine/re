@@ -203,3 +203,87 @@ artifacts:
     links:
       - type: verifies
         target: REQ-PROV-001
+
+  - id: VER-WORKER-010
+    type: verification
+    title: The worktree check refuses before git runs, and git runs isolated
+    status: draft
+    description: >
+      A redirected .git, a nested repository (also in another case and in an unreadable
+      directory), a staged gitlink (also with diff.ignoreSubmodules=all) and a tree over the
+      entry or size cap are refused and run nothing; repository hooks do not run; attributes
+      come from the base and the commit carries the worker identity. Not covered: the git
+      time limit firing.
+    fields:
+      method: automated-test
+      test-name: a_worker_that_redirects_its_dot_git_cannot_make_the_parent_run_anything, a_nested_repository_is_refused_and_runs_nothing, a_nested_repository_in_another_case_is_refused, a_nested_repository_in_an_unreadable_directory_is_refused, too_many_files_or_bytes_are_refused_before_git, a_staged_gitlink_is_refused_even_when_diff_ignores_submodules, repository_hooks_do_not_run_when_the_parent_commits, attributes_come_from_the_base_and_the_commit_is_the_workers
+      test-location: src/worker/worktree_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-010
+
+  - id: VER-WORKER-011
+    type: verification
+    title: Only bodies of re's shape are forwarded, with max_tokens capped
+    status: draft
+    description: >
+      The body re sends over a tool round passes; content parts that fetch, hosted tools,
+      other tool choices, foreign message keys and roles, foreign or mistyped fields are
+      violations and reach no provider; max_tokens is capped; duplicate keys are refused or
+      collapse to the checked value.
+    fields:
+      method: automated-test
+      test-name: what_re_sends_passes, content_parts_that_fetch_are_refused, hosted_tools_and_other_tool_choices_are_refused, foreign_message_keys_roles_and_calls_are_refused, foreign_or_mistyped_fields_are_refused, only_the_fields_re_sends_are_forwarded, fields_of_the_wrong_shape_are_violations, max_tokens_is_capped, duplicate_keys_are_refused_or_collapse_to_the_checked_value
+      test-location: src/worker/shape_tests.rs, src/worker/host_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-011
+
+  - id: VER-WORKER-012
+    type: verification
+    title: A shell command sees a closed stdin while re's stdin is an open pipe
+    status: draft
+    description: >
+      fd 0 of the test process is an open pipe; `cat` run through the shell tool returns at
+      once instead of blocking on it.
+    fields:
+      method: automated-test
+      test-name: bash_commands_never_read_res_stdin
+      test-location: src/tools/mod.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-012
+
+  - id: VER-WORKER-013
+    type: verification
+    title: Time limit, stop, signals, stderr cap and cut-off lines
+    status: draft
+    description: >
+      Partial: a busy worker is stopped at its time limit, a pending request ends at the
+      deadline, a request after the stop is a violation, a deaf worker is killed after the
+      grace, the stderr log keeps its cap and drains the rest, and a cut-off line is continued.
+      Not covered: a failing killpg (only logged) and a zwinger that survives SIGKILL.
+    fields:
+      method: automated-test
+      test-name: a_busy_worker_is_stopped_at_its_time_limit, the_deadline_ends_a_pending_request, a_request_after_the_stop_is_a_violation, a_worker_that_ignores_the_stop_is_killed_after_the_grace, a_log_keeps_at_most_its_cap_and_drains_the_rest, a_line_cut_off_by_a_timeout_is_continued_not_dropped, a_line_reader_keeps_what_it_read_across_a_cancel
+      test-location: src/worker/run_tests.rs, src/worker/host_tests.rs, src/channel_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-013
+
+  - id: VER-WORKER-014
+    type: verification
+    title: The profile's grants and denies, and no token in the worker
+    status: draft
+    description: >
+      Partial: the rendered profile writes only the worktree, the output directory and
+      /dev/null, denies the given secrets, and the task's spec denies every provider's token
+      file also behind a link; a planted token value is absent from the worker's environment
+      and arguments. Under a real zwinger only on a host that has it (ignored otherwise).
+    fields:
+      method: automated-test
+      test-name: the_worktree_and_the_output_dir_are_the_only_write_grants_and_there_is_no_network, secrets_are_denied, the_token_file_is_a_secret_the_worker_is_denied, every_providers_token_file_is_denied_also_behind_a_link, the_spawned_worker_sees_only_the_clean_environment, zwinger_accepts_the_profile_and_grants_only_the_worktree
+      test-location: src/worker/profile_tests.rs, src/worker/cli_tests.rs, src/worker/run_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-014

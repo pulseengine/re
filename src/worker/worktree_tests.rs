@@ -234,3 +234,101 @@ async fn a_nested_repository_in_another_case_is_refused() {
     let e = wt.commit("worker w9").await.unwrap_err();
     assert!(e.to_string().contains("nested git"), "{e}");
 }
+
+#[tokio::test]
+async fn a_nested_repository_in_an_unreadable_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, parent) = repo("hidden");
+    let wt = Worktree::create(&repo, &parent, "w9", "main")
+        .await
+        .unwrap();
+    let marker = repo.parent().unwrap().join("hidden-ran");
+    nested_repo(&wt.path.join("sub/inner"), &marker);
+    let sub = wt.path.join("sub");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let res = wt.commit("worker w9").await;
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!marker.exists(), "git ran the hidden repository's config");
+    let e = format!("{:#}", res.unwrap_err());
+    assert!(e.contains("cannot read"), "{e}");
+    assert_eq!(
+        sh(&repo, &["rev-parse", "re-worker/w9"]),
+        sh(&repo, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn too_many_files_or_bytes_are_refused_before_git() {
+    let (repo, _) = repo("caps");
+    std::fs::write(repo.join("b.txt"), "x").unwrap();
+    assert!(scan_within(&repo, 10, 1 << 20).is_ok());
+    for i in 0..5 {
+        std::fs::create_dir_all(repo.join(format!("d/{i}"))).unwrap();
+    }
+    let e = scan_within(&repo, 5, 1 << 20).unwrap_err();
+    assert!(
+        e.to_string().contains("entries"),
+        "empty directories count: {e}"
+    );
+    let e = scan_within(&repo, 1, 1 << 20).unwrap_err();
+    assert!(e.to_string().contains("more than 1 entries"), "{e}");
+    let sparse = std::fs::File::create(repo.join("sparse")).unwrap();
+    sparse.set_len(MAX_BYTES + 1).unwrap();
+    let e = scan(&repo).unwrap_err();
+    assert!(
+        e.to_string().contains("bytes"),
+        "a sparse file counts in full: {e}"
+    );
+}
+
+#[test]
+fn a_staged_gitlink_is_found() {
+    let raw = "100644 1111111111111111111111111111111111111111 0\ta.txt\n\
+               160000 2222222222222222222222222222222222222222 0\tsub";
+    assert!(gitlink(raw).unwrap().ends_with("sub"));
+    assert!(gitlink(raw.lines().next().unwrap()).is_none());
+}
+
+#[tokio::test]
+async fn attributes_come_from_the_base_and_the_commit_is_the_workers() {
+    let (repo, parent) = repo("attrs");
+    let marker = repo.parent().unwrap().join("filter-ran");
+    let cmd = format!("touch {}; cat", marker.display());
+    sh(&repo, &["config", "filter.x.clean", &cmd]);
+    sh(&repo, &["config", "commit.gpgsign", "true"]);
+    let wt = Worktree::create(&repo, &parent, "w10", "main")
+        .await
+        .unwrap();
+    std::fs::write(wt.path.join(".gitattributes"), "* filter=x\n").unwrap();
+    std::fs::write(wt.path.join("new.txt"), "n\n").unwrap();
+    let c = wt.commit("worker w10").await.unwrap();
+    assert!(
+        !marker.exists(),
+        "a filter named by the worker's .gitattributes ran"
+    );
+    let sha = c.sha.unwrap();
+    let who = sh(&repo, &["log", "-1", "--format=%an <%ae> %G?", &sha]);
+    assert_eq!(who, "re worker <re-worker@localhost.invalid> N");
+}
+
+#[tokio::test]
+async fn a_staged_gitlink_is_refused_even_when_diff_ignores_submodules() {
+    let (repo, parent) = repo("gitlink");
+    let wt = Worktree::create(&repo, &parent, "w11", "main")
+        .await
+        .unwrap();
+    let head = sh(&repo, &["rev-parse", "main"]);
+    // Only someone with the index could do this; the check must hold anyway.
+    sh(
+        &wt.path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},sub"),
+        ],
+    );
+    std::fs::create_dir(wt.path.join("sub")).unwrap();
+    let e = wt.commit("worker w11").await.unwrap_err();
+    assert!(e.to_string().contains("gitlink"), "{e}");
+}

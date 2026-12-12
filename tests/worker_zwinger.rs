@@ -160,6 +160,7 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
         grace: Duration::from_secs(5),
         zwinger,
         re_bin: PathBuf::from(env!("CARGO_BIN_EXE_re")),
+        secrets: vec![],
         upstream: Upstream {
             url,
             token: "provider-token-never-in-the-box".into(),
