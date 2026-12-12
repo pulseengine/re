@@ -539,6 +539,8 @@ async fn wind_down(
         }
         Err(_) => {
             handle.abort();
+            // Let the abort finish, so guards in the turn (a shell's process group) run before exit.
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
             tally.fail("agent task did not stop after cancel".into());
             Vec::new()
         }
