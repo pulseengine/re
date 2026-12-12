@@ -1269,3 +1269,23 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T09:00:00Z
+
+  - id: REQ-CONF-007
+    type: requirement
+    title: re reads exactly one default config file and says when there are more
+    status: draft
+    description: >
+      In the default config directory, re shall read whichever one of config.yaml, config.yml
+      and config.toml exists, and config.toml when none does. When more than one exists, every
+      command shall stop with an error that names them, so an edit to a file re does not read
+      cannot pass unnoticed; a headless run shall not fall back to defaults on that error.
+    fields:
+      priority: should
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T10:00:00Z
