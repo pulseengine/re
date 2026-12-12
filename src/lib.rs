@@ -7,6 +7,7 @@ pub mod channel;
 pub mod config;
 pub mod copilot;
 pub mod diff;
+pub mod eval;
 pub mod exec;
 pub mod exec_prompt;
 pub mod llmster;

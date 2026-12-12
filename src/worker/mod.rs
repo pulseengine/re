@@ -3,6 +3,8 @@
 
 pub mod cli;
 pub mod host;
+pub mod meter;
 pub mod profile;
 pub mod run;
+pub mod shape;
 pub mod worktree;

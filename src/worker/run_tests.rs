@@ -65,6 +65,15 @@ leak75*)
   echo leaked > leaked.txt
   fin '{"status":"answered","exit_code":0,"answer":"looks fine"}'
   exit 75 ;;
+busy*)
+  trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
+  i=1
+  while :; do
+    printf '{"type":"request","v":1,"id":%d,"body":{"model":"relay","messages":[]}}\n' $i
+    read -r resp
+    i=$((i + 1))
+    sleep 0.1
+  done ;;
 deaf*)
   trap '' TERM
   while :; do sleep 1; done ;;
@@ -110,6 +119,7 @@ fn setup(tag: &str, prompt: &str) -> Spec {
         grace: Duration::from_secs(3),
         zwinger: bin.join("zwinger"),
         re_bin: bin.join("re"),
+        secrets: vec![],
         upstream: Upstream {
             url: "http://127.0.0.1:9/v1/chat/completions".into(),
             token: String::new(),
@@ -117,6 +127,7 @@ fn setup(tag: &str, prompt: &str) -> Spec {
             max_requests: 3,
             timeout: Duration::from_secs(10),
             caps: Default::default(),
+            meter: None,
         },
     }
 }
@@ -222,7 +233,13 @@ fn the_worker_environment_holds_no_token_at_all() {
 
 #[tokio::test]
 async fn the_spawned_worker_sees_only_the_clean_environment() {
-    let spec = setup("env", "env dump");
+    let mut spec = setup("env", "env dump");
+    // The parent holds both a token and cargo's variables, so both checks below can fail.
+    spec.upstream.token = "tok-planted-7f3a".into();
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "precondition"
+    );
     let r = run(&spec).await.unwrap();
     assert_eq!(r.status, Status::Done, "{r:?}");
     let env = sh(&spec.repo, &["show", "re-worker/env:env.txt"]);
@@ -230,10 +247,13 @@ async fn the_spawned_worker_sees_only_the_clean_environment() {
         !env.contains("CARGO"),
         "cargo's variables leaked into the worker: {env}"
     );
-    assert!(
-        !env.contains("TOKEN") && !env.contains("KEY"),
-        "no token of any kind reaches the worker: {env}"
-    );
+    let argv = std::fs::read_to_string(spec.workers_dir.join("env.d/argv.txt")).unwrap();
+    for (what, text) in [("environment", &env), ("arguments", &argv)] {
+        assert!(
+            !text.contains("tok-planted-7f3a"),
+            "the token reached the worker's {what}: {text}"
+        );
+    }
     assert!(env.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), "{env}");
 }
 
@@ -270,18 +290,32 @@ async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
             "--config {} exec --model-channel stdio --file {} --events {} --model relay --root ",
             config.display(),
             dir.join("prompt.txt").display(),
-            dir.join("events.jsonl").display()
+            dir.join("out/events.jsonl").display()
         ),
         " --max-steps 5 --timeout 60 --max-tokens 500 --tools read,write".into(),
     ] {
         assert!(rest.contains(&want), "{want:?} not in {rest:?}");
     }
     assert!(rest.ends_with("--tools read,write"), "{rest}");
+    // The events file must be writable under the profile: its directory is a write grant.
+    let profile = std::fs::read_to_string(a[1]).unwrap();
+    let write = profile.lines().find(|l| l.starts_with("write:")).unwrap();
+    let out = format!("\"{}\"", dir.join("out").display());
+    assert!(write.contains(&out), "{out} not in {write}");
     spec.tools.clear();
     spec.name = "argv2".into();
     run(&spec).await.unwrap();
     let argv = std::fs::read_to_string(spec.workers_dir.join("argv2.d/argv.txt")).unwrap();
     assert!(!argv.contains("--tools"), "{argv}");
+    assert!(!argv.contains("--unconfined-shell"), "{argv}");
+    spec.tools = vec!["read".into(), "bash".into()];
+    spec.name = "argv3".into();
+    run(&spec).await.unwrap();
+    let argv = std::fs::read_to_string(spec.workers_dir.join("argv3.d/argv.txt")).unwrap();
+    assert!(
+        argv.contains("--unconfined-shell"),
+        "a bash task runs under zwinger: {argv}"
+    );
 }
 
 #[tokio::test]
@@ -343,5 +377,96 @@ async fn after_zwinger_exit_75_the_parent_runs_no_git_on_the_worktree() {
         tip,
         sh(&spec.repo, &["rev-parse", "main"]),
         "nothing committed"
+    );
+}
+
+/// A worker that keeps making progress is still stopped at its time limit: the parent holds
+/// it to `timeout`, whatever the worker does.
+#[tokio::test]
+async fn a_busy_worker_is_stopped_at_its_time_limit() {
+    let mut spec = quick(setup("busy", "busy forever"));
+    spec.timeout = Duration::from_secs(1);
+    spec.no_progress = Duration::from_secs(5);
+    spec.upstream.max_requests = 10_000;
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(15), run(&spec))
+        .await
+        .expect("the parent never stopped a busy worker")
+        .unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("past its time limit"), "{r:?}");
+    assert_eq!(r.status, Status::Incomplete, "{r:?}");
+    let el = started.elapsed();
+    assert!(
+        el >= Duration::from_secs(1) && el < Duration::from_secs(6),
+        "{el:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_log_keeps_at_most_its_cap_and_drains_the_rest() {
+    let dir = std::env::temp_dir().join(format!("re-log-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stderr.log");
+    let log = tokio::fs::File::create(&path).await.unwrap();
+    let (mut w, r) = tokio::io::duplex(64);
+    let copy = tokio::spawn(keep_log(r, log, 100));
+    use tokio::io::AsyncWriteExt;
+    // Far more than the pipe holds: the writer finishes only if the rest is drained.
+    let writer = async {
+        for _ in 0..100 {
+            w.write_all(&[b'e'; 1000]).await.unwrap();
+        }
+        drop(w);
+    };
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("the writer blocked: the log stopped reading at its cap");
+    copy.await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn report(status: Status, spent: Option<&str>, left: bool) -> Report {
+    Report {
+        name: "r".into(),
+        status,
+        branch: None,
+        commit: None,
+        stat: String::new(),
+        answer: None,
+        error: None,
+        exit_code: None,
+        stopped: None,
+        forwarded: 0,
+        refused: 0,
+        left_worktree: left.then(|| PathBuf::from("/w")),
+        cost: Some(super::super::meter::Cost {
+            input_tokens: 0,
+            output_tokens: 0,
+            spent_micro: 0,
+            cap_micro: 1,
+            spent: spent.map(String::from),
+        }),
+    }
+}
+
+#[test]
+fn a_run_the_cost_cap_ended_is_incomplete_unless_its_worktree_was_left() {
+    let r = capped(report(Status::Failed, Some("the cost cap"), false));
+    assert_eq!(
+        (r.status, r.stopped.as_deref()),
+        (Status::Incomplete, Some("cost cap"))
+    );
+    assert_eq!(
+        capped(report(Status::Failed, Some("x"), true)).status,
+        Status::Failed
+    );
+    assert_eq!(
+        capped(report(Status::Failed, None, false)).status,
+        Status::Failed
+    );
+    assert_eq!(
+        capped(report(Status::Done, Some("x"), false)).status,
+        Status::Done
     );
 }

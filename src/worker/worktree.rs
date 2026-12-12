@@ -65,28 +65,59 @@ const HARDEN: &[&str] = &[
     "protocol.file.allow=never",
 ];
 
-/// The first `.git` below `root` other than root's own, without following symlinks. A
-/// nested repository carries a config the worker wrote; git would read it when it looks
-/// at that directory, so the parent refuses to run git at all.
-fn nested_git(root: &Path) -> Option<PathBuf> {
+/// The most entries (files, directories, links) the parent commits for one worker.
+pub const MAX_FILES: u64 = 20_000;
+/// The most bytes (apparent size, so a sparse file counts in full) the parent commits.
+pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The longest one git command in the parent may take.
+pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Walk the worktree, without following symlinks, before git looks at it. Refused:
+/// - a `.git` below `root` other than root's own: a nested repository carries a config the
+///   worker wrote, and git would read it when it looks at that directory;
+/// - a directory or entry the parent cannot read: what it holds cannot be checked;
+/// - more than [`MAX_FILES`] entries or [`MAX_BYTES`] bytes.
+fn scan(root: &Path) -> Result<()> {
+    scan_within(root, MAX_FILES, MAX_BYTES)
+}
+
+fn scan_within(root: &Path, max_files: u64, max_bytes: u64) -> Result<()> {
+    let (mut files, mut bytes) = (0u64, 0u64);
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
+        let unreadable = || format!("worker: cannot read {} in the worktree", dir.display());
+        for e in std::fs::read_dir(&dir).with_context(unreadable)? {
+            let e = e.with_context(unreadable)?;
             let path = e.path();
             let own = dir == root && e.file_name() == ".git";
             if !own && is_git_name(&e.file_name()) {
-                return Some(path);
+                bail!("worker: nested git repository at {}", path.display());
             }
-            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            if is_dir && !own {
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("worker: cannot read {}", path.display()))?;
+            if own {
+                continue;
+            }
+            // Every entry counts, directories too, so a tree of empty directories is bounded.
+            files += 1;
+            bytes = bytes.saturating_add(if meta.is_dir() { 0 } else { meta.len() });
+            if files > max_files || bytes > max_bytes {
+                bail!(
+                    "worker: the worktree holds more than {max_files} entries or {max_bytes} bytes"
+                );
+            }
+            if meta.is_dir() {
                 stack.push(path);
             }
         }
     }
-    None
+    Ok(())
+}
+
+/// The first line of `git ls-files -s` output that is a gitlink (mode 160000). The index is
+/// read directly: `git diff` honours diff.ignoreSubmodules, which the hardening sets to all.
+fn gitlink(staged: &str) -> Option<&str> {
+    staged.lines().find(|l| l.starts_with("160000 "))
 }
 
 /// True for any name a case-insensitive file system, or HFS+ (which also drops some
@@ -109,15 +140,31 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(dir, &[], args).await
 }
 
+/// git with no user or system config (only the repository's own), the hardening above, and
+/// [`GIT_TIMEOUT`]; killed when it runs over.
 async fn run_git(dir: &Path, pre: &[&str], args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let run = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(HARDEN)
         .args(pre)
         .args(args)
-        .output()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(GIT_TIMEOUT, run)
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "worker: git {} took longer than {} s",
+                args.first().copied().unwrap_or(""),
+                GIT_TIMEOUT.as_secs()
+            )
+        })?
         .context("worker: cannot run git")?;
     if !out.status.success() {
         bail!(
@@ -180,20 +227,39 @@ impl Worktree {
         if !is_file || std::fs::read_to_string(&dotgit).ok().as_ref() != Some(&self.dotgit) {
             bail!("worker: the worktree's .git was changed; refusing to run git in it");
         }
-        if let Some(p) = nested_git(&self.path) {
-            bail!(
-                "worker: nested git repository at {}; refusing to run git in the worktree",
-                p.display()
-            );
+        let root = self.path.clone();
+        let scanned = tokio::time::timeout(
+            GIT_TIMEOUT,
+            tokio::task::spawn_blocking(move || scan(&root)),
+        )
+        .await;
+        let why = match scanned {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+            Ok(Err(e)) => Some(format!("worker: the worktree scan failed: {e}")),
+            Err(_) => Some("worker: the worktree scan took too long".into()),
+        };
+        if let Some(why) = why {
+            bail!("{why}; refusing to run git in the worktree");
         }
         let dir = format!("--git-dir={}", self.admin.display());
         let tree = format!("--work-tree={}", self.path.display());
-        run_git(&self.path, &[&dir, &tree], args).await
+        // Attributes come from the base commit, so a .gitattributes the worker wrote cannot
+        // name a filter driver.
+        let attrs = format!("--attr-source={}", self.base);
+        run_git(&self.path, &[&dir, &tree, &attrs], args).await
     }
 
-    /// Commit everything the worker left in the worktree, as the parent.
+    /// Commit everything the worker left in the worktree, as the parent. The commit carries
+    /// a fixed worker identity and no signature: it is the worker's content, and nobody
+    /// vouches for it until it is reviewed.
     pub async fn commit(&self, message: &str) -> Result<Committed> {
         self.wt_git(&["add", "-A"]).await?;
+        // A gitlink (mode 160000) is a nested repository by another route; never commit one.
+        let index = self.wt_git(&["ls-files", "-s"]).await?;
+        if let Some(line) = gitlink(&index) {
+            bail!("worker: refusing to commit a gitlink: {line}");
+        }
         let staged = self.wt_git(&["diff", "--cached", "--name-only"]).await?;
         if staged.is_empty() {
             return Ok(Committed {
@@ -201,8 +267,20 @@ impl Worktree {
                 stat: String::new(),
             });
         }
-        self.wt_git(&["commit", "-q", "--no-verify", "-m", message])
-            .await?;
+        self.wt_git(&[
+            "-c",
+            "user.name=re worker",
+            "-c",
+            "user.email=re-worker@localhost.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            message,
+        ])
+        .await?;
         let sha = self.wt_git(&["rev-parse", "HEAD"]).await?;
         let stat = git(
             &self.repo,

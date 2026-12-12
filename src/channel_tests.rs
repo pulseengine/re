@@ -50,3 +50,43 @@ async fn a_line_is_read_up_to_its_limit_and_no_further() {
     let mut empty = &b""[..];
     assert_eq!(read_line(&mut empty, 3).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn a_line_reader_keeps_what_it_read_across_a_cancel() {
+    use tokio::io::AsyncWriteExt;
+    let (mut w, r) = tokio::io::duplex(64);
+    let mut r = tokio::io::BufReader::new(r);
+    let mut lines = LineReader::default();
+    w.write_all(b"par").await.unwrap();
+    let cut =
+        tokio::time::timeout(std::time::Duration::from_millis(50), lines.read(&mut r, 16)).await;
+    assert!(cut.is_err(), "no newline yet: the read must still wait");
+    w.write_all(b"tial\nnext\n").await.unwrap();
+    assert_eq!(lines.read(&mut r, 16).await.unwrap().unwrap(), b"partial");
+    assert_eq!(lines.read(&mut r, 16).await.unwrap().unwrap(), b"next");
+    w.write_all(&[b'x'; 17]).await.unwrap();
+    let e = lines.read(&mut r, 16).await.unwrap_err();
+    assert!(e.to_string().contains("longer than 16"), "{e}");
+    drop(w);
+}
+
+#[tokio::test]
+async fn a_line_reader_takes_exactly_max_bytes_and_reports_a_cut_end() {
+    let input = b"0123456789abcdef\nend-without-newline";
+    let mut r = tokio::io::BufReader::new(&input[..]);
+    let mut lines = LineReader::default();
+    assert_eq!(
+        lines.read(&mut r, 16).await.unwrap().unwrap(),
+        b"0123456789abcdef"
+    );
+    let e = lines.read(&mut r, 32).await.unwrap_err();
+    assert!(e.to_string().contains("ended inside a line"), "{e}");
+    let mut empty = tokio::io::BufReader::new(&b""[..]);
+    assert!(
+        LineReader::default()
+            .read(&mut empty, 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

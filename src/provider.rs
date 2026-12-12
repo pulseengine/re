@@ -92,6 +92,20 @@ impl ProviderConfig {
         }
     }
 
+    /// The file `token_file` names, resolved (`$VAR` read from the environment); `None` for no
+    /// token file. A worker's profile denies it.
+    pub fn token_path(&self) -> Option<std::path::PathBuf> {
+        let spec = self.token_file.trim();
+        if spec.is_empty() {
+            return None;
+        }
+        let path = match spec.strip_prefix('$') {
+            Some(var) => std::env::var(var).ok()?,
+            None => spec.to_string(),
+        };
+        Some(std::path::PathBuf::from(path.trim()))
+    }
+
     /// The token from `token_file` or `token_env`; neither set means the provider needs none.
     pub fn token(&self) -> Result<String> {
         if !self.token_file.is_empty() {
