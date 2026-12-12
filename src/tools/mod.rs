@@ -201,6 +201,7 @@ impl Registry {
             }
         }
         // clone inputs so the blocking closure is 'static (spawn_blocking)
+        let confined = self.confined;
         let root = self.root.clone();
         let args = args.clone();
         match name {
@@ -208,12 +209,12 @@ impl Registry {
             "read" => self.sync(move || do_read(&root, &args)).await,
             "write" => {
                 let lsp_args = args.clone();
-                let out = self.sync(move || do_write(&root, &args)).await;
+                let out = self.sync(move || do_write(&root, &args, confined)).await;
                 self.with_lsp_errors(out, &lsp_args).await
             }
             "edit" => {
                 let lsp_args = args.clone();
-                let out = self.sync(move || do_edit(&root, &args)).await;
+                let out = self.sync(move || do_edit(&root, &args, confined)).await;
                 self.with_lsp_errors(out, &lsp_args).await
             }
             "bash" => {
@@ -1153,7 +1154,7 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     Ok((cap(&out), None))
 }
 
-fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_write(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let p = arg_str(args, "path")?;
     let content = arg_str(args, "content")?;
     let path = resolve(root, p);
@@ -1166,7 +1167,7 @@ fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
     };
-    std::fs::write(&path, content.as_bytes())
+    confine::write_file(&path, content.as_bytes(), confined)
         .with_context(|| format!("writing {}", path.display()))?;
 
     let diff_text = old.as_ref().map(|o| diff::unified_diff(o, content));
@@ -1181,7 +1182,7 @@ fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     ))
 }
 
-fn do_edit(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_edit(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let p = arg_str(args, "path")?;
     let old_string = arg_str(args, "old_string")?;
     let new_string = arg_str(args, "new_string")?;
@@ -1231,7 +1232,7 @@ fn do_edit(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         }
     };
 
-    std::fs::write(&path, new_content.as_bytes())
+    confine::write_file(&path, new_content.as_bytes(), confined)
         .with_context(|| format!("writing {}", path.display()))?;
     let d = diff::unified_diff(&content, &new_content);
     let (add, del) = diff::diff_stats(&content, &new_content);

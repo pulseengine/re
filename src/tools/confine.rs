@@ -41,6 +41,9 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     let full = resolve(&root, p);
     let canon = match full.canonicalize() {
         Ok(c) => c,
+        // It exists but does not resolve: a dangling or looping link. Judging its parent would
+        // let a write follow the link anywhere.
+        Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(refuse()),
         Err(_) => {
             let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
                 return Err(refuse());
@@ -59,6 +62,22 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Write `bytes` to `path`, replacing it. Confined, a link as the last component is refused
+/// (O_NOFOLLOW), so a link swapped in after [`check`] cannot redirect the write.
+pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if confined {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = confined;
+    o.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -168,6 +187,47 @@ mod tests {
             "write through an escaping dir"
         );
         assert_eq!(check(&d.root, &at("in-file")), Ok(()));
+    }
+
+    /// A link whose target does not exist yet must not be judged by its own parent: a
+    /// write would follow it and create the target outside the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_link_is_refused_and_no_write_escapes() {
+        let d = dirs("dangling");
+        let target = d.outside.join("planted.txt");
+        std::os::unix::fs::symlink(&target, d.root.join("dangle")).unwrap();
+        std::os::unix::fs::symlink("loop", d.root.join("loop")).unwrap();
+        for p in ["dangle", "loop"] {
+            let e = check(&d.root, &at(p)).unwrap_err();
+            assert!(
+                e.starts_with("path is not inside the workspace"),
+                "{p}: {e}"
+            );
+        }
+        let reg = Registry::confined(d.root.clone(), &["write".into(), "edit".into()]);
+        let o = reg
+            .run("write", &json!({ "path": "dangle", "content": "PWNED" }))
+            .await;
+        assert!(!o.ok, "{}", o.output);
+        assert!(!target.exists(), "the write followed the link outside");
+    }
+
+    /// Past the check, a confined write still refuses a link as its last component.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_write_does_not_follow_a_final_link() {
+        let d = dirs("nofollow");
+        let link = d.root.join("swapped");
+        std::os::unix::fs::symlink(d.outside.join("secret.txt"), &link).unwrap();
+        assert!(write_file(&link, b"PWNED", true).is_err());
+        let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
+        assert_eq!(kept, "secret\n");
+        write_file(&d.root.join("plain.txt"), b"ok", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.root.join("plain.txt")).unwrap(),
+            "ok"
+        );
     }
 
     #[cfg(unix)]
