@@ -348,3 +348,28 @@ fn bash_needs_the_unconfined_shell_flag_and_passes_it_on() {
     let argv = exec_args(&args, &["read".into()], root);
     assert!(!argv.iter().any(|a| a == "--unconfined-shell"), "{argv:?}");
 }
+
+/// Bytes that are not UTF-8 and a line over the cap each get a parse error; the server keeps
+/// serving the next request.
+#[tokio::test]
+async fn bad_bytes_and_oversized_lines_are_parse_errors_not_the_end() {
+    let mut c = start(ReplyStatus::Done);
+    c.w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\xff}\n")
+        .await
+        .unwrap();
+    assert_eq!(c.next().await["error"]["code"], PARSE_ERROR);
+    let long = vec![b'x'; MAX_MESSAGE + 10];
+    c.w.write_all(&long).await.unwrap();
+    c.w.write_all(b"\n").await.unwrap();
+    let e = c.next().await;
+    assert_eq!(e["error"]["code"], PARSE_ERROR, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than"),
+        "{e}"
+    );
+    let pong = c.request(7, "ping", json!({})).await;
+    assert!(pong.get("error").is_none(), "{pong}");
+}

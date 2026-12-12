@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::agents::exec_worker::ExecWorker;
 use crate::agents::local::{AgentSpec, LocalAgents};
@@ -189,14 +189,20 @@ where
 {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(write_loop(output, rx));
-    let mut lines = BufReader::new(input).lines();
+    let mut input = BufReader::new(input);
     let mut tasks = tokio::task::JoinSet::new();
-    while let Some(line) = lines.next_line().await? {
+    while let Some(line) = next_message(&mut input, MAX_MESSAGE).await? {
         while tasks.try_join_next().is_some() {}
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg = match serde_json::from_str::<Value>(&line) {
+        let line = match line {
+            Ok(l) if l.trim_ascii().is_empty() => continue,
+            Ok(l) => l,
+            Err(why) => {
+                let _ = tx.send(error_response(Value::Null, PARSE_ERROR, &why));
+                continue;
+            }
+        };
+        // from_slice also refuses bytes that are not UTF-8, as a parse error.
+        let msg = match serde_json::from_slice::<Value>(&line) {
             Ok(m) => m,
             Err(e) => {
                 let _ = tx.send(error_response(Value::Null, PARSE_ERROR, &e.to_string()));
@@ -213,6 +219,44 @@ where
     tasks.abort_all();
     drop(tx);
     writer.await.context("stdout writer")?
+}
+
+/// The most bytes one JSON-RPC message line may have.
+const MAX_MESSAGE: usize = 1 << 20;
+
+/// The next line as bytes, `None` at the end of input. A line over `max` bytes is read to its end
+/// and dropped, and comes back as `Err` with the reason to answer.
+async fn next_message<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Option<Result<Vec<u8>, String>>> {
+    let mut buf = Vec::new();
+    let n = (&mut *r)
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        return Ok(Some(Ok(buf)));
+    }
+    if buf.len() <= max {
+        return Ok(Some(Ok(buf))); // the last line, without a newline
+    }
+    let mut rest = Vec::new();
+    loop {
+        rest.clear();
+        let n = (&mut *r)
+            .take(64 * 1024)
+            .read_until(b'\n', &mut rest)
+            .await?;
+        if n == 0 || rest.last() == Some(&b'\n') {
+            break;
+        }
+    }
+    Ok(Some(Err(format!("message longer than {max} bytes"))))
 }
 
 async fn write_loop<W: AsyncWrite + Unpin>(
