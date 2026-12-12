@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// Default llmster base URL for this deployment (user's LAN server).
-pub const DEFAULT_SERVER_URL: &str = "http://192.168.2.227:1234";
+/// Default llmster base URL: an LM Studio-compatible server on this machine.
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:1234";
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are re, a terminal coding agent working inside the user's workspace. \

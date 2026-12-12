@@ -333,14 +333,36 @@ pub(super) fn is_public_ip(ip: &std::net::IpAddr) -> bool {
                 || v.is_broadcast()
                 || v.is_multicast()
                 || (o[0] == 100 && (64..128).contains(&o[1]))
-                || o[0] == 0)
+                || o[0] == 0
+                || o[0] >= 240 // reserved, and the broadcast address
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // IETF, documentation
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
         }
         IpAddr::V6(v) => {
             if let Some(m) = v.to_ipv4_mapped() {
                 return is_public_ip(&IpAddr::V4(m));
             }
-            let seg0 = v.segments()[0];
+            let s = v.segments();
+            // Addresses that carry an IPv4 address a gateway would reach: judged by that address.
+            let embedded = |hi: u16, lo: u16| {
+                let [a, b] = hi.to_be_bytes();
+                let [c, d] = lo.to_be_bytes();
+                IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+            };
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public_ip(&embedded(s[6], s[7])); // NAT64
+            }
+            if s[0] == 0x2002 {
+                return is_public_ip(&embedded(s[1], s[2])); // 6to4
+            }
+            let seg0 = s[0];
             !(v.is_loopback()
+                || (s[0] == 0x64 && s[1] == 0xff9b) // local-use NAT64, 64:ff9b:1::/48
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo
+                || (s[0] == 0x2001 && s[1] == 0xdb8) // documentation
+                || s[..6] == [0; 6] // IPv4-compatible, deprecated
                 || v.is_unspecified()
                 || v.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00
@@ -508,6 +530,38 @@ mod tests {
             "https://a.com/x+y=1"
         );
         assert_eq!(url_decode("a+b+c"), "a b c");
+    }
+
+    /// Ranges a gateway or a reserved block can turn into a private reach.
+    #[test]
+    fn translated_and_reserved_addresses_are_not_public() {
+        for a in [
+            "64:ff9b::a00:1",      // NAT64 of 10.0.0.1
+            "64:ff9b::7f00:1",     // NAT64 of 127.0.0.1
+            "64:ff9b:1::1",        // local-use NAT64
+            "2002:c0a8:101::1",    // 6to4 of 192.168.1.1
+            "2001:0:4136:e378::1", // Teredo
+            "2001:db8::1",
+            "::a00:1", // IPv4-compatible 10.0.0.1
+            "198.18.0.1",
+            "198.19.255.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+        ] {
+            assert!(!is_public_ip(&a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "8.8.8.8",
+            "2606:4700::1111",
+        ] {
+            assert!(is_public_ip(&a.parse().unwrap()), "{a}");
+        }
     }
 
     #[test]

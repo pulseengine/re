@@ -41,8 +41,8 @@ path = "src/lib.rs"
 # rust-version 1.89 (for rivet-yaml) makes clippy suggest let-chains for 34 nested `if let`
 # sites in upstream code. Rewriting them is churn against upstream, so the lint stays off.
 [target.'cfg(unix)'.dependencies]
-# killpg for a worker's process group (checked, no /bin/kill), and in tests waitpid and
-# kill(pid, 0). Already in the lock file through tokio.
+# O_NOFOLLOW for confined writes, killpg for a worker's process group, and in tests
+# waitpid and kill(pid, 0). Already in the lock file through tokio.
 libc = "0.2"
 
 [dev-dependencies]

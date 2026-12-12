@@ -11,8 +11,14 @@
 //! SIGINT (budget `stopped`; the turn is cancelled and the final record still written), 4 the model asked
 //! for a tool outside `--tools` (the answer, if any, is still in the final record).
 //!
+//! `--max-tokens` is checked against the usage the server reports. A call that pushes the total
+//! past the limit ends the turn as `budget` (exit 3) even when it carried the answer, which then
+//! still stands in the final record; a call without reported usage allows no further call.
+//!
 //! Tools are only the built-ins named with `--tools` (none by default), every path they
-//! take must resolve inside `--root`, and no MCP server or subagent is started.
+//! take must resolve inside `--root`, and no MCP server or subagent is started. The bash tool
+//! needs `--unconfined-shell`: its commands get a scrubbed environment but are not confined
+//! to `--root`, so it belongs only inside an outer sandbox.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -64,6 +70,10 @@ pub struct ExecArgs {
     /// Refuse a server URL that is not https, unless it is loopback
     #[arg(long)]
     pub require_https: bool,
+    /// Allow the bash tool. Its commands are not confined to --root by re (only their
+    /// environment is scrubbed): use it only inside an outer sandbox such as zwinger
+    #[arg(long)]
+    pub unconfined_shell: bool,
     /// System prompt file (default: [system] prompt from the config)
     #[arg(long)]
     pub system: Option<PathBuf>,
@@ -95,15 +105,30 @@ pub async fn run_cli(args: ExecArgs, config: Option<PathBuf>) -> i32 {
         Some(path) => match std::fs::File::create(&path) {
             Ok(f) => run(args, config, f).await,
             Err(e) => {
-                eprintln!(
-                    "re exec: cannot create the events file {}: {e}",
-                    path.display()
-                );
-                2
+                let why = format!("cannot create the events file {}: {e}", path.display());
+                eprintln!("re exec: {why}");
+                no_events_file(&args, why, std::io::stdout().lock())
             }
         },
         None => run(args, config, std::io::stdout().lock()).await,
     }
+}
+
+/// The events file could not be made: the final record still goes out on stdout, as a channel
+/// message under `--model-channel`, else as the usual record, so a reader always gets one.
+fn no_events_file<W: Write>(args: &ExecArgs, why: String, out: W) -> i32 {
+    let outcome = Outcome::bad_args(why);
+    let record = outcome.final_record(Instant::now());
+    let msg = match args.model_channel {
+        Some(_) => serde_json::to_value(crate::channel::WorkerMsg::Final {
+            v: crate::channel::VERSION,
+            record,
+        })
+        .unwrap_or(Value::Null),
+        None => record,
+    };
+    Emitter { w: out }.emit(&msg);
+    outcome.exit_code
 }
 
 pub async fn run<W: Write>(args: ExecArgs, config: Option<PathBuf>, out: W) -> i32 {
@@ -210,7 +235,7 @@ impl Setup {
         let cfg = load_config(config)?;
         let channel = model_channel(args)?;
         let prompt = read_prompt(args)?;
-        let allowed = check_tools(&args.tools)?;
+        let allowed = check_tools(&args.tools, args.unconfined_shell)?;
         let (client, model) = match &channel {
             Some(ch) => (
                 LlmClient::new("stdio:", "").with_channel(ch.clone()),
@@ -329,8 +354,19 @@ fn endpoint(
 
 /// The named config must exist; the default location is optional (a confined process may
 /// have no home directory at all), and its absence means defaults.
+/// `--config`, else a non-empty `$RE_CONFIG`, must name a file that loads; only the default
+/// location may be missing.
 pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
-    load_config_from(explicit, crate::config::config_path(None))
+    let env = std::env::var_os("RE_CONFIG").map(PathBuf::from);
+    load_config_from(
+        chosen(explicit, env.as_deref()),
+        crate::config::config_path(None),
+    )
+}
+
+/// The config path a headless run was told to use: the flag, else a non-empty `$RE_CONFIG`.
+fn chosen<'a>(explicit: Option<&'a Path>, env: Option<&'a Path>) -> Option<&'a Path> {
+    explicit.or(env.filter(|p| !p.as_os_str().is_empty()))
 }
 
 /// `explicit` must load; the default location loads only if a file is there, else defaults.
@@ -407,8 +443,9 @@ fn check_url(url: &str, require_https: bool) -> Result<()> {
     }
 }
 
-/// Canonical tool names; unknown names and `task` (no subagents in exec) are bad arguments.
-fn check_tools(tools: &[String]) -> Result<Vec<String>> {
+/// Canonical tool names; unknown names, `task` (no subagents in exec) and `bash` without
+/// `--unconfined-shell` are bad arguments.
+fn check_tools(tools: &[String], unconfined_shell: bool) -> Result<Vec<String>> {
     let tools: Vec<String> = tools
         .iter()
         .map(|t| t.trim().to_string())
@@ -421,6 +458,9 @@ fn check_tools(tools: &[String]) -> Result<Vec<String>> {
     let names = Registry::confined(PathBuf::new(), &tools).builtin_names();
     if names.iter().any(|n| n == "task") {
         bail!("the task tool (subagents) is not available in re exec");
+    }
+    if !unconfined_shell && names.iter().any(|n| n == "bash") {
+        bail!("the bash tool runs commands outside --root; it needs --unconfined-shell");
     }
     Ok(names)
 }
@@ -499,6 +539,8 @@ async fn wind_down(
         }
         Err(_) => {
             handle.abort();
+            // Let the abort finish, so guards in the turn (a shell's process group) run before exit.
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
             tally.fail("agent task did not stop after cancel".into());
             Vec::new()
         }

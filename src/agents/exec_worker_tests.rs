@@ -117,6 +117,25 @@ mod child {
         assert_eq!(out.text, want);
     }
 
+    /// Output past the stdout cap is drained: the child finishes instead of blocking on a full
+    /// pipe until the turn times out.
+    #[tokio::test]
+    async fn output_past_the_cap_is_drained_and_the_child_finishes() {
+        let (_dir, mut w) = script(
+            "flood",
+            "cat >/dev/null; head -c 17000000 /dev/zero; exit 0",
+        );
+        w.timeout = Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let out = w.run_turn("x".into()).await;
+        assert!(!out.text.contains("in time"), "{}", out.text);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn a_worker_that_cannot_start_failed() {
         let (_dir, mut w) = script("missing", "exit 0");

@@ -12,8 +12,10 @@
 //!
 //! `re exec --provider mistral` selects one. A provider entry never holds a token itself: the
 //! config may be committed, copied or printed. A secret store hands the token over either in a
-//! variable (`token_env`) or, narrower, as a file whose path is in a variable (`token_file`), so
-//! the token itself never enters any environment.
+//! variable (`token_env`) or, narrower, as a file whose path is in a variable (`token_file`).
+//! Only `token_file` keeps the token itself out of every environment; prefer it. Without
+//! `--provider`, the `[server]` endpoint takes its token from `$RE_API_TOKEN` or from
+//! `api_token` in the config file, where it does sit in an environment or in plain text.
 
 use anyhow::{Context, Result, bail};
 

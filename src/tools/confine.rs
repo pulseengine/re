@@ -38,9 +38,14 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("workspace root: {e}"))?;
-    let full = resolve(&root, p);
+    // Rebuilt from its components: a trailing `/` or `/.` would make the link checks below
+    // look through a dangling link instead of at it.
+    let full: PathBuf = resolve(&root, p).components().collect();
     let canon = match full.canonicalize() {
         Ok(c) => c,
+        // It exists but does not resolve: a dangling or looping link. Judging its parent would
+        // let a write follow the link anywhere.
+        Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(refuse()),
         Err(_) => {
             let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
                 return Err(refuse());
@@ -54,10 +59,52 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     match std::fs::metadata(&canon) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(m) if !m.is_file() => Err(format!("not a regular file: {p}")),
+        Ok(m) if links(&m) > 1 => Err(format!(
+            "hard link refused: {p} has more than one name, and a confined tool cannot see where the others are"
+        )),
         Ok(m) if m.len() > READ_FILE_CAP_BYTES => Err(format!(
             "file is larger than {READ_FILE_CAP_BYTES} bytes: {p}"
         )),
         _ => Ok(()),
+    }
+}
+
+/// Write `bytes` to `path`, replacing it. Confined, a link as the last component is refused
+/// (O_NOFOLLOW), so a link swapped in after [`check`] cannot redirect the write.
+pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
+    o.write(true).create(true);
+    #[cfg(unix)]
+    if confined {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = confined;
+    let mut f = o.open(path)?;
+    if confined && links(&f.metadata()?) > 1 {
+        return Err(std::io::Error::other(
+            "hard link refused: the file has more than one name",
+        ));
+    }
+    f.set_len(0)?;
+    f.write_all(bytes)
+}
+
+/// How many names the file has. A hard link to a file outside the workspace resolves inside
+/// it, so a confined tool refuses any file with more than one.
+pub(crate) fn links(m: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        1
     }
 }
 
@@ -170,6 +217,96 @@ mod tests {
         assert_eq!(check(&d.root, &at("in-file")), Ok(()));
     }
 
+    /// A link whose target does not exist yet must not be judged by its own parent: a
+    /// write would follow it and create the target outside the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_link_is_refused_and_no_write_escapes() {
+        let d = dirs("dangling");
+        let target = d.outside.join("planted.txt");
+        std::os::unix::fs::symlink(&target, d.root.join("dangle")).unwrap();
+        std::os::unix::fs::symlink("loop", d.root.join("loop")).unwrap();
+        for p in ["dangle", "loop"] {
+            let e = check(&d.root, &at(p)).unwrap_err();
+            assert!(
+                e.starts_with("path is not inside the workspace"),
+                "{p}: {e}"
+            );
+        }
+        let reg = Registry::confined(d.root.clone(), &["write".into(), "edit".into()]);
+        let o = reg
+            .run("write", &json!({ "path": "dangle", "content": "PWNED" }))
+            .await;
+        assert!(!o.ok, "{}", o.output);
+        assert!(!target.exists(), "the write followed the link outside");
+    }
+
+    /// A hard link to an outside file resolves inside the workspace: read, write and edit
+    /// refuse it, and the outside file is unchanged. A dangling link with a trailing `/` or
+    /// `/.` is refused like the bare link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_links_and_trailing_slashes_cannot_reach_outside() {
+        let d = dirs("hardlink");
+        std::fs::hard_link(d.outside.join("secret.txt"), d.root.join("hl")).unwrap();
+        let e = check(&d.root, &at("hl")).unwrap_err();
+        assert!(e.starts_with("hard link refused: hl"), "{e}");
+        let reg = Registry::confined(
+            d.root.clone(),
+            &[
+                "read".into(),
+                "write".into(),
+                "edit".into(),
+                "search".into(),
+            ],
+        );
+        for (tool, args) in [
+            ("read", json!({ "path": "hl" })),
+            ("write", json!({ "path": "hl", "content": "PWNED" })),
+            (
+                "edit",
+                json!({ "path": "hl", "old_string": "secret", "new_string": "PWNED" }),
+            ),
+        ] {
+            let o = reg.run(tool, &args).await;
+            assert!(
+                !o.ok && !o.output.contains("secret\n"),
+                "{tool}: {}",
+                o.output
+            );
+        }
+        let o = reg.run("search", &json!({ "pattern": "secret" })).await;
+        assert!(
+            !o.output.contains("hl"),
+            "search read the hard link: {}",
+            o.output
+        );
+        assert!(write_file(&d.root.join("hl"), b"PWNED", true).is_err());
+        let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
+        assert_eq!(kept, "secret\n");
+        std::os::unix::fs::symlink(d.outside.join("none"), d.root.join("dangle")).unwrap();
+        for p in ["dangle/", "dangle//", "./dangle/./", "dangle/."] {
+            assert!(check(&d.root, &at(p)).is_err(), "{p}");
+        }
+    }
+
+    /// Past the check, a confined write still refuses a link as its last component.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_write_does_not_follow_a_final_link() {
+        let d = dirs("nofollow");
+        let link = d.root.join("swapped");
+        std::os::unix::fs::symlink(d.outside.join("secret.txt"), &link).unwrap();
+        assert!(write_file(&link, b"PWNED", true).is_err());
+        let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
+        assert_eq!(kept, "secret\n");
+        write_file(&d.root.join("plain.txt"), b"ok", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.root.join("plain.txt")).unwrap(),
+            "ok"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlinked_workspace_root_still_works() {
@@ -230,6 +367,78 @@ mod tests {
             Registry::confined(d.root.clone(), &only).builtin_names(),
             ["search", "read"]
         );
+    }
+
+    /// A confined run's shell commands keep only a few variables: the test process holds
+    /// cargo's, and none of them reaches the command.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_shell_gets_a_scrubbed_environment() {
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "precondition"
+        );
+        let d = dirs("env");
+        let o = Registry::confined(d.root.clone(), &["bash".into()])
+            .run("bash", &json!({ "command": "env" }))
+            .await;
+        assert!(o.ok, "{}", o.output);
+        assert!(!o.output.contains("CARGO"), "{}", o.output);
+        assert!(o.output.contains("PATH="), "{}", o.output);
+        let o = Registry::new(d.root.clone(), &["bash".into()])
+            .run("bash", &json!({ "command": "env" }))
+            .await;
+        assert!(
+            o.output.contains("CARGO"),
+            "interactive runs keep the environment"
+        );
+    }
+
+    /// What a confined command starts in the background dies with it when it times out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_commands_background_processes_die_with_it() {
+        let d = dirs("pgroup");
+        let o = Registry::confined(d.root.clone(), &["bash".into()])
+            .run(
+                "bash",
+                &json!({ "command": "sleep 30 & echo $! > pid.txt; wait", "timeout": 1 }),
+            )
+            .await;
+        assert!(!o.ok && o.output.contains("timed out"), "{}", o.output);
+        let pid: libc::pid_t = std::fs::read_to_string(d.root.join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: signal 0 only checks that the process exists.
+            (unsafe { libc::kill(pid, 0) }) != 0
+        });
+        assert!(gone, "the background sleep outlived the command");
+    }
+
+    /// A dropped tool call (a cancelled turn) kills the command's background processes too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_commands_background_processes_die_with_it() {
+        let d = dirs("pgdrop");
+        let reg = Registry::confined(d.root.clone(), &["bash".into()]);
+        let args = json!({ "command": "sleep 30 & echo $! > pid.txt; wait", "timeout": 60 });
+        let run = reg.run("bash", &args);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), run).await;
+        let pid: libc::pid_t = std::fs::read_to_string(d.root.join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: signal 0 only checks that the process exists.
+            (unsafe { libc::kill(pid, 0) }) != 0
+        });
+        assert!(gone, "the background sleep outlived the dropped command");
     }
 
     #[tokio::test]

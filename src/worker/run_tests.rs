@@ -66,8 +66,9 @@ ask*)
   fin '{"status":"answered","exit_code":0,"answer":"asked"}'
   exit 0 ;;
 chatter*)
-  echo '{"type":"start"}'
+  # The file first: once the line below is out, the parent may kill this process at once.
   echo chatter > chatter.txt
+  echo '{"type":"start"}'
   sleep 30 ;;
 stall*)
   trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
@@ -319,6 +320,15 @@ async fn zwinger_gets_the_checked_profile_and_re_its_exec_arguments() {
     run(&spec).await.unwrap();
     let argv = std::fs::read_to_string(spec.workers_dir.join("argv2.d/argv.txt")).unwrap();
     assert!(!argv.contains("--tools"), "{argv}");
+    assert!(!argv.contains("--unconfined-shell"), "{argv}");
+    spec.tools = vec!["read".into(), "bash".into()];
+    spec.name = "argv3".into();
+    run(&spec).await.unwrap();
+    let argv = std::fs::read_to_string(spec.workers_dir.join("argv3.d/argv.txt")).unwrap();
+    assert!(
+        argv.contains("--unconfined-shell"),
+        "a bash task runs under zwinger: {argv}"
+    );
 }
 
 #[tokio::test]
