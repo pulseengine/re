@@ -445,6 +445,43 @@ mod tests {
         );
     }
 
+    /// A confined run's curl gets only the shell's variables and the proxy and CA settings: a
+    /// planted token and cargo's variables do not reach the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_curl_gets_only_the_shell_and_proxy_variables() {
+        use crate::tools::{CURL_ENV, SHELL_ENV, keep_only};
+        let d = dirs("curlenv");
+        let curl = Registry::confined(d.root.clone(), &["web_fetch".into()]).curl();
+        let set: Vec<String> = curl
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(set.iter().any(|k| k == "PATH"), "{set:?}");
+        for k in &set {
+            assert!(
+                SHELL_ENV.contains(&k.as_str()) || CURL_ENV.contains(&k.as_str()),
+                "{k}"
+            );
+        }
+        let mut env = tokio::process::Command::new("/usr/bin/env");
+        env.env("RE_API_TOKEN", "planted-0451");
+        keep_only(&mut env, &[SHELL_ENV, CURL_ENV]);
+        let out = String::from_utf8(env.output().await.unwrap().stdout).unwrap();
+        assert!(
+            !out.contains("planted-0451") && !out.contains("CARGO"),
+            "{out}"
+        );
+        assert!(out.contains("PATH="), "{out}");
+        let open = Registry::new(d.root.clone(), &["web_fetch".into()]).curl();
+        assert_eq!(
+            open.as_std().get_envs().count(),
+            0,
+            "interactive: inherited as before"
+        );
+    }
+
     /// What a confined command starts in the background dies with it when it times out.
     #[cfg(unix)]
     #[tokio::test]

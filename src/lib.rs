@@ -10,6 +10,7 @@ pub mod diff;
 pub mod eval;
 pub mod exec;
 pub mod exec_prompt;
+pub mod harden;
 pub mod llmster;
 pub mod lsp;
 pub mod mcp;

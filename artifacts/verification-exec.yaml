@@ -113,3 +113,21 @@ artifacts:
     links:
       - type: verifies
         target: REQ-EXEC-017
+
+  - id: VER-EXEC-019
+    type: verification
+    title: A child shell cannot read a non-dumpable parent's environment or memory
+    status: draft
+    description: >
+      Linux: a helper process plants a token in its environment; while dumpable, a child shell
+      reads it from /proc/$PPID/environ (the control), and after not_dumpable it reads neither
+      the token from environ nor a byte of /proc/$PPID/mem. Elsewhere the call reports that it
+      did nothing. Runs on the Linux CI job. A confined registry's curl passes on only the shell and proxy
+      variables; a planted token and cargo's variables do not reach the child.
+    fields:
+      method: automated-test
+      test-name: a_child_shell_cannot_read_a_non_dumpable_parents_environment, elsewhere_it_reports_that_it_did_nothing, a_confined_curl_gets_only_the_shell_and_proxy_variables
+      test-location: src/harden_tests.rs, src/tools/confine.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-019

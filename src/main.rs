@@ -98,11 +98,16 @@ enum AuthCmd {
 async fn main() {
     let cli = Cli::parse();
     re::tls::install_provider();
-    // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
-    init_logging(matches!(
+    let headless = matches!(
         cli.command,
         Some(Command::Exec(_) | Command::Worker { .. } | Command::McpServe(_))
-    ));
+    );
+    if headless {
+        // A shell the model runs must not read the token from this process (Linux).
+        re::harden::not_dumpable();
+    }
+    // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
+    init_logging(headless);
 
     if let Err(e) = run(cli).await {
         eprintln!("re: error: {e:#}");
