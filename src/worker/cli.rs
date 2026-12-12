@@ -22,6 +22,8 @@
 //! request_timeout_secs: 120          # one provider request
 //! prices_file: prices.yaml          # optional, relative to the task file; see `meter`
 //! max_cost: 0.50                     # optional, in the table's currency; needs prices_file
+//! deny: [/srv/secrets]               # optional: absolute paths denied read and write; the
+//!                                    # pre-flight check must confirm zwinger refuses both
 //! ```
 //!
 //! The report goes to stdout as one JSON object. Exit 0 done, 3 incomplete, 1 failed, 2 for a
@@ -71,6 +73,10 @@ pub struct Task {
     pub prices_file: Option<PathBuf>,
     #[serde(default)]
     pub max_cost: Option<f64>,
+    /// Absolute paths the worker must neither read nor write, on top of the token files. A path
+    /// that does not exist is skipped: the worker cannot create it (no write grant there).
+    #[serde(default)]
+    pub deny: Vec<PathBuf>,
 }
 
 fn main_branch() -> String {
@@ -121,6 +127,23 @@ pub fn load(path: &Path) -> Result<Task> {
 
 /// The run spec for `task`, read from `dir` (the task file's directory), with the provider
 /// from `config` and `re_bin` as the worker binary.
+/// What the worker's profile denies: every provider's token file and the task's `deny` paths
+/// that exist. A relative `deny` path is refused.
+fn denied(providers: &[crate::provider::ProviderConfig], deny: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = secrets(providers);
+    for p in deny {
+        if !p.is_absolute() {
+            bail!("deny: {} is not an absolute path", p.display());
+        }
+        if p.exists() {
+            out.push(p.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// The token files of every configured provider, not only the task's: each as an absolute path
 /// and, when it is a link, as the file it points to too.
 fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<PathBuf> {
@@ -187,7 +210,7 @@ pub fn spec(
         zwinger: task.zwinger,
         re_bin,
         upstream,
-        secrets: secrets(&config.providers),
+        secrets: denied(&config.providers, &task.deny)?,
     })
 }
 

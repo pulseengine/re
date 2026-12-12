@@ -48,7 +48,8 @@ pub struct Spec {
     pub zwinger: PathBuf,
     pub re_bin: PathBuf,
     pub upstream: Upstream,
-    /// Files the worker must never read, such as the provider's token file; denied by its profile.
+    /// Paths the worker must neither read nor write: the token files and the task's `deny` list.
+    /// Its profile denies them and the pre-flight check proves zwinger refuses them.
     pub secrets: Vec<PathBuf>,
 }
 
@@ -145,7 +146,8 @@ fn capped(mut report: Report) -> Report {
 }
 
 /// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
-/// the output directory are writable.
+/// the output directory are writable, and that every path in `spec.secrets` is neither readable
+/// nor writable.
 async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
     std::fs::write(dir.join("config.toml"), "")?;
     let out = out_dir(dir);
@@ -168,6 +170,22 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
     profile::check(&spec.zwinger, &path, &want)
         .await?
         .verdict()?;
+    // Every path the worker must not touch: zwinger must refuse both read and write on it.
+    let probe: Vec<String> = spec
+        .secrets
+        .iter()
+        .flat_map(|p| {
+            [
+                format!("read:{}", p.display()),
+                format!("write:{}", p.display()),
+            ]
+        })
+        .collect();
+    if !probe.is_empty() {
+        profile::check(&spec.zwinger, &path, &probe)
+            .await?
+            .refuses_all(probe.len())?;
+    }
     Ok(path)
 }
 

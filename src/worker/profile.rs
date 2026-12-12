@@ -127,6 +127,36 @@ pub struct Require {
 }
 
 impl Check {
+    /// Ok when zwinger would confine and refuses every one of the `asked` accesses: the
+    /// pre-flight proof that the denied paths stay out of the worker's reach.
+    pub fn refuses_all(&self, asked: usize) -> Result<()> {
+        if self.schema != "zwinger-check/1" {
+            bail!("zwinger check: unknown schema {}", self.schema);
+        }
+        if self.result == "refused" {
+            bail!(
+                "zwinger refuses the worker profile: {}",
+                self.refusal.as_deref().unwrap_or("no reason given")
+            );
+        }
+        let allowed: Vec<String> = self
+            .requires
+            .iter()
+            .filter(|r| r.allowed)
+            .map(|r| format!("{} {}", r.access, r.path))
+            .collect();
+        if !allowed.is_empty() {
+            bail!("worker profile does not deny: {}", allowed.join("; "));
+        }
+        if self.requires.len() != asked {
+            bail!(
+                "zwinger check answered {} of {asked} denied accesses",
+                self.requires.len()
+            );
+        }
+        Ok(())
+    }
+
     /// Ok when zwinger would confine and every required access is granted.
     pub fn verdict(&self) -> Result<()> {
         if self.schema != "zwinger-check/1" {
