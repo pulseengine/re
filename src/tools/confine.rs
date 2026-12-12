@@ -59,7 +59,9 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     match std::fs::metadata(&canon) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(m) if !m.is_file() => Err(format!("not a regular file: {p}")),
-        Ok(m) if links(&m) > 1 => Err(format!("file has other hard links: {p}")),
+        Ok(m) if links(&m) > 1 => Err(format!(
+            "hard link refused: {p} has more than one name, and a confined tool cannot see where the others are"
+        )),
         Ok(m) if m.len() > READ_FILE_CAP_BYTES => Err(format!(
             "file is larger than {READ_FILE_CAP_BYTES} bytes: {p}"
         )),
@@ -83,7 +85,9 @@ pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::
     let _ = confined;
     let mut f = o.open(path)?;
     if confined && links(&f.metadata()?) > 1 {
-        return Err(std::io::Error::other("file has other hard links"));
+        return Err(std::io::Error::other(
+            "hard link refused: the file has more than one name",
+        ));
     }
     f.set_len(0)?;
     f.write_all(bytes)
@@ -246,7 +250,7 @@ mod tests {
         let d = dirs("hardlink");
         std::fs::hard_link(d.outside.join("secret.txt"), d.root.join("hl")).unwrap();
         let e = check(&d.root, &at("hl")).unwrap_err();
-        assert!(e.contains("hard links"), "{e}");
+        assert!(e.starts_with("hard link refused: hl"), "{e}");
         let reg = Registry::confined(
             d.root.clone(),
             &["read".into(), "write".into(), "edit".into()],

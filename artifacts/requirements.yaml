@@ -1021,7 +1021,7 @@ artifacts:
     title: A confined write stays inside the workspace through links
     status: draft
     description: >
-      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused, and a confined write or edit shall not follow a link as the last component.
+      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused with a message that says so, and a confined write or edit shall not follow a link as the last component. Known limit: this also refuses legitimate hard links inside the workspace (pnpm stores, worktrees made with cp -al, some build outputs).
     fields:
       priority: must
       category: constraint
