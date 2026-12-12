@@ -131,3 +131,21 @@ artifacts:
     links:
       - type: verifies
         target: REQ-EXEC-019
+
+  - id: VER-EXEC-018
+    type: verification
+    title: The handle walk stops at a link swapped in for a directory or a file
+    status: draft
+    description: >
+      After a first read succeeds, sub/ is replaced by a link to a directory outside; a read,
+      a write and a write into new directories through it all fail, and nothing outside
+      changes. A link as the last component and a .. are refused, a . is skipped, a write
+      creates missing directories beneath the handle, and a FIFO is refused without blocking.
+      Removing O_NOFOLLOW from the directory step or from the last component turns a test red.
+    fields:
+      method: automated-test
+      test-name: a_directory_swapped_for_a_link_stops_the_walk, a_final_link_and_a_parent_name_are_refused, a_write_makes_missing_directories_beneath_the_handle, a_fifo_is_refused_without_blocking
+      test-location: src/tools/beneath.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-018

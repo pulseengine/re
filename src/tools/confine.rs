@@ -84,22 +84,96 @@ fn not_yet(full: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Write `bytes` to `path`, replacing it. Confined, a link as the last component is refused
-/// (O_NOFOLLOW), so a link swapped in after [`check`] cannot redirect the write.
-pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
-    o.write(true).create(true);
+/// What a confined tool opens a file for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Want {
+    Read,
+    /// Write, creating the file and any missing directory on the way.
+    Write,
+}
+
+/// Open `path` for a confined tool. Its place inside `root` is worked out again (a path that
+/// does not exist yet by its nearest existing ancestor); then, on unix, every component is
+/// opened from the workspace handle without following links. A link swapped in at any point
+/// after [`check`] stops the open instead of leading outside.
+pub(super) fn open_in(root: &Path, path: &Path, want: Want) -> std::io::Result<std::fs::File> {
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not inside the workspace",
+        )
+    };
+    let root = root.canonicalize()?;
+    let full: PathBuf = path.components().collect();
+    let canon = match full.canonicalize() {
+        Ok(c) => c,
+        Err(e) if want == Want::Read => return Err(e),
+        Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(outside()),
+        Err(_) => not_yet(&full).ok_or_else(outside)?,
+    };
+    let rel = canon.strip_prefix(&root).map_err(|_| outside())?;
     #[cfg(unix)]
-    if confined {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+    {
+        super::beneath::open(&root, rel, want)
     }
     #[cfg(not(unix))]
-    let _ = confined;
-    let mut f = o.open(path)?;
-    if confined && links(&f.metadata()?) > 1 {
+    {
+        let _ = rel;
+        let mut o = std::fs::OpenOptions::new();
+        if want == Want::Write {
+            if let Some(p) = canon.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            o.write(true).create(true);
+        } else {
+            o.read(true);
+        }
+        o.open(&canon)
+    }
+}
+
+/// Read `path` as text. Confined (`Some(root)`), it is opened with [`open_in`], must have one
+/// name, and is read up to the size cap.
+pub(super) fn read_text(path: &Path, confined: Option<&Path>) -> std::io::Result<String> {
+    use std::io::Read;
+    let Some(root) = confined else {
+        return std::fs::read_to_string(path);
+    };
+    let f = open_in(root, path, Want::Read)?;
+    if links(&f.metadata()?) > 1 {
+        return Err(std::io::Error::other(
+            "hard link refused: the file has more than one name",
+        ));
+    }
+    let mut s = String::new();
+    f.take(READ_FILE_CAP_BYTES + 1).read_to_string(&mut s)?;
+    if s.len() as u64 > READ_FILE_CAP_BYTES {
+        return Err(std::io::Error::other(format!(
+            "file is larger than {READ_FILE_CAP_BYTES} bytes"
+        )));
+    }
+    Ok(s)
+}
+
+/// Write `bytes` to `path`, replacing it. Confined (`Some(root)`), the file and any missing
+/// directory are opened with [`open_in`], so nothing swapped in after [`check`] can redirect
+/// the write.
+pub(super) fn write_file(
+    path: &Path,
+    bytes: &[u8],
+    confined: Option<&Path>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
+    let mut f = match confined {
+        Some(root) => open_in(root, path, Want::Write)?,
+        None => std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?,
+    };
+    if confined.is_some() && links(&f.metadata()?) > 1 {
         return Err(std::io::Error::other(
             "hard link refused: the file has more than one name",
         ));
@@ -332,7 +406,7 @@ mod tests {
             "search read the hard link: {}",
             o.output
         );
-        assert!(write_file(&d.root.join("hl"), b"PWNED", true).is_err());
+        assert!(write_file(&d.root.join("hl"), b"PWNED", Some(&d.root)).is_err());
         let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
         assert_eq!(kept, "secret\n");
         std::os::unix::fs::symlink(d.outside.join("none"), d.root.join("dangle")).unwrap();
@@ -348,10 +422,10 @@ mod tests {
         let d = dirs("nofollow");
         let link = d.root.join("swapped");
         std::os::unix::fs::symlink(d.outside.join("secret.txt"), &link).unwrap();
-        assert!(write_file(&link, b"PWNED", true).is_err());
+        assert!(write_file(&link, b"PWNED", Some(&d.root)).is_err());
         let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
         assert_eq!(kept, "secret\n");
-        write_file(&d.root.join("plain.txt"), b"ok", true).unwrap();
+        write_file(&d.root.join("plain.txt"), b"ok", Some(&d.root)).unwrap();
         assert_eq!(
             std::fs::read_to_string(d.root.join("plain.txt")).unwrap(),
             "ok"
