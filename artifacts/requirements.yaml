@@ -1015,3 +1015,43 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-WORKER-015
+    type: requirement
+    title: Paths the task denies are proven refused before a worker starts
+    status: draft
+    description: >
+      A task file shall be able to list absolute paths in `deny`; each one that exists shall
+      join the token files in the worker profile's deny list, and a relative one shall stop the
+      task. Before the worker starts, zwinger's pre-flight check shall be asked for read and
+      write on every denied path and shall refuse all of them, with an answer for each; if any
+      is allowed or unanswered, the run shall fail without starting the worker.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: CC-010
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T06:30:00Z
+
+  - id: REQ-WORKER-016
+    type: requirement
+    title: re --version names the build commit when the build sets one
+    status: draft
+    description: >
+      `re --version` shall print the crate version and, when the build set RE_BUILD_SHA to a
+      hex value, that commit in parentheses. The value shall be read at compile time, with no
+      git call during the build, so two builds of one commit with the same value can be
+      compared byte for byte.
+    fields:
+      priority: should
+      category: functional
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T06:30:00Z

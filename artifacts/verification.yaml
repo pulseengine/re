@@ -287,3 +287,36 @@ artifacts:
     links:
       - type: verifies
         target: REQ-WORKER-014
+
+  - id: VER-WORKER-015
+    type: verification
+    title: A denied 1777 directory is proven refused; a path zwinger allows stops the run
+    status: draft
+    description: >
+      Partial: a 1777 directory in the deny list lands in the profile's deny list and the run
+      completes; a path the (fake) zwinger allows fails the run before the worker starts, with
+      the path named. The task's deny list keeps absolute paths that exist and refuses a
+      relative one. The refusal verdict needs every probe answered and none allowed. Under a
+      real zwinger only on a host that has it (ignored otherwise).
+    fields:
+      method: automated-test
+      test-name: denied_paths_are_proven_refused_before_the_worker_starts, the_task_deny_list_is_absolute_and_skips_missing_paths, refuses_all_needs_every_probe_refused_and_answered, zwinger_accepts_the_profile_and_grants_only_the_worktree
+      test-location: src/worker/run_tests.rs, src/worker/cli_tests.rs, src/worker/profile_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-015
+
+  - id: VER-WORKER-016
+    type: verification
+    title: The version line with and without a build commit
+    status: draft
+    description: >
+      The version line is the crate version alone without a value or with a non-hex one, and
+      carries a hex commit in parentheses when one is given.
+    fields:
+      method: automated-test
+      test-name: the_version_line_carries_a_build_commit_when_one_is_set
+      test-location: src/lib.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-016
