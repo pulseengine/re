@@ -337,7 +337,7 @@ struct Limits {
 /// Serve the worker until it ends. Silence for `no_progress`, or reaching `until`, sends
 /// SIGTERM, and `grace` after that the group is killed. A protocol violation kills it at once.
 async fn watch(
-    mut g: Group,
+    g: Group,
     io: (ChildStdout, ChildStdin),
     host: &mut Host,
     limits: Limits,
@@ -373,11 +373,20 @@ async fn watch(
         Err(Violation(why)) => {
             signal_group(g.pgid, libc::SIGKILL);
             o.error = Some(format!("killed for breaking the model channel: {why}"));
+            // Its work is not committed however it ended: it may have exited before the kill.
+            o.untrusted = Some("it broke the model channel".into());
         }
         Ok(_) => {}
     }
     drop(input);
-    // A worker that lingers after its final record gets the grace period, then the kill.
+    reap(g, &mut o, grace).await;
+    o
+}
+
+/// Wait for zwinger (a worker that lingers after its final record gets the grace period, then
+/// the kill), mark the worktree untrusted if a process may still write in it, and end the
+/// group, its keeper and the log copy.
+async fn reap(mut g: Group, o: &mut Outcome, grace: Duration) {
     let status = match tokio::time::timeout(grace, g.child.wait()).await {
         Ok(s) => s,
         Err(_) => {
@@ -389,10 +398,11 @@ async fn watch(
             }
         }
     };
-    o.untrusted = match &status {
+    let ended = match &status {
         Ok(s) => session_left(s),
         Err(e) => Some(format!("the parent could not wait for zwinger: {e}")),
     };
+    o.untrusted = o.untrusted.take().or(ended);
     o.exit_code = status.ok().and_then(|s| s.code());
     // Anything the worker left in its group goes too, before the parent commits. The keeper
     // is still unreaped, so the group id is still this group's.
@@ -401,7 +411,6 @@ async fn watch(
     let _ = tokio::time::timeout(grace, g.keeper.wait()).await;
     // The log is complete once every holder of the pipe is gone; a stray one gets the grace.
     let _ = tokio::time::timeout(grace, g.log).await;
-    o
 }
 
 /// zwinger exits 75 when it could not end every process of the session. If it exits 75, or

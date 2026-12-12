@@ -978,7 +978,8 @@ artifacts:
       while a request waits on the provider; after the stop it shall accept only the final
       record. It shall signal the worker's process group with a checked call, bound every
       wait after a kill, keep at most 1 MiB of the worker's stderr while draining the rest,
-      and keep a partly read line across a cut-off read.
+      and keep a partly read line across a cut-off read. A worker that breaks the model channel
+      shall not have its work committed, whether the kill reaches it or it has already exited.
     fields:
       priority: must
       category: constraint
