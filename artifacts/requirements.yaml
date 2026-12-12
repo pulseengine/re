@@ -1058,7 +1058,7 @@ artifacts:
     title: The shell tool is an explicit choice with a scrubbed environment
     status: draft
     description: >
-      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
+      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. The group shall also be killed when re itself is killed outright (SIGKILL, no destructor runs): it is led by a watchdog holding a pipe only re can write to, which kills the group when the pipe closes. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
     fields:
       priority: must
       category: constraint

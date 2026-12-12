@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 mod beneath;
 pub(crate) mod confine;
+#[cfg(unix)]
+mod watchdog;
 mod websearch;
 
 pub mod subagent;
@@ -386,12 +388,15 @@ impl Registry {
             None
         };
 
-        // Confined, the command leads its own process group, so what it starts in the
-        // background is killed with it (below) instead of outliving the run.
+        // Confined, the command runs in a process group led by a watchdog, so what it starts in
+        // the background is killed with it (below), and also if re itself is killed outright.
         #[cfg(unix)]
-        if self.confined {
-            cmd.process_group(0);
-        }
+        let (_watch, lead) = match self.confined {
+            true => watchdog::lead(&mut cmd),
+            false => (None, None),
+        };
+        #[cfg(not(unix))]
+        let lead: Option<u32> = None;
         let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
@@ -406,7 +411,10 @@ impl Registry {
             Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
         };
         // Killed when this future ends in any way: done, timed out, or dropped by a cancel.
-        let _group = child.id().filter(|_| self.confined).map(GroupGuard);
+        let _group = lead
+            .or(child.id())
+            .filter(|_| self.confined)
+            .map(GroupGuard);
 
         let waited =
             tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
@@ -419,28 +427,7 @@ impl Registry {
                 lsp_before: None,
             },
             Ok(Err(e)) => ToolOutcome::err(format!("shell failed: {e}")),
-            Ok(Ok(out)) => {
-                let code = out.status.code().unwrap_or(-1);
-                let stdout = cap_stream(&String::from_utf8_lossy(&out.stdout));
-                let stderr = cap_stream(&String::from_utf8_lossy(&out.stderr));
-                let mut parts = vec![format!("exit code: {code}")];
-                if !stdout.is_empty() {
-                    parts.push(format!("stdout:\n{stdout}"));
-                }
-                if !stderr.is_empty() {
-                    parts.push(format!("stderr:\n{stderr}"));
-                }
-                if parts.len() == 1 {
-                    parts.push("(no output)".into());
-                }
-                ToolOutcome {
-                    lsp_before: before,
-                    ok: code == 0,
-                    output: cap(&parts.join("\n")),
-                    diff: None,
-                    summary: bash_summary(code, &stdout, &stderr),
-                }
-            }
+            Ok(Ok(out)) => bash_outcome(&out, before),
         }
     }
 
@@ -1186,6 +1173,30 @@ fn do_read(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<
 }
 
 /// Kills the process group it names when dropped.
+/// A finished command's exit code, stdout and stderr as the tool's result.
+fn bash_outcome(out: &std::process::Output, before: Option<FileStamp>) -> ToolOutcome {
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = cap_stream(&String::from_utf8_lossy(&out.stdout));
+    let stderr = cap_stream(&String::from_utf8_lossy(&out.stderr));
+    let mut parts = vec![format!("exit code: {code}")];
+    if !stdout.is_empty() {
+        parts.push(format!("stdout:\n{stdout}"));
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("stderr:\n{stderr}"));
+    }
+    if parts.len() == 1 {
+        parts.push("(no output)".into());
+    }
+    ToolOutcome {
+        lsp_before: before,
+        ok: code == 0,
+        output: cap(&parts.join("\n")),
+        diff: None,
+        summary: bash_summary(code, &stdout, &stderr),
+    }
+}
+
 struct GroupGuard(u32);
 
 impl Drop for GroupGuard {

@@ -35,11 +35,11 @@ artifacts:
     title: The shell tool's gate, environment, stdin and process group
     status: draft
     description: >
-      Partial: bash is refused without the flag in exec and mcp-serve and passed on with it; a confined command sees none of the test process's cargo variables, reads a closed stdin, and its background processes die with it on a timeout and when the tool call is dropped. Not covered: re exec's own exit after a cancel grace period.
+      Partial: bash is refused without the flag in exec and mcp-serve and passed on with it; a confined command sees none of the test process's cargo variables, reads a closed stdin, and its background processes die with it on a timeout and when the tool call is dropped. When the re process itself is SIGKILLed mid-command, a background job dies within 5 s; without the watchdog it survives (checked by removing it). Not covered: re exec's own exit after a cancel grace period.
     fields:
       method: automated-test
-      test-name: bash_needs_the_unconfined_shell_flag, bash_needs_the_unconfined_shell_flag_and_passes_it_on, a_confined_shell_gets_a_scrubbed_environment, bash_commands_never_read_res_stdin, a_confined_commands_background_processes_die_with_it, a_dropped_commands_background_processes_die_with_it
-      test-location: src/exec_tests.rs, src/mcp_serve_tests.rs, src/tools/confine.rs, src/tools/mod.rs
+      test-name: bash_needs_the_unconfined_shell_flag, bash_needs_the_unconfined_shell_flag_and_passes_it_on, a_confined_shell_gets_a_scrubbed_environment, bash_commands_never_read_res_stdin, a_confined_commands_background_processes_die_with_it, a_dropped_commands_background_processes_die_with_it, a_background_job_dies_when_re_is_killed_outright
+      test-location: src/exec_tests.rs, src/mcp_serve_tests.rs, src/tools/confine.rs, src/tools/mod.rs, src/tools/watchdog.rs
     links:
       - type: verifies
         target: REQ-EXEC-012
