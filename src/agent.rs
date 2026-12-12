@@ -108,7 +108,8 @@ pub enum AgentEvent {
     /// (see [`Agent::set_max_steps`]). The history is rolled back as on cancel.
     StepLimit(u32),
     /// The turn was stopped before its next model call because its calls so far used more
-    /// than `max_tokens` prompt + completion tokens (see [`Agent::set_max_tokens`]). The
+    /// than `max_tokens` prompt + completion tokens (see [`Agent::set_max_tokens`]). A call
+    /// that reported no usage also stops the turn before the next one: the limit cannot be checked. The
     /// history is rolled back as on cancel.
     TokenLimit(u64),
 }
@@ -183,6 +184,8 @@ impl Agent {
         let mut decode_ns: u128 = 0;
         let mut steps: u32 = 0;
         let mut used: u64 = 0;
+        // A call that reported no usage leaves --max-tokens uncheckable: no further call.
+        let mut unmetered = false;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -195,8 +198,13 @@ impl Agent {
                 let _ = tx.send(AgentEvent::StepLimit(max));
                 return Ok((history, last_usage, None));
             }
-            if let Some(max) = self.max_tokens.filter(|m| used > *m) {
+            if let Some(max) = self.max_tokens.filter(|m| used > *m || unmetered) {
                 self.abort(&mut history, start_len);
+                if unmetered {
+                    let note =
+                        "the server reported no token usage, so the token limit cannot be checked";
+                    let _ = tx.send(AgentEvent::Note(NoteKind::Info, note.into()));
+                }
                 let _ = tx.send(AgentEvent::TokenLimit(max));
                 return Ok((history, last_usage, None));
             }
@@ -309,6 +317,7 @@ impl Agent {
             }
 
             last_usage = turn.usage.or(last_usage);
+            unmetered |= turn.usage.is_none();
             if let Some((prompt, completion)) = turn.usage {
                 used += prompt + completion;
                 let _ = tx.send(AgentEvent::Usage { prompt, completion });

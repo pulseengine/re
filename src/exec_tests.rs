@@ -818,3 +818,52 @@ fn bash_needs_the_unconfined_shell_flag() {
     assert_eq!(check_tools(&bash, true).unwrap(), ["bash"]);
     assert_eq!(check_tools(&["read".into()], false).unwrap(), ["read"]);
 }
+
+/// A server that reports no usage leaves --max-tokens uncheckable, so the turn makes no
+/// further call after one without usage. Without a limit the same server is used as before.
+#[tokio::test]
+async fn a_token_limit_allows_no_call_after_one_without_usage() {
+    let no_usage = |reply: Reply| match reply {
+        Reply::Sse(s) => Reply::Sse(
+            s.lines()
+                .filter(|l| !l.contains("\"usage\""))
+                .map(|l| format!("{l}\n"))
+                .collect(),
+        ),
+        other => other,
+    };
+    for (limit, calls) in [(Some(1_000_000), 1), (None, 2)] {
+        let w = ws("unmetered");
+        let s = stub(vec![
+            no_usage(tool_call("read", json!({"path":"a.txt"}), (1, 1))),
+            no_usage(text("done", (1, 1))),
+        ])
+        .await;
+        let tools = Registry::confined(w.root.clone(), &["read".to_string()]);
+        let mut agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+        agent.set_max_tokens(limit);
+        let turn = TurnConfig {
+            model: "m".into(),
+            params: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                max_tokens: None,
+            },
+            system_prompt: String::new(),
+            reasoning_effort: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent
+            .run_turn(Vec::new(), "go", &turn, tx, cancel)
+            .await
+            .unwrap();
+        assert_eq!(s.requests().len(), calls, "limit {limit:?}");
+        let mut limited = false;
+        while let Ok(ev) = rx.try_recv() {
+            limited |= matches!(ev, AgentEvent::TokenLimit(_));
+        }
+        assert_eq!(limited, limit.is_some(), "limit {limit:?}");
+    }
+}

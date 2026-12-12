@@ -11,6 +11,10 @@
 //! SIGINT (budget `stopped`; the turn is cancelled and the final record still written), 4 the model asked
 //! for a tool outside `--tools` (the answer, if any, is still in the final record).
 //!
+//! `--max-tokens` is checked against the usage the server reports. A call that pushes the total
+//! past the limit ends the turn as `budget` (exit 3) even when it carried the answer, which then
+//! still stands in the final record; a call without reported usage allows no further call.
+//!
 //! Tools are only the built-ins named with `--tools` (none by default), every path they
 //! take must resolve inside `--root`, and no MCP server or subagent is started. The bash tool
 //! needs `--unconfined-shell`: its commands get a scrubbed environment but are not confined
