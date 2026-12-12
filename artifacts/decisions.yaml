@@ -29,3 +29,37 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-11T12:00:00Z
+
+  - id: DD-002
+    type: design-decision
+    title: An approval is an asynchronous card; the run parks and resumes on the answer
+    status: draft
+    description: >
+      When a re run needs an owner's yes, it must not block on a terminal prompt. It posts an
+      approval card and parks that task; the run resumes when an answer arrives, from any
+      surface that shows the card: an inline, non-blocking popup in the terminal, warte's web
+      UI, or the owner's phone. Without warte, re's own CLI must show and answer the same card
+      locally (standalone first).
+    fields:
+      decision: >
+        One card record shared with warte, posted and answered through warte's surface API;
+        re parks the task that asked and keeps any other work going. re builds against that
+        seam (a seam block in warte's rivet, the provider's, once warte publishes the
+        record and the API), not a re-only prompt.
+      rationale: >
+        A blocking prompt stops the agent until someone is at that terminal, and it is the one
+        surface that cannot be answered away from the desk. A card is asynchronous: the owner
+        answers where they are, and other tasks continue. A shared record keeps the terminal,
+        web and phone answers the same grant, so no surface can approve what another refused.
+      alternatives: >
+        A terminal prompt (blocks, local only); a re-only card format (a second record warte
+        would have to translate, and a seam nobody checks).
+    links:
+      - type: satisfies
+        target: REQ-APPROVAL-001
+      - type: satisfies
+        target: REQ-APPROVAL-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T08:00:00Z

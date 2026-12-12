@@ -93,6 +93,7 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
+    re::tls::install_provider();
     // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
     init_logging(matches!(
         cli.command,

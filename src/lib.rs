@@ -18,6 +18,7 @@ pub mod openai;
 pub mod project_notes;
 pub mod provider;
 pub mod session;
+pub mod tls;
 pub mod tools;
 pub mod tui;
 pub mod worker;

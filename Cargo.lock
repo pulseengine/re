@@ -1907,6 +1907,7 @@ name = "re"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "bytes",
  "clap",
  "crossterm",
@@ -1919,6 +1920,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rivet-yaml",
+ "rustls",
  "serde",
  "serde_json",
  "similar",
