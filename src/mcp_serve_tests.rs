@@ -32,11 +32,24 @@ struct Client {
 }
 
 fn start(status: ReplyStatus) -> Client {
+    start_with(Arc::new(Fixed(status)))
+}
+
+/// Never answers: every turn stays running, so the queue fills.
+struct Never;
+
+impl Worker for Never {
+    fn run_turn(&self, _: String) -> BoxFuture<'static, TurnOutcome> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn start_with(worker: Arc<dyn Worker>) -> Client {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let agents: Arc<dyn Mailbox> = Arc::new(LocalAgents::new(vec![AgentSpec {
         id: AgentId("re".into()),
         description: "stub".into(),
-        worker: Arc::new(Fixed(status)),
+        worker,
     }]));
     let (sr, sw) = tokio::io::split(theirs);
     let server = tokio::spawn(serve(sr, sw, agents));
@@ -372,4 +385,44 @@ async fn bad_bytes_and_oversized_lines_are_parse_errors_not_the_end() {
     );
     let pong = c.request(7, "ping", json!({})).await;
     assert!(pong.get("error").is_none(), "{pong}");
+}
+
+/// A send past the agent's queue limit is a tool error the client can read; the server keeps
+/// serving, and a cancel makes room again.
+#[tokio::test]
+async fn a_send_to_a_full_queue_is_a_tool_error_and_the_server_keeps_serving() {
+    use crate::agents::local::MAX_PENDING;
+    let mut c = start_with(Arc::new(Never));
+    let mut first = None;
+    for i in 0..MAX_PENDING as u64 {
+        let (err, v) = c
+            .call(10 + i, "send_message", json!({ "to": "re", "body": "x" }))
+            .await;
+        assert!(!err, "send {i}: {v}");
+        first.get_or_insert(v["message_id"].clone());
+    }
+    let (err, v) = c
+        .call(
+            99,
+            "send_message",
+            json!({ "to": "re", "body": "one too many" }),
+        )
+        .await;
+    assert!(err, "{v}");
+    assert!(
+        v.to_string().contains("messages waiting; try again later"),
+        "{v}"
+    );
+    let (err, v) = c
+        .call(100, "cancel", json!({ "message_id": first.unwrap() }))
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = c
+        .call(
+            101,
+            "send_message",
+            json!({ "to": "re", "body": "room again" }),
+        )
+        .await;
+    assert!(!err, "{v}");
 }
