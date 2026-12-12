@@ -65,6 +65,63 @@ jobs:
     if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.build != 'false') }}
     uses: ./.github/workflows/ci.yml
 
+  # The worker's confinement under the real zwinger (Landlock). These tests are #[ignore]d
+  # in `cargo test` because they need zwinger; here they run unskipped, and a host where
+  # zwinger cannot start fails the job (RE_TEST_ZWINGER_REQUIRED), never skips it.
+  zwinger:
+    name: Real zwinger (Landlock)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.build != 'false') }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      ZWINGER_VERSION: "0.1.6"
+      # sha256 of zwinger-v0.1.6-x86_64-unknown-linux-musl.tar.gz, as listed in the release's
+      # cosign-signed SHA256SUMS.txt (verified against zwinger's release.yml identity).
+      ZWINGER_SHA256: 1fa20a54454d1dde49ee687a04e679cda66cee8068a793e474d81b72b105c234
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Landlock is enabled (fail, never skip)
+        run: |
+          uname -srm
+          lsm=$(cat /sys/kernel/security/lsm)
+          echo "LSMs: $lsm"
+          case ",$lsm," in
+            *,landlock,*) ;;
+            *) echo "::error::Landlock is not enabled on this host; the zwinger tests cannot run"; exit 1 ;;
+          esac
+      - name: Install zwinger (sha-pinned)
+        run: |
+          d="$RUNNER_TEMP/zwinger"
+          mkdir -p "$d"
+          f="zwinger-v${ZWINGER_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$d/$f" \
+            "https://github.com/pulseengine/zwinger/releases/download/v${ZWINGER_VERSION}/$f"
+          echo "${ZWINGER_SHA256}  $d/$f" | sha256sum -c -
+          tar -xzf "$d/$f" -C "$d" ./zwinger
+          "$d/zwinger" --version
+          echo "RE_TEST_ZWINGER=$d/zwinger" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: 1.100.0
+      # Each run must report the expected count passed: a filter that matches nothing, or a
+      # test that skips, is a failure here.
+      - name: Profile grants and deny probes under zwinger
+        env:
+          RE_TEST_ZWINGER_REQUIRED: "1"
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/zwinger-tests.txt"
+          cargo test --locked --lib -- --ignored --exact \
+            worker::profile::tests::zwinger_accepts_the_profile_and_grants_only_the_worktree \
+            | tee "$out"
+          grep -q 'test result: ok. 1 passed; 0 failed' "$out"
+          cargo test --locked --test worker_zwinger -- --ignored | tee "$out"
+          grep -q 'test result: ok. 2 passed; 0 failed' "$out"
+          ! grep -q 'SKIPPED' "$out"
+
   # No Rust here: rivet comes from the layer.
   rivet:
     name: Rivet traceability check
@@ -98,7 +155,7 @@ jobs:
         run: varve run plant ci-controls.toml
 
   required:
-    needs: [baseline, classify, ci, rivet, controls]
+    needs: [baseline, classify, ci, zwinger, rivet, controls]
     if: always()
     uses: pulseengine/jig/.github/workflows/required.yml@12a118dda2b659228e3823edd9d6854e2cd026cc # main, records jig v0.1.11
     with:
