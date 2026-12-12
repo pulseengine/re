@@ -12,7 +12,9 @@
 //! for a tool outside `--tools` (the answer, if any, is still in the final record).
 //!
 //! Tools are only the built-ins named with `--tools` (none by default), every path they
-//! take must resolve inside `--root`, and no MCP server or subagent is started.
+//! take must resolve inside `--root`, and no MCP server or subagent is started. The bash tool
+//! needs `--unconfined-shell`: its commands get a scrubbed environment but are not confined
+//! to `--root`, so it belongs only inside an outer sandbox.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -64,6 +66,10 @@ pub struct ExecArgs {
     /// Refuse a server URL that is not https, unless it is loopback
     #[arg(long)]
     pub require_https: bool,
+    /// Allow the bash tool. Its commands are not confined to --root by re (only their
+    /// environment is scrubbed): use it only inside an outer sandbox such as zwinger
+    #[arg(long)]
+    pub unconfined_shell: bool,
     /// System prompt file (default: [system] prompt from the config)
     #[arg(long)]
     pub system: Option<PathBuf>,
@@ -210,7 +216,7 @@ impl Setup {
         let cfg = load_config(config)?;
         let channel = model_channel(args)?;
         let prompt = read_prompt(args)?;
-        let allowed = check_tools(&args.tools)?;
+        let allowed = check_tools(&args.tools, args.unconfined_shell)?;
         let (client, model) = match &channel {
             Some(ch) => (
                 LlmClient::new("stdio:", "").with_channel(ch.clone()),
@@ -407,8 +413,9 @@ fn check_url(url: &str, require_https: bool) -> Result<()> {
     }
 }
 
-/// Canonical tool names; unknown names and `task` (no subagents in exec) are bad arguments.
-fn check_tools(tools: &[String]) -> Result<Vec<String>> {
+/// Canonical tool names; unknown names, `task` (no subagents in exec) and `bash` without
+/// `--unconfined-shell` are bad arguments.
+fn check_tools(tools: &[String], unconfined_shell: bool) -> Result<Vec<String>> {
     let tools: Vec<String> = tools
         .iter()
         .map(|t| t.trim().to_string())
@@ -421,6 +428,9 @@ fn check_tools(tools: &[String]) -> Result<Vec<String>> {
     let names = Registry::confined(PathBuf::new(), &tools).builtin_names();
     if names.iter().any(|n| n == "task") {
         bail!("the task tool (subagents) is not available in re exec");
+    }
+    if !unconfined_shell && names.iter().any(|n| n == "bash") {
+        bail!("the bash tool runs commands outside --root; it needs --unconfined-shell");
     }
     Ok(names)
 }

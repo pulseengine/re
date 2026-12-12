@@ -292,6 +292,31 @@ mod tests {
         );
     }
 
+    /// A confined run's shell commands keep only a few variables: the test process holds
+    /// cargo's, and none of them reaches the command.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_shell_gets_a_scrubbed_environment() {
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "precondition"
+        );
+        let d = dirs("env");
+        let o = Registry::confined(d.root.clone(), &["bash".into()])
+            .run("bash", &json!({ "command": "env" }))
+            .await;
+        assert!(o.ok, "{}", o.output);
+        assert!(!o.output.contains("CARGO"), "{}", o.output);
+        assert!(o.output.contains("PATH="), "{}", o.output);
+        let o = Registry::new(d.root.clone(), &["bash".into()])
+            .run("bash", &json!({ "command": "env" }))
+            .await;
+        assert!(
+            o.output.contains("CARGO"),
+            "interactive runs keep the environment"
+        );
+    }
+
     #[tokio::test]
     async fn the_confined_registry_refuses_before_the_tool_runs() {
         let d = dirs("dispatch");

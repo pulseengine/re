@@ -369,6 +369,9 @@ impl Registry {
             c.arg("-c");
             c
         };
+        if self.confined {
+            scrub_env(&mut cmd);
+        }
         // Snapshot file mtimes BEFORE spawning so we can tell afterwards which files the
         // command touched (edits via sed/awk/tee/etc. bypass the write/edit tools and would
         // never reach a language server otherwise). Best effort: fs errors just mean no refresh.
@@ -1154,6 +1157,19 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         out.push_str(&format!("… [showing lines {}-{} of {}]", start, end, n));
     }
     Ok((cap(&out), None))
+}
+
+/// Variables a confined run's shell commands keep; every other one, provider tokens and the
+/// variables that name token files included, is dropped.
+const SHELL_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+
+fn scrub_env(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for k in SHELL_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
 }
 
 fn do_write(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {

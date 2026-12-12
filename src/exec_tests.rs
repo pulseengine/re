@@ -152,6 +152,7 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         model: None,
         server_url: Some(url.into()),
         require_https: false,
+        unconfined_shell: false,
         system: None,
         max_steps: 20,
         max_tokens: None,
@@ -426,6 +427,10 @@ async fn bad_arguments_exit_two_with_one_final_record() {
     let cases: Vec<(&str, Change)> = vec![
         ("unknown tool", Box::new(|a| a.tools = vec!["rm_rf".into()])),
         ("task tool", Box::new(|a| a.tools = vec!["task".into()])),
+        (
+            "bash without --unconfined-shell",
+            Box::new(|a| a.tools = vec!["read".into(), "bash".into()]),
+        ),
         ("empty prompt", Box::new(|a| a.prompt = Some("  \n".into()))),
         (
             "missing root",
@@ -785,4 +790,13 @@ async fn a_token_file_reaches_the_server_and_never_the_run_record() {
         !all.contains("key-dir-7731"),
         "path in the run record: {all}"
     );
+}
+
+#[test]
+fn bash_needs_the_unconfined_shell_flag() {
+    let bash = vec!["bash".to_string()];
+    let e = check_tools(&bash, false).unwrap_err();
+    assert!(e.to_string().contains("--unconfined-shell"), "{e}");
+    assert_eq!(check_tools(&bash, true).unwrap(), ["bash"]);
+    assert_eq!(check_tools(&["read".into()], false).unwrap(), ["read"]);
 }

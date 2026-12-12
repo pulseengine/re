@@ -68,6 +68,10 @@ pub struct McpServeArgs {
     /// Refuse a server URL that is not https, unless it is loopback
     #[arg(long)]
     pub require_https: bool,
+    /// Allow the bash tool. Its commands are not confined to --root by re (only their
+    /// environment is scrubbed): use it only inside an outer sandbox such as zwinger
+    #[arg(long)]
+    pub unconfined_shell: bool,
     /// System prompt file
     #[arg(long)]
     pub system: Option<PathBuf>,
@@ -109,6 +113,9 @@ pub fn agent_spec(args: &McpServeArgs, exe: PathBuf, config: Option<PathBuf>) ->
     let tools = Registry::confined(PathBuf::new(), &tools).builtin_names();
     if tools.iter().any(|t| t == "task") {
         bail!("the task tool (subagents) is not available to an MCP agent");
+    }
+    if !args.unconfined_shell && tools.iter().any(|t| t == "bash") {
+        bail!("the bash tool runs commands outside --root; it needs --unconfined-shell");
     }
     let root = args.root.clone().map_or_else(std::env::current_dir, Ok)?;
     let root = root
@@ -164,6 +171,9 @@ fn exec_args(args: &McpServeArgs, tools: &[String], root: PathBuf) -> Vec<OsStri
     }
     if args.require_https {
         v.push("--require-https".into());
+    }
+    if args.unconfined_shell {
+        v.push("--unconfined-shell".into());
     }
     v.extend(["--max-steps".into(), args.max_steps.to_string().into()]);
     v.extend(["--timeout".into(), args.timeout.to_string().into()]);

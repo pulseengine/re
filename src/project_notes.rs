@@ -53,7 +53,8 @@ fn read_inside(root: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NONBLOCK);
+        // The path is already resolved, so a link here was swapped in after the check.
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let file = o.open(&path).ok()?;
     if !file.metadata().ok()?.is_file() {

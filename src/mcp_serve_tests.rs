@@ -276,6 +276,7 @@ fn serve_args(root: &std::path::Path) -> McpServeArgs {
         model: Some("m".into()),
         server_url: None,
         require_https: true,
+        unconfined_shell: false,
         system: None,
         max_steps: 7,
         max_tokens: Some(900),
@@ -330,4 +331,20 @@ fn bad_agent_flags_fail_at_start() {
     args.root = Some(root);
     args.name = " ".into();
     assert!(agent_spec(&args, PathBuf::from("re"), None).is_err());
+}
+
+#[test]
+fn bash_needs_the_unconfined_shell_flag_and_passes_it_on() {
+    let root = std::env::temp_dir();
+    let mut args = serve_args(&root);
+    args.tools = vec!["read".into(), "bash".into()];
+    let e = agent_spec(&args, PathBuf::from("re"), None).err().unwrap();
+    assert!(e.to_string().contains("--unconfined-shell"), "{e}");
+    args.unconfined_shell = true;
+    assert!(agent_spec(&args, PathBuf::from("re"), None).is_ok());
+    let argv = exec_args(&args, &["bash".into()], root.clone());
+    assert!(argv.iter().any(|a| a == "--unconfined-shell"), "{argv:?}");
+    args.unconfined_shell = false;
+    let argv = exec_args(&args, &["read".into()], root);
+    assert!(!argv.iter().any(|a| a == "--unconfined-shell"), "{argv:?}");
 }
