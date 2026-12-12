@@ -522,6 +522,16 @@ impl Registry {
         ))
     }
 
+    /// A curl command. Confined, it inherits only the shell's variables and the proxy and CA
+    /// settings ([`CURL_ENV`]): a token in re's environment must not reach it.
+    fn curl(&self) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new("curl");
+        if self.confined {
+            keep_only(&mut c, &[SHELL_ENV, CURL_ENV]);
+        }
+        c
+    }
+
     /// Fetch one page and return readable text. Guards: http(s) only; every hop (including
     /// redirects, followed manually, max 5) must resolve to public addresses only, and curl is
     /// pinned to the vetted IP with `--resolve` so DNS can't change between check and use.
@@ -547,7 +557,8 @@ impl Registry {
             }
             let pin = format!("{host}:{port}:{}", addrs[0]);
             let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
-            let fut = tokio::process::Command::new("curl")
+            let fut = self
+                .curl()
                 .args([
                     "-sS",
                     "--max-time",
@@ -616,7 +627,8 @@ impl Registry {
     /// bounds the whole transfer, so a slow drip cannot stall the agent loop.
     async fn curl_get(&self, url: &str) -> Result<String> {
         let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
-        let fut = tokio::process::Command::new("curl")
+        let fut = self
+            .curl()
             .args([
                 "-sSL", // follow redirects (DDG 302s to html.duckduckgo.com)
                 "--max-time",
@@ -1191,13 +1203,34 @@ fn kill_group(pgid: u32) {
     let _ = pgid;
 }
 
+/// What a confined run's curl keeps on top of [`SHELL_ENV`]: the proxy and CA settings it
+/// needs to reach the web, and nothing that could carry a token.
+const CURL_ENV: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+];
+
 /// Variables a confined run's shell commands keep; every other one, provider tokens and the
 /// variables that name token files included, is dropped.
 const SHELL_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"];
 
 fn scrub_env(cmd: &mut tokio::process::Command) {
+    keep_only(cmd, &[SHELL_ENV]);
+}
+
+/// Clear `cmd`'s environment, then pass on only the named variables that re itself has.
+fn keep_only(cmd: &mut tokio::process::Command, lists: &[&[&str]]) {
     cmd.env_clear();
-    for k in SHELL_ENV {
+    for k in lists.iter().flat_map(|l| l.iter()) {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
