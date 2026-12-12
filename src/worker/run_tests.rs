@@ -65,6 +65,11 @@ ask*)
   printf '%s\n' "$resp" > resp.txt
   fin '{"status":"answered","exit_code":0,"answer":"asked"}'
   exit 0 ;;
+quitter*)
+  # Breaks the channel and is gone before the parent can kill it.
+  echo quit > quit.txt
+  echo 'not the protocol'
+  exit 0 ;;
 chatter*)
   # The file first: once the line below is out, the parent may kill this process at once.
   echo chatter > chatter.txt
@@ -571,4 +576,25 @@ async fn the_check_reports_a_path_zwinger_would_allow() {
         "{e}"
     );
     assert!(!spec.workers_dir.join("preleak.d").exists());
+}
+
+/// A worker that breaks the channel and exits at once, before the parent's kill: the run is
+/// still failed for the violation (not done because it exited 0), its worktree is left as it
+/// is, untrusted, and nothing hangs on the gone process group.
+#[tokio::test]
+async fn a_violator_that_exits_before_the_kill_still_fails_for_the_violation() {
+    let spec = setup("quitter", "quitter now");
+    let started = std::time::Instant::now();
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.as_deref().unwrap();
+    assert!(e.contains("breaking the model channel"), "{e}");
+    assert_eq!(r.branch, None, "an untrusted worktree is not committed");
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(left.join("quit.txt").is_file(), "left as it is: {left:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }
