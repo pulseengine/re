@@ -1162,7 +1162,7 @@ artifacts:
     title: Confined file operations are bound to a directory handle
     status: draft
     description: >
-      Confined file operations shall be bound to the checked location by opening each component relative to a workspace directory handle without following links (openat with O_NOFOLLOW, RESOLVE_BENEATH on Linux), so a directory swapped after the check cannot redirect them. Open: not yet implemented.
+      Confined file operations (read, write, edit and the files search reads) shall be bound to the workspace by opening each component relative to a workspace directory handle without following links (openat with O_NOFOLLOW, mkdirat for a write's missing directories), so a directory or file swapped for a link after the check cannot redirect them. The opened file shall be regular (a FIFO or device is refused without blocking) and have one name. Known limit: a directory moved out of the workspace while a walk holds it is followed; the outer sandbox must deny the moves that would need (writes outside the workspace).
     fields:
       priority: must
       category: constraint

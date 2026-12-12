@@ -10,6 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+mod beneath;
 pub(crate) mod confine;
 mod websearch;
 
@@ -206,7 +208,7 @@ impl Registry {
         let args = args.clone();
         match name {
             "search" => self.sync(move || do_search(&root, &args, confined)).await,
-            "read" => self.sync(move || do_read(&root, &args)).await,
+            "read" => self.sync(move || do_read(&root, &args, confined)).await,
             "write" => {
                 let lsp_args = args.clone();
                 let out = self.sync(move || do_write(&root, &args, confined)).await;
@@ -1114,7 +1116,7 @@ fn do_search(root: &Path, args: &Value, confined: bool) -> Result<(String, Optio
         {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(p) else {
+        let Ok(content) = confine::read_text(p, confined.then_some(root)) else {
             continue;
         }; // non-utf8 → skip
         if content.get(..8192).is_some_and(|h| h.contains('\0')) {
@@ -1143,7 +1145,7 @@ fn do_search(root: &Path, args: &Value, confined: bool) -> Result<(String, Optio
     Ok((out, None))
 }
 
-fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_read(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let p = arg_str(args, "path")?;
     let start = args
         .get("start_line")
@@ -1153,7 +1155,7 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     let end = args.get("end_line").and_then(Value::as_u64);
 
     let path = resolve(root, p);
-    let content = match std::fs::read_to_string(&path) {
+    let content = match confine::read_text(&path, confined.then_some(root)) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             bail!("{} is not a text file", path.display());
@@ -1241,16 +1243,17 @@ fn do_write(root: &Path, args: &Value, confined: bool) -> Result<(String, Option
     let p = arg_str(args, "path")?;
     let content = arg_str(args, "content")?;
     let path = resolve(root, p);
-    if let Some(parent) = path.parent() {
+    // Confined, write_file makes missing directories beneath the workspace handle.
+    if let Some(parent) = path.parent().filter(|_| !confined) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let old = match std::fs::read_to_string(&path) {
+    let old = match confine::read_text(&path, confined.then_some(root)) {
         Ok(o) => Some(o),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
     };
-    confine::write_file(&path, content.as_bytes(), confined)
+    confine::write_file(&path, content.as_bytes(), confined.then_some(root))
         .with_context(|| format!("writing {}", path.display()))?;
 
     let diff_text = old.as_ref().map(|o| diff::unified_diff(o, content));
@@ -1282,7 +1285,7 @@ fn do_edit(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<
     }
 
     let path = resolve(root, p);
-    let content = std::fs::read_to_string(&path)
+    let content = confine::read_text(&path, confined.then_some(root))
         .with_context(|| format!("cannot read {} (does it exist?)", path.display()))?;
 
     let count = content.match_indices(old_string).count();
@@ -1315,7 +1318,7 @@ fn do_edit(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<
         }
     };
 
-    confine::write_file(&path, new_content.as_bytes(), confined)
+    confine::write_file(&path, new_content.as_bytes(), confined.then_some(root))
         .with_context(|| format!("writing {}", path.display()))?;
     let d = diff::unified_diff(&content, &new_content);
     let (add, del) = diff::diff_stats(&content, &new_content);
