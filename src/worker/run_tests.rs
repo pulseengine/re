@@ -17,10 +17,22 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A fake zwinger: `check` approves, `run PROFILE -- CMD...` execs CMD unconfined.
+/// A fake zwinger: `check` grants every `--require` except one on a path that the profile
+/// lists under deny_read (unless the path holds `leaky`); `run PROFILE -- CMD...` execs CMD
+/// unconfined.
 const FAKE_ZWINGER: &str = r#"
 if [ "$1" = check ]; then
-  echo '{"schema":"zwinger-check/1","result":"ok","refusal":null,"requires":[{"access":"write","path":"w","allowed":true}]}'
+  prof=$2; shift 4
+  reqs=""; all=ok
+  while [ $# -gt 0 ]; do
+    r=$2; shift 2
+    acc=${r%%:*}; p=${r#*:}; ok=true
+    if grep '^deny_read:' "$prof" | grep -qF "\"$p\""; then
+      case "$p" in *leaky*) ;; *) ok=false; all=unmet ;; esac
+    fi
+    reqs="$reqs${reqs:+,}{\"access\":\"$acc\",\"path\":\"$p\",\"allowed\":$ok}"
+  done
+  echo "{\"schema\":\"zwinger-check/1\",\"result\":\"$all\",\"refusal\":null,\"requires\":[$reqs]}"
   exit 0
 fi
 printf "%s\n" "$@" > "$HOME/argv.txt"
@@ -54,8 +66,9 @@ ask*)
   fin '{"status":"answered","exit_code":0,"answer":"asked"}'
   exit 0 ;;
 chatter*)
-  echo '{"type":"start"}'
+  # The file first: once the line below is out, the parent may kill this process at once.
   echo chatter > chatter.txt
+  echo '{"type":"start"}'
   sleep 30 ;;
 stall*)
   trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
@@ -468,5 +481,43 @@ fn a_run_the_cost_cap_ended_is_incomplete_unless_its_worktree_was_left() {
     assert_eq!(
         capped(report(Status::Done, Some("x"), false)).status,
         Status::Done
+    );
+}
+
+/// A denied path (here a 1777 directory, like a shared lock dir) is in the profile's deny list
+/// and the pre-flight check proves zwinger refuses read and write on it; a profile zwinger
+/// would still let through stops the run before the worker starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn denied_paths_are_proven_refused_before_the_worker_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut spec = setup("deny", "answer please");
+    let lock = spec.workers_dir.parent().unwrap().join("shared-lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    spec.secrets = vec![lock.clone()];
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    let profile = std::fs::read_to_string(spec.workers_dir.join("deny.d/profile.yaml")).unwrap();
+    let deny = profile
+        .lines()
+        .find(|l| l.starts_with("deny_read:"))
+        .unwrap();
+    assert!(deny.contains(&format!("\"{}\"", lock.display())), "{deny}");
+
+    let mut spec = setup("leak", "answer please");
+    let leaky = spec.workers_dir.parent().unwrap().join("leaky-lock");
+    std::fs::create_dir_all(&leaky).unwrap();
+    spec.secrets = vec![leaky];
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.unwrap_or_default();
+    assert!(
+        e.contains("does not deny") && e.contains("leaky-lock"),
+        "{e}"
+    );
+    assert!(
+        !spec.workers_dir.join("leak.d/argv.txt").exists(),
+        "the worker started"
     );
 }

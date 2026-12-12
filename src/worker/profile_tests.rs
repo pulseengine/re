@@ -129,7 +129,8 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
     let _ = std::fs::remove_dir_all(&base);
     let (wt, git, prof) = (base.join("wt"), base.join("main/.git"), base.join("prof"));
     let out = base.join("out");
-    for d in [&wt, &git, &prof, &out] {
+    let lock = base.join("lock");
+    for d in [&wt, &git, &prof, &out, &lock] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(git.join("config"), "[core]\n").unwrap();
@@ -137,6 +138,7 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
     let mut s = spec(&wt, &git);
     s.reads = vec![prof.clone()];
     s.out = &out;
+    s.deny = vec![lock.clone()];
     let text = render(&s).unwrap();
     let path = write(&prof, &text).unwrap();
     let w = |p: &Path| format!("write:{}", p.display());
@@ -170,6 +172,18 @@ async fn zwinger_accepts_the_profile_and_grants_only_the_worktree() {
         git_r.verdict().is_err(),
         ".git/config must not be readable: {git_r:?}"
     );
+    // A shared 1777 directory in the deny list: zwinger must refuse both read and write, and
+    // the same probe on a granted path must fail, so the check can tell the two apart.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    }
+    let rw = |p: &Path| vec![format!("read:{}", p.display()), w(p)];
+    let denied = check(&zw, &path, &rw(&lock)).await.unwrap();
+    assert!(denied.refuses_all(2).is_ok(), "{denied:?}");
+    let granted = check(&zw, &path, &rw(&wt)).await.unwrap();
+    assert!(granted.refuses_all(2).is_err(), "{granted:?}");
     std::fs::remove_dir_all(&base).ok();
 }
 
@@ -183,4 +197,33 @@ fn secrets_are_denied() {
         deny.ends_with("\"/w/main/.git\", \"/etc/re/token\"]"),
         "{deny}"
     );
+}
+
+/// `refuses_all` passes only when zwinger answered every probe and allowed none of them.
+#[test]
+fn refuses_all_needs_every_probe_refused_and_answered() {
+    let rec = |result: &str, allowed: &[bool]| Check {
+        schema: "zwinger-check/1".into(),
+        result: result.into(),
+        refusal: None,
+        summary: None,
+        requires: allowed
+            .iter()
+            .map(|&a| Require {
+                access: "read".into(),
+                path: "/l".into(),
+                allowed: a,
+                reason: String::new(),
+            })
+            .collect(),
+    };
+    assert!(rec("unmet", &[false, false]).refuses_all(2).is_ok());
+    let e = rec("unmet", &[false, true]).refuses_all(2).unwrap_err();
+    assert!(e.to_string().contains("does not deny"), "{e}");
+    let e = rec("unmet", &[false]).refuses_all(2).unwrap_err();
+    assert!(e.to_string().contains("answered 1 of 2"), "{e}");
+    assert!(rec("refused", &[]).refuses_all(0).is_err());
+    let mut other = rec("unmet", &[false]);
+    other.schema = "zwinger-check/2".into();
+    assert!(other.refuses_all(1).is_err());
 }

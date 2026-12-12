@@ -216,3 +216,24 @@ fn a_cost_cap_without_a_known_price_or_usage_is_refused() {
     let e = metered_spec("nousage", both, cfg).err().unwrap();
     assert!(format!("{e:#}").contains("reports no usage"), "{e:#}");
 }
+
+/// The task's deny list joins the token files: every absolute path, including one that does
+/// not exist (yet, or for the parent); a relative one is refused.
+#[test]
+fn the_task_deny_list_is_absolute_and_keeps_missing_paths() {
+    let d = dir("denylist");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    std::fs::create_dir_all(d.join("lock")).unwrap();
+    let deny = format!(
+        "deny: [{}, {}]\n",
+        d.join("lock").display(),
+        d.join("absent").display()
+    );
+    let task = task_at(&d, &format!("{TASK}{deny}")).unwrap();
+    let s = spec(task, &d, &config(), PathBuf::new()).unwrap();
+    assert_eq!(s.secrets, vec![d.join("absent"), d.join("lock")]);
+    // `src` exists relative to the test's working directory, so only the check refuses it.
+    let task = task_at(&d, &format!("{TASK}deny: [src]\n")).unwrap();
+    let e = spec(task, &d, &config(), PathBuf::new()).err().unwrap();
+    assert!(e.to_string().contains("not an absolute path"), "{e}");
+}
