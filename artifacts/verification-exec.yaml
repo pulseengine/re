@@ -1,0 +1,115 @@
+# Verification artifacts for the re exec and mcp-serve controls (REQ-EXEC-010 and on).
+
+artifacts:
+
+  - id: VER-EXEC-010
+    type: verification
+    title: Links cannot carry a confined write outside
+    status: draft
+    description: >
+      A dangling link and a loop are refused, a confined write through the dangling link creates nothing outside, and a write to a final link is refused.
+    fields:
+      method: automated-test
+      test-name: a_dangling_link_is_refused_and_no_write_escapes, a_confined_write_does_not_follow_a_final_link
+      test-location: src/tools/confine.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-010
+
+  - id: VER-EXEC-011
+    type: verification
+    title: AGENTS.md links out and FIFOs add nothing
+    status: draft
+    description: >
+      A link out to a planted secret reads nothing, a link inside reads, and a FIFO returns at once.
+    fields:
+      method: automated-test
+      test-name: only_a_regular_file_inside_the_workspace_is_read
+      test-location: src/project_notes.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-011
+
+  - id: VER-EXEC-012
+    type: verification
+    title: The shell tool's gate, environment, stdin and process group
+    status: draft
+    description: >
+      Partial: bash is refused without the flag in exec and mcp-serve and passed on with it; a confined command sees none of the test process's cargo variables, reads a closed stdin, and its background processes die with it on a timeout and when the tool call is dropped. Not covered: re exec's own exit after a cancel grace period.
+    fields:
+      method: automated-test
+      test-name: bash_needs_the_unconfined_shell_flag, bash_needs_the_unconfined_shell_flag_and_passes_it_on, a_confined_shell_gets_a_scrubbed_environment, bash_commands_never_read_res_stdin, a_confined_commands_background_processes_die_with_it, a_dropped_commands_background_processes_die_with_it
+      test-location: src/exec_tests.rs, src/mcp_serve_tests.rs, src/tools/confine.rs, src/tools/mod.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-012
+
+  - id: VER-EXEC-013
+    type: verification
+    title: RE_CONFIG is explicit; the default server is local
+    status: draft
+    description: >
+      RE_CONFIG is chosen when no flag is given, a missing one is refused, the flag wins, and the default host is 127.0.0.1.
+    fields:
+      method: automated-test
+      test-name: re_config_is_explicit_and_the_flag_wins, the_default_server_is_on_this_machine
+      test-location: src/exec_tests.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-013
+
+  - id: VER-EXEC-014
+    type: verification
+    title: No call after one without usage under a token limit
+    status: draft
+    description: >
+      Against a server without usage, a turn with a limit makes 1 call and ends with TokenLimit; without a limit it makes 2.
+    fields:
+      method: automated-test
+      test-name: a_token_limit_allows_no_call_after_one_without_usage
+      test-location: src/exec_tests.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-014
+
+  - id: VER-EXEC-015
+    type: verification
+    title: mcp-serve answers bad input and keeps serving
+    status: draft
+    description: >
+      A non-UTF-8 line and a line over the cap each get a parse error, and a following ping is answered.
+    fields:
+      method: automated-test
+      test-name: bad_bytes_and_oversized_lines_are_parse_errors_not_the_end
+      test-location: src/mcp_serve_tests.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-015
+
+  - id: VER-EXEC-016
+    type: verification
+    title: Final record on events failure; stdout drained
+    status: draft
+    description: >
+      A 17 MB flood on stdout finishes instead of timing out, and an events-file failure yields one final record with and without --model-channel.
+    fields:
+      method: automated-test
+      test-name: output_past_the_cap_is_drained_and_the_child_finishes, an_events_file_failure_still_writes_one_final_record
+      test-location: src/agents/exec_worker_tests.rs, src/exec_tests.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-016
+
+  - id: VER-EXEC-017
+    type: verification
+    title: Translated and reserved addresses are not public
+    status: draft
+    description: >
+      Partial: 15 translated, reserved and documentation addresses are not public and 4 public ones are, checked on the classifier only; DNS answers are not probed.
+    fields:
+      method: automated-test
+      test-name: translated_and_reserved_addresses_are_not_public
+      test-location: src/tools/websearch.rs
+    links:
+      - type: verifies
+        target: REQ-EXEC-017
