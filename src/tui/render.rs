@@ -1967,6 +1967,10 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "clear the screen (the conversation stays in context)",
             ),
             (
+                "/continue",
+                "resume a turn that stopped before the model answered (rate limit, lost connection)",
+            ),
+            (
                 "/login",
                 "GitHub accounts: who is logged in, log in to github.com or a GHE tenant, log out",
             ),

@@ -786,3 +786,131 @@ async fn a_token_file_reaches_the_server_and_never_the_run_record() {
         "path in the run record: {all}"
     );
 }
+
+// ---- a turn that stops before an answer keeps its finished rounds, and continues ----------
+
+fn plain_turn() -> TurnConfig {
+    TurnConfig {
+        model: "m".into(),
+        params: SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            max_tokens: None,
+        },
+        system_prompt: String::new(),
+        reasoning_effort: None,
+    }
+}
+
+fn roles(history: &[Value]) -> Vec<&str> {
+    history
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_model_call_keeps_the_finished_rounds_and_continue_resumes() {
+    let w = ws("resume");
+    let s = stub(vec![
+        tool_call("read", json!({"path":"a.txt"}), (10, 2)),
+        Reply::Status(429),
+        text("the answer", (20, 3)),
+    ])
+    .await;
+    let tools = Registry::confined(w.root.clone(), &["read".to_string()]);
+    let agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (history, _, _) = agent
+        .run_turn(Vec::new(), "go", &plain_turn(), tx.clone(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(roles(&history), ["user", "assistant", "tool"]);
+    assert!(crate::agent::unanswered(&history));
+    let mut checkpoints = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let AgentEvent::Checkpoint(h) = ev {
+            checkpoints.push(h);
+        }
+    }
+    assert_eq!(
+        checkpoints,
+        vec![history.clone()],
+        "one checkpoint per finished round"
+    );
+
+    let (history, _, _) = agent
+        .continue_turn(history, &plain_turn(), tx, cancel)
+        .await
+        .unwrap();
+    assert_eq!(roles(&history), ["user", "assistant", "tool", "assistant"]);
+    assert_eq!(history[3]["content"], "the answer");
+    let resumed = &s.requests()[2];
+    assert_eq!(
+        resumed.matches("\"role\":\"user\"").count(),
+        1,
+        "no new user message"
+    );
+    assert!(
+        resumed.contains("\"role\":\"tool\""),
+        "the kept round is sent"
+    );
+}
+
+#[tokio::test]
+async fn an_answered_turn_cannot_be_continued() {
+    let w = ws("resume-done");
+    let s = stub(vec![]).await;
+    let tools = Registry::confined(w.root.clone(), &[]);
+    let agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let done = vec![
+        json!({"role":"user","content":"q"}),
+        json!({"role":"assistant","content":"a"}),
+    ];
+    let e = agent
+        .continue_turn(done, &plain_turn(), tx, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("nothing to continue"), "{e}");
+    assert!(s.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_message_after_a_stopped_round_closes_it_first() {
+    let w = ws("resume-close");
+    let s = stub(vec![text("ok", (1, 1))]).await;
+    let tools = Registry::confined(w.root.clone(), &[]);
+    let agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let stopped = vec![
+        json!({"role":"user","content":"q"}),
+        json!({"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function",
+            "function":{"name":"read","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"c","content":"x"}),
+    ];
+    let (history, _, _) = agent
+        .run_turn(
+            stopped,
+            "next",
+            &plain_turn(),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        roles(&history),
+        [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "user",
+            "assistant"
+        ]
+    );
+    assert_eq!(history[3]["content"], crate::agent::UNANSWERED_NOTE);
+}

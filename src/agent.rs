@@ -111,6 +111,32 @@ pub enum AgentEvent {
     /// than `max_tokens` prompt + completion tokens (see [`Agent::set_max_tokens`]). The
     /// history is rolled back as on cancel.
     TokenLimit(u64),
+    /// A tool round of the running turn is complete; the history up to it. A caller can save
+    /// it, so a turn that dies later loses no finished round.
+    Checkpoint(Vec<Value>),
+}
+
+/// What a turn returns: the history, the last call's usage, and the decode timing.
+pub type TurnResult = (Vec<Value>, Option<(u64, u64)>, Option<(u64, f64)>);
+
+/// True when the model still owes an answer: the history ends with a user message or a tool
+/// result (a turn that stopped on a failed or cancelled model call).
+pub fn unanswered(history: &[Value]) -> bool {
+    history
+        .last()
+        .and_then(|m| m["role"].as_str())
+        .is_some_and(|r| r == "user" || r == "tool")
+}
+
+/// The note that closes a turn left without an answer, so a new user message never follows a
+/// tool result (strict servers refuse that order).
+pub const UNANSWERED_NOTE: &str = "(The previous turn stopped here, before an answer.)";
+
+/// Before a new user message: close a turn that ended on a tool result with [`UNANSWERED_NOTE`].
+pub fn close_unanswered(history: &mut Vec<Value>) {
+    if history.last().and_then(|m| m["role"].as_str()) == Some("tool") {
+        history.push(json!({ "role": "assistant", "content": UNANSWERED_NOTE }));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -172,10 +198,41 @@ impl Agent {
         cfg: &TurnConfig,
         tx: UnboundedSender<AgentEvent>,
         cancel: Arc<AtomicBool>,
-    ) -> Result<(Vec<Value>, Option<(u64, u64)>, Option<(u64, f64)>)> {
-        let start_len = history.len();
+    ) -> Result<TurnResult> {
+        close_unanswered(&mut history);
         history.push(json!({ "role": "user", "content": user_input }));
+        let keep = history.len();
+        self.drive(history, keep, cfg, tx, cancel).await
+    }
 
+    /// Resume a turn that stopped before the model answered (see [`unanswered`]): the model is
+    /// asked again with the history as it is, and no new user message.
+    pub async fn continue_turn(
+        &self,
+        history: Vec<Value>,
+        cfg: &TurnConfig,
+        tx: UnboundedSender<AgentEvent>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TurnResult> {
+        if !unanswered(&history) {
+            anyhow::bail!("nothing to continue: the last turn ended with an answer");
+        }
+        let keep = history.len();
+        self.drive(history, keep, cfg, tx, cancel).await
+    }
+
+    /// The agentic loop of one turn. A cancel or a budget stop rolls the history back to its
+    /// first `keep` messages. A failed model call keeps it as it is: every tool round before
+    /// it is complete, so the turn can be continued. After each tool round the history goes
+    /// out as [`AgentEvent::Checkpoint`].
+    async fn drive(
+        &self,
+        mut history: Vec<Value>,
+        keep: usize,
+        cfg: &TurnConfig,
+        tx: UnboundedSender<AgentEvent>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TurnResult> {
         let mut last_usage: Option<(u64, u64)> = None;
         // Decode-throughput accounting for the whole turn (all model calls summed):
         // tokens generated and seconds actually spent streaming them.
@@ -186,17 +243,17 @@ impl Agent {
 
         loop {
             if cancel.load(Ordering::Relaxed) {
-                self.abort(&mut history, start_len);
+                // Between steps every tool round is complete; they stay.
                 return Ok((history, last_usage, None));
             }
             steps += 1;
             if let Some(max) = self.max_steps.filter(|m| steps > *m) {
-                self.abort(&mut history, start_len);
+                self.abort(&mut history, keep);
                 let _ = tx.send(AgentEvent::StepLimit(max));
                 return Ok((history, last_usage, None));
             }
             if let Some(max) = self.max_tokens.filter(|m| used > *m) {
-                self.abort(&mut history, start_len);
+                self.abort(&mut history, keep);
                 let _ = tx.send(AgentEvent::TokenLimit(max));
                 return Ok((history, last_usage, None));
             }
@@ -229,13 +286,12 @@ impl Agent {
             );
             let mut src = match opened.await {
                 None => {
-                    self.abort(&mut history, start_len);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                     return Ok((history, last_usage, None));
                 }
                 Some(Ok(src)) => src,
                 Some(Err(e)) => {
-                    self.abort(&mut history, start_len);
+                    // Every tool round so far is complete: keep it, so the turn can go on.
                     let _ = tx.send(AgentEvent::Note(NoteKind::Error, format!("{e:#}")));
                     return Ok((history, last_usage, None));
                 }
@@ -282,7 +338,7 @@ impl Agent {
             }
 
             if let Some(err) = stream_err {
-                self.abort(&mut history, start_len);
+                // The partial answer is dropped; the complete tool rounds before it stay.
                 // os error 110/104: the TCP link died silently (VPN drop, sleep, Wi-Fi switch)
                 // and only the OS noticed. Say so — it is not a server or model failure.
                 let hint = if err.contains("os error 110") || err.contains("os error 104") {
@@ -319,6 +375,7 @@ impl Agent {
                 // Record the assistant message with its tool calls; reasoning is attached
                 // and carried forward for the next step (DeepSeek requires it back). Only
                 // named calls are echoed — placeholder parts would break strict servers.
+                let round_start = history.len();
                 history.push(assistant_msg_with_calls(&turn));
 
                 let calls_owned: Vec<(String, String, String)> = turn
@@ -370,13 +427,14 @@ impl Agent {
                 }
 
                 if cancel.load(Ordering::Relaxed) {
-                    // Roll back to just after the user message: an assistant tool-call
-                    // message without all of its tool responses would be rejected on
-                    // the next request.
-                    self.abort(&mut history, start_len);
+                    // Drop this round only: an assistant tool-call message without all of
+                    // its tool responses would be rejected on the next request. The rounds
+                    // before it are complete and stay.
+                    history.truncate(round_start);
                     let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
                     return Ok((history, last_usage, None));
                 }
+                let _ = tx.send(AgentEvent::Checkpoint(history.clone()));
                 continue; // next step: model sees the tool results
             }
 
@@ -388,11 +446,10 @@ impl Agent {
         }
     }
 
-    /// Roll the conversation back to before this turn (or keep just the user message),
-    /// so a failed/cancelled turn leaves no dangling tool calls for the server to reject.
-    fn abort(&self, history: &mut Vec<Value>, start_len: usize) {
-        // keep at most the original messages + nothing in-flight; user msg was already pushed
-        let keep = (start_len + 1).min(history.len());
+    /// Roll the conversation back to its first `keep` messages (the history before the turn,
+    /// with the user message if the turn added one), so a stopped turn leaves no dangling
+    /// tool calls.
+    fn abort(&self, history: &mut Vec<Value>, keep: usize) {
         history.truncate(keep);
     }
 
