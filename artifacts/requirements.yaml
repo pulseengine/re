@@ -1178,7 +1178,7 @@ artifacts:
     title: A shell command cannot read the token from re's process
     status: draft
     description: >
-      A confined run's shell command shall not be able to read the provider token from re's own process (its environment or memory), for example through a non-dumpable process on Linux or a token handed over a pipe. Open: not yet implemented; under re worker the process holds no token.
+      A confined run's shell command shall not be able to read the provider token from re's own process (its environment or memory). On Linux, re exec, re worker and re mcp-serve shall make their process non-dumpable at start, so a same-user process can read neither /proc/<pid>/environ nor /proc/<pid>/mem. Known limits: a token file stays readable by a same-user command unless an outer sandbox denies it (the worker's zwinger profile does), and macOS has no equivalent; under re worker the exec process holds no token.
     fields:
       priority: must
       category: constraint
