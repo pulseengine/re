@@ -95,6 +95,9 @@ pub struct ExecArgs {
     /// Write the JSON-lines events to this file instead of stdout
     #[arg(long)]
     pub events: Option<PathBuf>,
+    /// The first line of stdin holds the token variables (`re::handover`). Set by `re mcp-serve`
+    #[arg(long, hide = true, conflicts_with = "model_channel")]
+    pub tokens_on_stdin: bool,
 }
 
 /// Run `re exec` and return the process exit code. Every path, including bad arguments,
@@ -232,6 +235,9 @@ struct Setup {
 
 impl Setup {
     fn build(args: &ExecArgs, config: Option<&Path>) -> Result<Self> {
+        if args.tokens_on_stdin {
+            crate::handover::receive(&mut std::io::stdin().lock())?;
+        }
         let cfg = load_config(config)?;
         let channel = model_channel(args)?;
         let prompt = read_prompt(args)?;
@@ -336,8 +342,8 @@ fn endpoint(
     let client = match provider {
         Some(p) => p.client(Some(&url))?,
         None => {
-            let token =
-                std::env::var("RE_API_TOKEN").unwrap_or_else(|_| cfg.server.api_token.clone());
+            let token = crate::handover::var(crate::handover::SERVER_TOKEN)
+                .unwrap_or_else(|| cfg.server.api_token.clone());
             LlmClient::new(&url, &token)
         }
     };

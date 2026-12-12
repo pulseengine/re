@@ -96,6 +96,7 @@ mod child {
             exe,
             config: Some(dir.join("config.toml")),
             exec_args: vec!["--max-steps".into(), "3".into()],
+            token_vars: Vec::new(),
             timeout: Duration::from_secs(30),
         };
         (Dir(dir), worker)
@@ -122,6 +123,36 @@ mod child {
             cfg.display()
         );
         assert_eq!(out.text, want);
+    }
+
+    /// A token variable is not in the child's environment; its value arrives as the first line
+    /// of stdin, on a socket, and the prompt follows unchanged. CARGO_MANIFEST_DIR stands in
+    /// for the token: cargo sets it for every test process.
+    #[tokio::test]
+    async fn a_token_goes_in_on_stdin_and_never_in_the_environment() {
+        const VAR: &str = "CARGO_MANIFEST_DIR";
+        let body = "test -S /dev/stdin && s=socket; read -r head; cat > \"$0.body\"; \
+             printf '%s' \"$head\" > \"$0.head\"; env > \"$0.env\"; \
+             printf '{\"type\":\"final\",\"exit_code\":0,\"answer\":\"%s | %s\"}\\n' \"$s\" \"$*\"";
+        let (dir, mut w) = script("token", body);
+        w.token_vars = vec![VAR.into(), "RE_TEST_UNSET_TOKEN".into()];
+        let out = w.run_turn("the prompt\nline 2".into()).await;
+        assert_eq!(out.status, ReplyStatus::Done, "{}", out.text);
+        assert!(out.text.starts_with("socket | "), "{}", out.text);
+        assert!(
+            out.text.ends_with("--file - --tokens-on-stdin"),
+            "{}",
+            out.text
+        );
+        let file = |ext: &str| std::fs::read_to_string(dir.0.join(format!("re.{ext}"))).unwrap();
+        let want = serde_json::json!({ VAR: std::env::var(VAR).unwrap() });
+        assert_eq!(serde_json::from_str::<Value>(&file("head")).unwrap(), want);
+        assert_eq!(file("body"), "the prompt\nline 2");
+        assert!(file("env").contains("PATH="), "the rest is inherited");
+        assert!(
+            !file("env").contains(&format!("{VAR}=")),
+            "still in the environment"
+        );
     }
 
     /// Output past the stdout cap is drained: the child finishes instead of blocking on a full

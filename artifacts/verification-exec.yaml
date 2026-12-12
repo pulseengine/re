@@ -123,11 +123,14 @@ artifacts:
       reads it from /proc/$PPID/environ (the control), and after not_dumpable it reads neither
       the token from environ nor a byte of /proc/$PPID/mem. Elsewhere the call reports that it
       did nothing. Runs on the Linux CI job. A confined registry's curl passes on only the shell and proxy
-      variables; a planted token and cargo's variables do not reach the child.
+      variables; a planted token and cargo's variables do not reach the child. A re exec child of
+      mcp-serve gets its token variables on a stdin socket and not in its environment, and the
+      token still reaches the model server. On Linux a socket cannot be opened through /proc
+      where a pipe can.
     fields:
       method: automated-test
-      test-name: a_child_shell_cannot_read_a_non_dumpable_parents_environment, elsewhere_it_reports_that_it_did_nothing, a_confined_curl_gets_only_the_shell_and_proxy_variables
-      test-location: src/harden_tests.rs, src/tools/confine.rs
+      test-name: a_child_shell_cannot_read_a_non_dumpable_parents_environment, elsewhere_it_reports_that_it_did_nothing, a_confined_curl_gets_only_the_shell_and_proxy_variables, a_token_goes_in_on_stdin_and_never_in_the_environment, a_message_is_answered_by_an_exec_turn, the_line_round_trips_and_leaves_the_prompt, a_bad_line_is_refused_without_quoting_it, names_are_the_server_token_and_every_token_env_once, a_socket_cannot_be_opened_through_proc_as_a_pipe_can
+      test-location: src/harden_tests.rs, src/tools/confine.rs, src/agents/exec_worker_tests.rs, src/handover.rs, tests/mcp_serve_cli.rs
     links:
       - type: verifies
         target: REQ-EXEC-019

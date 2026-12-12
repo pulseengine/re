@@ -135,9 +135,11 @@ pub fn agent_spec(args: &McpServeArgs, exe: PathBuf, config: Option<PathBuf>) ->
             .unwrap_or_default(),
         args.timeout,
     );
+    let cfg = crate::exec::load_config(config.as_deref())?;
     let worker = ExecWorker {
         exe,
         config,
+        token_vars: crate::handover::names(&cfg),
         exec_args: exec_args(args, &tools, root),
         timeout: Duration::from_secs(args.timeout),
     };
