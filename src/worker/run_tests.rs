@@ -66,8 +66,9 @@ ask*)
   fin '{"status":"answered","exit_code":0,"answer":"asked"}'
   exit 0 ;;
 chatter*)
-  echo '{"type":"start"}'
+  # The file first: once the line below is out, the parent may kill this process at once.
   echo chatter > chatter.txt
+  echo '{"type":"start"}'
   sleep 30 ;;
 stall*)
   trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
