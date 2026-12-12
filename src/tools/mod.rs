@@ -384,6 +384,12 @@ impl Registry {
             None
         };
 
+        // Confined, the command leads its own process group, so what it starts in the
+        // background is killed with it (below) instead of outliving the run.
+        #[cfg(unix)]
+        if self.confined {
+            cmd.process_group(0);
+        }
         let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
@@ -397,10 +403,14 @@ impl Registry {
             Ok(c) => c,
             Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
         };
+        let group = child.id().filter(|_| self.confined);
 
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-        {
+        let waited =
+            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+        if let Some(pgid) = group {
+            kill_group(pgid);
+        }
+        match waited {
             Err(_) => ToolOutcome {
                 ok: false,
                 output: format!("error: command timed out after {}s", timeout_secs),
@@ -1157,6 +1167,17 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         out.push_str(&format!("… [showing lines {}-{} of {}]", start, end, n));
     }
     Ok((cap(&out), None))
+}
+
+/// SIGKILL to the process group `pgid` leads; one already gone is fine.
+fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(pgid) {
+        // SAFETY: killpg only sends a signal.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }
 
 /// Variables a confined run's shell commands keep; every other one, provider tokens and the

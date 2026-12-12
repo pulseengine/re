@@ -317,6 +317,31 @@ mod tests {
         );
     }
 
+    /// What a confined command starts in the background dies with it when it times out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_commands_background_processes_die_with_it() {
+        let d = dirs("pgroup");
+        let o = Registry::confined(d.root.clone(), &["bash".into()])
+            .run(
+                "bash",
+                &json!({ "command": "sleep 30 & echo $! > pid.txt; wait", "timeout": 1 }),
+            )
+            .await;
+        assert!(!o.ok && o.output.contains("timed out"), "{}", o.output);
+        let pid: libc::pid_t = std::fs::read_to_string(d.root.join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: signal 0 only checks that the process exists.
+            (unsafe { libc::kill(pid, 0) }) != 0
+        });
+        assert!(gone, "the background sleep outlived the command");
+    }
+
     #[tokio::test]
     async fn the_confined_registry_refuses_before_the_tool_runs() {
         let d = dirs("dispatch");
