@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
-mod confine;
+pub(crate) mod confine;
 mod websearch;
 
 pub mod subagent;
@@ -201,19 +201,20 @@ impl Registry {
             }
         }
         // clone inputs so the blocking closure is 'static (spawn_blocking)
+        let confined = self.confined;
         let root = self.root.clone();
         let args = args.clone();
         match name {
-            "search" => self.sync(move || do_search(&root, &args)).await,
+            "search" => self.sync(move || do_search(&root, &args, confined)).await,
             "read" => self.sync(move || do_read(&root, &args)).await,
             "write" => {
                 let lsp_args = args.clone();
-                let out = self.sync(move || do_write(&root, &args)).await;
+                let out = self.sync(move || do_write(&root, &args, confined)).await;
                 self.with_lsp_errors(out, &lsp_args).await
             }
             "edit" => {
                 let lsp_args = args.clone();
-                let out = self.sync(move || do_edit(&root, &args)).await;
+                let out = self.sync(move || do_edit(&root, &args, confined)).await;
                 self.with_lsp_errors(out, &lsp_args).await
             }
             "bash" => {
@@ -368,6 +369,9 @@ impl Registry {
             c.arg("-c");
             c
         };
+        if self.confined {
+            scrub_env(&mut cmd);
+        }
         // Snapshot file mtimes BEFORE spawning so we can tell afterwards which files the
         // command touched (edits via sed/awk/tee/etc. bypass the write/edit tools and would
         // never reach a language server otherwise). Best effort: fs errors just mean no refresh.
@@ -380,6 +384,12 @@ impl Registry {
             None
         };
 
+        // Confined, the command leads its own process group, so what it starts in the
+        // background is killed with it (below) instead of outliving the run.
+        #[cfg(unix)]
+        if self.confined {
+            cmd.process_group(0);
+        }
         let child = match cmd
             .arg(&command)
             .current_dir(&self.root)
@@ -393,10 +403,12 @@ impl Registry {
             Ok(c) => c,
             Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
         };
+        // Killed when this future ends in any way: done, timed out, or dropped by a cancel.
+        let _group = child.id().filter(|_| self.confined).map(GroupGuard);
 
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-        {
+        let waited =
+            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+        match waited {
             Err(_) => ToolOutcome {
                 ok: false,
                 output: format!("error: command timed out after {}s", timeout_secs),
@@ -1032,7 +1044,7 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing or non-string argument `{key}`"))
 }
 
-fn do_search(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_search(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let pattern = arg_str(args, "pattern")?;
     let re = Regex::new(pattern).with_context(|| format!("invalid regex `{pattern}`"))?;
     let path = args.get("path").and_then(Value::as_str);
@@ -1075,6 +1087,10 @@ fn do_search(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
             }
         }
         let Ok(meta) = entry.metadata() else { continue };
+        // Confined, a hard-linked file is skipped: its other names may lie outside the workspace.
+        if confined && confine::links(&meta) > 1 {
+            continue;
+        }
         if meta.len() > READ_FILE_CAP_BYTES
             || p.extension().is_some_and(|e| {
                 [
@@ -1155,7 +1171,40 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     Ok((cap(&out), None))
 }
 
-fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+/// Kills the process group it names when dropped.
+struct GroupGuard(u32);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_group(self.0);
+    }
+}
+
+/// SIGKILL to the process group `pgid` leads; one already gone is fine.
+fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(pgid) {
+        // SAFETY: killpg only sends a signal.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// Variables a confined run's shell commands keep; every other one, provider tokens and the
+/// variables that name token files included, is dropped.
+const SHELL_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"];
+
+fn scrub_env(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for k in SHELL_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+}
+
+fn do_write(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let p = arg_str(args, "path")?;
     let content = arg_str(args, "content")?;
     let path = resolve(root, p);
@@ -1168,7 +1217,7 @@ fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
     };
-    std::fs::write(&path, content.as_bytes())
+    confine::write_file(&path, content.as_bytes(), confined)
         .with_context(|| format!("writing {}", path.display()))?;
 
     let diff_text = old.as_ref().map(|o| diff::unified_diff(o, content));
@@ -1183,7 +1232,7 @@ fn do_write(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
     ))
 }
 
-fn do_edit(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_edit(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let p = arg_str(args, "path")?;
     let old_string = arg_str(args, "old_string")?;
     let new_string = arg_str(args, "new_string")?;
@@ -1233,7 +1282,7 @@ fn do_edit(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         }
     };
 
-    std::fs::write(&path, new_content.as_bytes())
+    confine::write_file(&path, new_content.as_bytes(), confined)
         .with_context(|| format!("writing {}", path.display()))?;
     let d = diff::unified_diff(&content, &new_content);
     let (add, del) = diff::diff_stats(&content, &new_content);

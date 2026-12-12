@@ -1,7 +1,7 @@
 # re
 
 A fast, lightweight character-based TUI IDE for local LLMs served by
-[llmster](http://192.168.2.27:1234) (or any OpenAI-compatible / LM Studio server).
+llmster (or any OpenAI-compatible / LM Studio server).
 Chat with the model, let it edit your files through built-in tools, review every
 change as a diff — all in one terminal, no browser.
 
@@ -508,7 +508,7 @@ hand in the TOML file.
 
 ```toml
 [server]
-url = "http://192.168.2.227:1234"  # base URL, no /v1 suffix (settings page)
+url = "http://127.0.0.1:1234"  # base URL, no /v1 suffix (settings page)
 api_token = ""                    # optional; sent as Bearer when non-empty (settings page)
 
 [model]

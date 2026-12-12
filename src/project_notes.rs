@@ -14,10 +14,11 @@ pub const FILE_NAME: &str = "AGENTS.md";
 /// the prompt so the model knows the rules may continue.
 pub const MAX_BYTES: usize = 16 * 1024;
 
-/// The project's instructions, or `None` when there is no `AGENTS.md`, it cannot be read, or
-/// it holds only white space. A file that is not valid UTF-8 is read lossily, not refused.
+/// The project's instructions, or `None` when there is no `AGENTS.md`, it cannot be read, it is
+/// not a regular file inside the workspace (a link out, a FIFO, a device), or it holds only
+/// white space. A file that is not valid UTF-8 is read lossily, not refused.
 pub fn load(root: &Path) -> Option<String> {
-    let bytes = std::fs::read(root.join(FILE_NAME)).ok()?;
+    let bytes = read_inside(root)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim();
     if text.is_empty() {
@@ -35,6 +36,38 @@ pub fn load(root: &Path) -> Option<String> {
         "{}\n… [{FILE_NAME} truncated: only the first {MAX_BYTES} bytes are shown]",
         text[..end].trim_end()
     ))
+}
+
+/// The bytes of `root/AGENTS.md`, at most enough for [`MAX_BYTES`] of text, only when the file
+/// resolves inside `root` and is a regular file. Opened non-blocking, so a FIFO swapped in after
+/// the check cannot stall the run.
+fn read_inside(root: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let root = root.canonicalize().ok()?;
+    let path = root.join(FILE_NAME).canonicalize().ok()?;
+    if !path.starts_with(&root) || !std::fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The path is already resolved, so a link here was swapped in after the check.
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = o.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    // A hard link resolves inside the workspace whatever file it names.
+    if !meta.is_file() || crate::tools::confine::links(&meta) > 1 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    // Room for leading white space and the cut; the rest is never read.
+    file.take(4 * MAX_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 /// The system prompt for a turn in the workspace at `root`: [`compose`] with the file read now,
@@ -76,6 +109,36 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), " \n\t\n").unwrap();
         assert_eq!(load(&dir), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A link out of the workspace (a cloned repository can ship one) and a FIFO add nothing;
+    /// a link to a file inside the workspace still works.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_inside_the_workspace_is_read() {
+        let base = temp("links");
+        let (ws, outside) = (base.join("ws"), base.join("secret"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "aws_secret_access_key = planted").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(FILE_NAME)).unwrap();
+        assert_eq!(load(&ws), None, "read through a link out of the workspace");
+        std::fs::remove_file(ws.join(FILE_NAME)).unwrap();
+        std::fs::write(ws.join("rules.md"), "inside rules").unwrap();
+        std::os::unix::fs::symlink("rules.md", ws.join(FILE_NAME)).unwrap();
+        assert_eq!(load(&ws).as_deref(), Some("inside rules"));
+        std::fs::remove_file(ws.join(FILE_NAME)).unwrap();
+        std::fs::hard_link(&outside, ws.join(FILE_NAME)).unwrap();
+        assert_eq!(load(&ws), None, "a hard link to a file outside");
+        std::fs::remove_file(ws.join(FILE_NAME)).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(ws.join(FILE_NAME))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let started = std::time::Instant::now();
+        assert_eq!(load(&ws), None, "a FIFO");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
