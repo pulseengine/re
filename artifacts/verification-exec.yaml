@@ -7,7 +7,7 @@ artifacts:
     title: Links cannot carry a confined write outside
     status: draft
     description: >
-      A dangling link (also with a trailing slash) and a loop are refused, a confined write through the dangling link creates nothing outside, a write to a final link is refused, and read, write and edit of a hard link to an outside file are refused with the file unchanged.
+      A dangling link (also with a trailing slash) and a loop are refused, a confined write through the dangling link creates nothing outside, a write to a final link is refused, and read, write, edit and search of a hard link to an outside file are refused or skipped, with the file unchanged.
     fields:
       method: automated-test
       test-name: a_dangling_link_is_refused_and_no_write_escapes, a_confined_write_does_not_follow_a_final_link, hard_links_and_trailing_slashes_cannot_reach_outside

@@ -253,7 +253,12 @@ mod tests {
         assert!(e.starts_with("hard link refused: hl"), "{e}");
         let reg = Registry::confined(
             d.root.clone(),
-            &["read".into(), "write".into(), "edit".into()],
+            &[
+                "read".into(),
+                "write".into(),
+                "edit".into(),
+                "search".into(),
+            ],
         );
         for (tool, args) in [
             ("read", json!({ "path": "hl" })),
@@ -270,6 +275,12 @@ mod tests {
                 o.output
             );
         }
+        let o = reg.run("search", &json!({ "pattern": "secret" })).await;
+        assert!(
+            !o.output.contains("hl"),
+            "search read the hard link: {}",
+            o.output
+        );
         assert!(write_file(&d.root.join("hl"), b"PWNED", true).is_err());
         let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
         assert_eq!(kept, "secret\n");

@@ -205,7 +205,7 @@ impl Registry {
         let root = self.root.clone();
         let args = args.clone();
         match name {
-            "search" => self.sync(move || do_search(&root, &args)).await,
+            "search" => self.sync(move || do_search(&root, &args, confined)).await,
             "read" => self.sync(move || do_read(&root, &args)).await,
             "write" => {
                 let lsp_args = args.clone();
@@ -1044,7 +1044,7 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing or non-string argument `{key}`"))
 }
 
-fn do_search(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
+fn do_search(root: &Path, args: &Value, confined: bool) -> Result<(String, Option<String>)> {
     let pattern = arg_str(args, "pattern")?;
     let re = Regex::new(pattern).with_context(|| format!("invalid regex `{pattern}`"))?;
     let path = args.get("path").and_then(Value::as_str);
@@ -1087,6 +1087,10 @@ fn do_search(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
             }
         }
         let Ok(meta) = entry.metadata() else { continue };
+        // Confined, a hard-linked file is skipped: its other names may lie outside the workspace.
+        if confined && confine::links(&meta) > 1 {
+            continue;
+        }
         if meta.len() > READ_FILE_CAP_BYTES
             || p.extension().is_some_and(|e| {
                 [
