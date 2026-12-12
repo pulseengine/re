@@ -79,6 +79,8 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 [server]
 url = "http://192.168.2.27:1234"   # llmster base URL, no /v1 suffix
 api_token = ""                     # optional Bearer token
+# stream_idle_secs = 300           # max silence between SSE chunks before a stream is failed
+#                                  # (then retried); raise for servers that buffer long thinking
 
 [model]
 name = ""          # empty = auto-detect active model each start
@@ -222,10 +224,12 @@ detail):
   parent's next-request cache key.
 
 Safety/liveness:
-- `SUBAGENT_TIMEOUT` (300 s) wraps each subagent's `run_turn` in `tokio::time::timeout`; on
-  expiry the shared cancel flag is flipped (so the in-flight stream unwinds instead of
-  being dropped mid-write) and that one entry is reported as failed — siblings are
-  unaffected.
+- `SUBAGENT_TIMEOUT` (900 s) wraps each subagent's `run_turn` in `tokio::time::timeout`; on
+  expiry the timeout drops that subagent's future — which closes its in-flight HTTP request
+  server-side — and only that one entry is reported as failed. The shared cancel flag is
+  deliberately *not* flipped: it is the parent turn's Esc flag, so siblings and the user's
+  whole turn stay unaffected. A real Esc still unwinds subagents promptly because their
+  streams poll the flag directly every 100 ms.
 - `Registry::run_with_cancel` threads the parent turn's own cancel `AtomicBool` through to
   every subagent, so pressing Esc during a `task` call stops the whole tree, not just the
   parent's own request. `Registry::run` (used by tests and one-off callers) is a thin
@@ -370,8 +374,15 @@ is opt-in: each pause sends the typed text and recent conversation to the config
 - Server unreachable at start → status line shows the error in red; TUI stays usable for
   config editing and tool browsing; first send retries discovery. `re probe` gives a
   non-TUI diagnostic (exit code 0/1).
-- Mid-stream HTTP/SSE failure → assistant block keeps partial text, `Note(error)` appended,
-  agent task ends, input unlocks.
+- Mid-stream HTTP/SSE failure → the request is retried automatically while attempts remain
+  (up to 2 retries, 1 s/2 s backoff, announced as an info line; Esc interrupts the wait):
+  transport-level connect/send failures and stream drops alike. A drop after tokens were
+  already shown sends `AgentEvent::StreamReset` first — the UI removes the partial
+  assistant/thinking blocks so the retry's fresh text never duplicates them; nothing is
+  committed to history until a stream completes, so restarting is always safe. HTTP status
+  verdicts (4xx/5xx) are never re-sent. When the budget runs out the failure ends the turn:
+  `Note(error)` appended, agent task ends, input unlocks. Chunk silence itself is bounded by
+  `[server] stream_idle_secs` (default 300 s).
 - Tool errors are returned to the model as tool results with an `error:` prefix (the model
   can self-correct); only *protocol-level* failures abort the turn.
 - Config parse error → CLI prints a clean message and exits non-zero; TUI falls back to

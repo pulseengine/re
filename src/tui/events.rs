@@ -31,6 +31,7 @@ pub(crate) fn apply_agent_event(app: &mut App, ev: AgentEvent) {
         }
         AgentEvent::Token(t) => on_token(app, t),
         AgentEvent::Reasoning(t) => on_reasoning(app, t),
+        AgentEvent::StreamReset => drop_partial_answer(&mut app.transcript),
         AgentEvent::ToolStart { name, args_preview } => push_tool_block(app, name, args_preview),
         AgentEvent::ToolDone {
             ok,
@@ -87,6 +88,18 @@ fn on_reasoning(app: &mut App, t: String) {
         text.push_str(&t);
     } else {
         app.transcript.push(Block::Thinking { text: t });
+    }
+}
+
+/// Drop the trailing partial-answer blocks a failed model call already showed (sent as
+/// [`AgentEvent::StreamReset`] right before a retry). During a live stream nothing else can
+/// follow those blocks — tools only start once a stream completes — so this removes exactly
+/// the current attempt's visible output; earlier rounds end on Tool/Note/User blocks and stay
+/// untouched. Token counters are deliberately not touched here: the ContextEstimate that
+/// opens the retry restarts them, exactly like it does for a tool round.
+fn drop_partial_answer(blocks: &mut Vec<Block>) {
+    while matches!(blocks.last(), Some(Block::Assistant { .. }) | Some(Block::Thinking { .. })) {
+        blocks.pop();
     }
 }
 
@@ -263,5 +276,38 @@ fn on_compacted(app: &mut App, history: Vec<Value>, error: Option<String>) {
                 ),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_reset_drops_exactly_the_trailing_partial_answer() {
+        // Earlier rounds' blocks survive; the live attempt's Thinking/Assistant tail — in
+        // either interleaving — is removed whole.
+        let mut blocks = vec![
+            Block::User("keep".into()),
+            Block::Thinking { text: "hmm".into() },
+            Block::Assistant { text: "partial".into() },
+            Block::Thinking { text: "more".into() },
+            Block::Assistant { text: "tail".into() },
+        ];
+        drop_partial_answer(&mut blocks);
+        assert_eq!(blocks.len(), 1);
+
+        // Pre-first-token failure (nothing shown yet): an empty tail is a no-op.
+        let mut blocks = vec![Block::User("keep".into())];
+        drop_partial_answer(&mut blocks);
+        assert_eq!(blocks.len(), 1);
+
+        // An all-partial transcript empties completely.
+        let mut blocks = vec![
+            Block::Thinking { text: "t".into() },
+            Block::Assistant { text: "a".into() },
+        ];
+        drop_partial_answer(&mut blocks);
+        assert!(blocks.is_empty());
     }
 }

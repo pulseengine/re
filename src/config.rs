@@ -241,6 +241,12 @@ pub struct ServerConfig {
     pub url: String,
     /// Optional bearer token sent as `Authorization: Bearer <token>`.
     pub api_token: String,
+    /// Max seconds a streaming response may stay silent between chunks before the turn
+    /// treats the stream as stalled and fails (then retries) it. Servers that buffer long
+    /// thinking instead of streaming reasoning deltas can be quiet for minutes mid-
+    /// generation — raise this there rather than eating false "server stalled" failures.
+    /// Default 300.
+    pub stream_idle_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -248,6 +254,7 @@ impl Default for ServerConfig {
         Self {
             url: DEFAULT_SERVER_URL.into(),
             api_token: String::new(),
+            stream_idle_secs: 300,
         }
     }
 }
@@ -489,6 +496,16 @@ mod tests {
         // Old configs without a [session] table must still parse.
         let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
         assert!(c.session.auto_resume);
+    }
+
+    #[test]
+    fn stream_idle_secs_defaults_and_overrides() {
+        // Old configs without the key keep the 300 s default …
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
+        assert_eq!(c.server.stream_idle_secs, 300);
+        // … and a partial [server] table fills it from the override or the default.
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\nstream_idle_secs = 900\n").unwrap();
+        assert_eq!(c.server.stream_idle_secs, 900);
     }
 
     #[test]
