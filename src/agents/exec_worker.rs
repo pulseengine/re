@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::local::Worker;
 use super::{BoxFuture, ReplyStatus, TurnOutcome, Usage};
-use crate::exec;
+use crate::{exec, handover};
 
 /// Time past the child's own `--timeout` before it is killed from outside.
 pub const KILL_GRACE: Duration = Duration::from_secs(20);
@@ -32,6 +32,9 @@ pub struct ExecWorker {
     pub config: Option<PathBuf>,
     /// `re exec` flags (tools, root, provider, budgets), without the prompt.
     pub exec_args: Vec<OsString>,
+    /// Variables that may carry a token: never in the child's environment, handed over on its
+    /// stdin instead ([`crate::handover`]).
+    pub token_vars: Vec<String>,
     /// The child's `--timeout`; the outer kill comes [`KILL_GRACE`] later.
     pub timeout: Duration,
 }
@@ -50,7 +53,8 @@ impl Worker for ExecWorker {
 }
 
 impl ExecWorker {
-    fn command(&self) -> tokio::process::Command {
+    /// The child's command line; with `tokens`, it expects the hand-over line on stdin.
+    fn command(&self, tokens: bool) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.exe);
         if let Some(c) = &self.config {
             cmd.arg("--config").arg(c);
@@ -58,20 +62,29 @@ impl ExecWorker {
         cmd.arg("exec")
             .args(&self.exec_args)
             .args(["--file", "-"])
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit()) // logs; an MCP server may write them to stderr
             .kill_on_drop(true);
+        if tokens {
+            cmd.arg("--tokens-on-stdin");
+        }
+        for v in &self.token_vars {
+            cmd.env_remove(v);
+        }
         cmd
     }
 
     async fn run_child(&self, body: String) -> anyhow::Result<TurnOutcome> {
-        let mut child = spawn_retrying(|| self.command().spawn()).await?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
+        let tokens = handover::line(&self.token_vars, |v| std::env::var(v).ok());
+        let (mut child, mut stdin) =
+            spawn_retrying(|| spawn_with_stdin(self.command(tokens.is_some()))).await?;
         let stdout = child.stdout.take().expect("piped stdout");
         let write = async move {
             // A child that exits early closes its stdin; its final record says why.
-            let _ = stdin.write_all(body.as_bytes()).await;
+            let head = tokens.unwrap_or_default();
+            if stdin.write_all(head.as_bytes()).await.is_ok() {
+                let _ = stdin.write_all(body.as_bytes()).await;
+            }
         };
         let mut text = String::new();
         let read = async {
@@ -89,6 +102,29 @@ impl ExecWorker {
         let status = child.wait().await?;
         Ok(outcome_from_run(&text, status.code()))
     }
+}
+
+/// Spawn with a stdin only this process and the child hold: a socket pair, which no other
+/// process can open through `/proc/<pid>/fd` as it could a pipe.
+#[cfg(unix)]
+fn spawn_with_stdin(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, tokio::net::UnixStream)> {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    let ours = tokio::net::UnixStream::from_std(ours)?;
+    cmd.stdin(std::os::fd::OwnedFd::from(theirs));
+    // `cmd` is dropped on return, and with it this process's copy of the child's end.
+    Ok((cmd.spawn()?, ours))
+}
+
+#[cfg(not(unix))]
+fn spawn_with_stdin(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, tokio::process::ChildStdin)> {
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    Ok((child, stdin))
 }
 
 /// Spawn, retrying a few times while the executable is busy (ETXTBSY): on Linux a file

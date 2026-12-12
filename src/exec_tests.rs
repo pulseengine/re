@@ -159,6 +159,7 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         timeout: 10,
         model_channel: None,
         events: None,
+        tokens_on_stdin: false,
     }
 }
 

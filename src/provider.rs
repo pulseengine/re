@@ -120,7 +120,7 @@ impl ProviderConfig {
         if self.token_env.is_empty() {
             return Ok(String::new());
         }
-        token_from_env(&self.name, &self.token_env, |v| std::env::var(v).ok())
+        token_from_env(&self.name, &self.token_env, crate::handover::var)
     }
 
     /// A client for this provider; `url` overrides the configured base URL.
