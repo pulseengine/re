@@ -1,11 +1,27 @@
 use super::*;
 use crate::provider::ProviderConfig;
 
-fn dir(tag: &str) -> PathBuf {
+/// A test directory, removed when the test ends.
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Dir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+fn dir(tag: &str) -> Dir {
     let d = std::env::temp_dir().join(format!("re-wcli-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Dir(d)
 }
 
 const TASK: &str = r#"
