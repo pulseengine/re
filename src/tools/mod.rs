@@ -403,13 +403,11 @@ impl Registry {
             Ok(c) => c,
             Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
         };
-        let group = child.id().filter(|_| self.confined);
+        // Killed when this future ends in any way: done, timed out, or dropped by a cancel.
+        let _group = child.id().filter(|_| self.confined).map(GroupGuard);
 
         let waited =
             tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
-        if let Some(pgid) = group {
-            kill_group(pgid);
-        }
         match waited {
             Err(_) => ToolOutcome {
                 ok: false,
@@ -1167,6 +1165,15 @@ fn do_read(root: &Path, args: &Value) -> Result<(String, Option<String>)> {
         out.push_str(&format!("… [showing lines {}-{} of {}]", start, end, n));
     }
     Ok((cap(&out), None))
+}
+
+/// Kills the process group it names when dropped.
+struct GroupGuard(u32);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_group(self.0);
+    }
 }
 
 /// SIGKILL to the process group `pgid` leads; one already gone is fine.

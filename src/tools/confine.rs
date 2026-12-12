@@ -342,6 +342,28 @@ mod tests {
         assert!(gone, "the background sleep outlived the command");
     }
 
+    /// A dropped tool call (a cancelled turn) kills the command's background processes too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_commands_background_processes_die_with_it() {
+        let d = dirs("pgdrop");
+        let reg = Registry::confined(d.root.clone(), &["bash".into()]);
+        let args = json!({ "command": "sleep 30 & echo $! > pid.txt; wait", "timeout": 60 });
+        let run = reg.run("bash", &args);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), run).await;
+        let pid: libc::pid_t = std::fs::read_to_string(d.root.join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: signal 0 only checks that the process exists.
+            (unsafe { libc::kill(pid, 0) }) != 0
+        });
+        assert!(gone, "the background sleep outlived the dropped command");
+    }
+
     #[tokio::test]
     async fn the_confined_registry_refuses_before_the_tool_runs() {
         let d = dirs("dispatch");
