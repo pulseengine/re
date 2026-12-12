@@ -20,6 +20,8 @@
 //! no_progress_secs: 120              # silence before a stop
 //! grace_secs: 10                     # stop before kill
 //! request_timeout_secs: 120          # one provider request
+//! prices_file: prices.yaml          # optional, relative to the task file; see `meter`
+//! max_cost: 0.50                     # optional, in the table's currency; needs prices_file
 //! ```
 //!
 //! The report goes to stdout as one JSON object. Exit 0 done, 3 incomplete, 1 failed, 2 for a
@@ -32,6 +34,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::host::Upstream;
+use super::meter::{Meter, PriceTable};
 use super::run::{Spec, Status, run};
 
 /// One task file.
@@ -64,6 +67,10 @@ pub struct Task {
     pub grace_secs: u64,
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u64,
+    #[serde(default)]
+    pub prices_file: Option<PathBuf>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
 }
 
 fn main_branch() -> String {
@@ -135,6 +142,7 @@ pub fn spec(
     if model.is_empty() {
         bail!("provider {} names no model; set model in the task", p.name);
     }
+    let meter = meter_for(&task, dir, p, &model)?;
     let upstream = Upstream {
         url: format!("{}{}", p.url.trim_end_matches('/'), p.chat_path),
         token: p.token()?,
@@ -142,6 +150,7 @@ pub fn spec(
         max_requests: task.max_requests,
         timeout: Duration::from_secs(task.request_timeout_secs),
         caps: p.caps(),
+        meter,
     };
     Ok(Spec {
         name: task.name,
@@ -159,6 +168,34 @@ pub fn spec(
         re_bin,
         upstream,
     })
+}
+
+/// The cost meter `task` asks for: none without `max_cost`. With it, the price table must list
+/// the provider and model, and the provider must report usage in its streamed answers.
+fn meter_for(
+    task: &Task,
+    dir: &Path,
+    p: &crate::provider::ProviderConfig,
+    model: &str,
+) -> Result<Option<Meter>> {
+    let Some(cap) = task.max_cost else {
+        if task.prices_file.is_some() {
+            bail!("task file: prices_file without max_cost");
+        }
+        return Ok(None);
+    };
+    let Some(file) = &task.prices_file else {
+        bail!("task file: max_cost needs prices_file");
+    };
+    if !p.stream_usage {
+        bail!(
+            "provider {} reports no usage (stream_usage = false); a cost cap needs it",
+            p.name
+        );
+    }
+    let table = PriceTable::load(&dir.join(file))?;
+    let price = table.price(&p.name, model)?;
+    Ok(Some(Meter::new(price, cap)?))
 }
 
 /// The exit code for a report's status.

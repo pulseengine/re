@@ -15,6 +15,8 @@
 //!   - a request out of order, or a second line while a request is pending;
 //!   - a request for another model, or past `max_requests`;
 //!   - a worker that does not read its answers.
+//! - **A cost cap** ([`Meter`]) is counted from the usage the provider reports. Once it is
+//!   reached, each further request gets a 402 from the relay and is not forwarded.
 //! - **An upstream failure** is a generic 502 to the worker; the detail goes to the parent's
 //!   log only.
 
@@ -27,6 +29,8 @@ use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
 
 use crate::provider::Caps;
+
+use super::meter::Meter;
 
 use crate::channel::{
     self, MAX_REQUEST_LINE, MAX_RESPONSE_BODY, ParentMsg, VERSION, WorkerMsg, read_line,
@@ -50,6 +54,8 @@ pub struct Upstream {
     pub timeout: Duration,
     /// What the provider accepts: a field it does not is dropped before forwarding.
     pub caps: Caps,
+    /// The cost cap, metered from the provider's reported usage; `None` for no cap.
+    pub meter: Option<Meter>,
 }
 
 /// How a run of [`Host::serve`] ended, when the worker kept to the protocol.
@@ -76,6 +82,11 @@ pub struct Host {
     pub forwarded: u64,
     /// Requests refused as violations.
     pub refused: u64,
+    /// Requests answered 402 by the relay because the cost cap was reached; they count
+    /// toward `max_requests` like forwarded ones.
+    pub capped: u64,
+    /// The cost so far, when the upstream has a cap.
+    pub meter: Option<Meter>,
 }
 
 impl Host {
@@ -83,12 +94,15 @@ impl Host {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()?;
+        let meter = up.meter.clone();
         Ok(Self {
             up,
+            meter,
             client,
             next_id: 1,
             forwarded: 0,
             refused: 0,
+            capped: 0,
         })
     }
 
@@ -119,9 +133,20 @@ impl Host {
                 Err(e) => return Err(self.violation(format!("{e:#}"))),
             };
             let id = self.next_id - 1;
-            let (status, text) = tokio::select! {
-                answer = self.forward(body) => answer,
-                extra = read_line(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
+            let (status, text) = if self.meter.as_ref().is_some_and(|m| !m.open()) {
+                self.forwarded -= 1;
+                self.capped += 1;
+                (402, "relay: cost cap reached".to_string())
+            } else {
+                let answer = tokio::select! {
+                    answer = self.forward(body) => answer,
+                    extra = read_line(r, MAX_REQUEST_LINE) => return self.while_pending(extra),
+                };
+                let (status, text, whole) = answer;
+                if let Some(m) = self.meter.as_mut() {
+                    m.account(status, &text, whole);
+                }
+                (status, text)
             };
             let msg = ParentMsg::Response {
                 v: VERSION,
@@ -162,7 +187,7 @@ impl Host {
         if model != WORKER_MODEL {
             return Err(self.violation(format!("a request for model {model:?}")));
         }
-        if self.forwarded >= self.up.max_requests {
+        if self.forwarded + self.capped >= self.up.max_requests {
             return Err(self.violation(format!(
                 "a request past the limit of {}",
                 self.up.max_requests
@@ -179,6 +204,9 @@ impl Host {
                 obj.remove(field);
             }
         }
+        if let Some(m) = &self.meter {
+            metered(obj, m);
+        }
         self.next_id += 1;
         self.forwarded += 1;
         Ok(body)
@@ -189,16 +217,17 @@ impl Host {
         Violation(why)
     }
 
-    /// [`Self::exchange`], bounded by the upstream timeout as a whole: headers and body.
-    async fn forward(&self, body: Value) -> (u16, String) {
+    /// [`Self::exchange`], bounded by the upstream timeout as a whole: headers and body. The
+    /// flag is false when the relay made the answer itself and no whole body was read.
+    async fn forward(&self, body: Value) -> (u16, String, bool) {
         match tokio::time::timeout(self.up.timeout, self.exchange(body)).await {
             Ok(answer) => answer,
-            Err(_) => (504, "relay: upstream timed out".into()),
+            Err(_) => (504, "relay: upstream timed out".into(), false),
         }
     }
 
     /// POST `body` upstream with the provider token; the status and the whole body back.
-    async fn exchange(&self, body: Value) -> (u16, String) {
+    async fn exchange(&self, body: Value) -> (u16, String, bool) {
         let mut req = self.client.post(&self.up.url).json(&body);
         if !self.up.token.is_empty() {
             req = req.bearer_auth(&self.up.token);
@@ -207,7 +236,7 @@ impl Host {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::warn!(error = %e.without_url(), "worker host: upstream request failed");
-                return (502, "relay: upstream unavailable".into());
+                return (502, "relay: upstream unavailable".into(), false);
             }
         };
         let status = resp.status().as_u16();
@@ -215,14 +244,33 @@ impl Host {
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             let Ok(chunk) = chunk else {
-                return (502, "relay: upstream response cut off".into());
+                return (502, "relay: upstream response cut off".into(), false);
             };
             if buf.len() + chunk.len() > MAX_RESPONSE_BODY {
-                return (502, "relay: upstream response too large".into());
+                return (502, "relay: upstream response too large".into(), false);
             }
             buf.extend_from_slice(&chunk);
         }
-        (status, String::from_utf8_lossy(&buf).into_owned())
+        (status, String::from_utf8_lossy(&buf).into_owned(), true)
+    }
+}
+
+/// What a metered request must carry, whatever the worker sent: a streamed request asks for
+/// usage, and no answer may cost more output than the rest of the cap pays for.
+fn metered(obj: &mut serde_json::Map<String, Value>, m: &Meter) {
+    if obj.get("stream").and_then(Value::as_bool) == Some(true) {
+        let opts = serde_json::json!({ "include_usage": true });
+        obj.insert("stream_options".into(), opts);
+    }
+    let Some(room) = m.output_room() else {
+        return;
+    };
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let asked = obj.get(field).and_then(Value::as_u64);
+        if field == "max_tokens" || obj.contains_key(field) {
+            let cut = asked.unwrap_or(u64::MAX).min(room.max(1));
+            obj.insert(field.into(), Value::from(cut));
+        }
     }
 }
 
