@@ -152,6 +152,7 @@ fn args(w: &Ws, url: &str) -> ExecArgs {
         model: None,
         server_url: Some(url.into()),
         require_https: false,
+        unconfined_shell: false,
         system: None,
         max_steps: 20,
         max_tokens: None,
@@ -426,6 +427,10 @@ async fn bad_arguments_exit_two_with_one_final_record() {
     let cases: Vec<(&str, Change)> = vec![
         ("unknown tool", Box::new(|a| a.tools = vec!["rm_rf".into()])),
         ("task tool", Box::new(|a| a.tools = vec!["task".into()])),
+        (
+            "bash without --unconfined-shell",
+            Box::new(|a| a.tools = vec!["read".into(), "bash".into()]),
+        ),
         ("empty prompt", Box::new(|a| a.prompt = Some("  \n".into()))),
         (
             "missing root",
@@ -590,6 +595,24 @@ fn a_missing_default_config_means_defaults_and_an_explicit_one_must_exist() {
     assert!(e.contains("not found"), "{e}");
     let found = load_config_from(None, Ok(w.config.clone())).unwrap();
     assert_eq!(found.model.name, "stub-model");
+}
+
+/// $RE_CONFIG counts as an explicit path: a typo there must fail, not run on defaults.
+#[test]
+fn re_config_is_explicit_and_the_flag_wins() {
+    let (flag, env) = (Path::new("/a.toml"), Path::new("/typo.toml"));
+    assert_eq!(chosen(None, Some(env)), Some(env));
+    assert_eq!(chosen(Some(flag), Some(env)), Some(flag));
+    assert_eq!(chosen(None, Some(Path::new(""))), None);
+    assert_eq!(chosen(None, None), None);
+    let e = load_config_from(chosen(None, Some(env)), Ok(PathBuf::from("/none")));
+    assert!(e.unwrap_err().to_string().contains("not found"));
+}
+
+#[test]
+fn the_default_server_is_on_this_machine() {
+    let url = reqwest::Url::parse(crate::config::DEFAULT_SERVER_URL).unwrap();
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
 }
 
 #[test]
@@ -785,6 +808,87 @@ async fn a_token_file_reaches_the_server_and_never_the_run_record() {
         !all.contains("key-dir-7731"),
         "path in the run record: {all}"
     );
+}
+
+#[test]
+fn bash_needs_the_unconfined_shell_flag() {
+    let bash = vec!["bash".to_string()];
+    let e = check_tools(&bash, false).unwrap_err();
+    assert!(e.to_string().contains("--unconfined-shell"), "{e}");
+    assert_eq!(check_tools(&bash, true).unwrap(), ["bash"]);
+    assert_eq!(check_tools(&["read".into()], false).unwrap(), ["read"]);
+}
+
+/// A server that reports no usage leaves --max-tokens uncheckable, so the turn makes no
+/// further call after one without usage. Without a limit the same server is used as before.
+#[tokio::test]
+async fn a_token_limit_allows_no_call_after_one_without_usage() {
+    let no_usage = |reply: Reply| match reply {
+        Reply::Sse(s) => Reply::Sse(
+            s.lines()
+                .filter(|l| !l.contains("\"usage\""))
+                .map(|l| format!("{l}\n"))
+                .collect(),
+        ),
+        other => other,
+    };
+    for (limit, calls) in [(Some(1_000_000), 1), (None, 2)] {
+        let w = ws("unmetered");
+        let s = stub(vec![
+            no_usage(tool_call("read", json!({"path":"a.txt"}), (1, 1))),
+            no_usage(text("done", (1, 1))),
+        ])
+        .await;
+        let tools = Registry::confined(w.root.clone(), &["read".to_string()]);
+        let mut agent = Agent::new(LlmClient::new(&s.url, ""), Arc::new(tools));
+        agent.set_max_tokens(limit);
+        let turn = TurnConfig {
+            model: "m".into(),
+            params: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                max_tokens: None,
+            },
+            system_prompt: String::new(),
+            reasoning_effort: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        agent
+            .run_turn(Vec::new(), "go", &turn, tx, cancel)
+            .await
+            .unwrap();
+        assert_eq!(s.requests().len(), calls, "limit {limit:?}");
+        let mut limited = false;
+        while let Ok(ev) = rx.try_recv() {
+            limited |= matches!(ev, AgentEvent::TokenLimit(_));
+        }
+        assert_eq!(limited, limit.is_some(), "limit {limit:?}");
+    }
+}
+
+/// An events file that cannot be made still leaves exactly one final record on stdout: a
+/// channel message under --model-channel, else the plain record.
+#[test]
+fn an_events_file_failure_still_writes_one_final_record() {
+    let w = ws("noevents");
+    let mut a = args(&w, "http://127.0.0.1:9");
+    for channel in [None, Some("stdio".to_string())] {
+        a.model_channel = channel.clone();
+        let mut out = Vec::new();
+        let code = no_events_file(&a, "cannot create".into(), &mut out);
+        assert_eq!(code, EXIT_BAD_ARGS);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let v: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(v["type"], "final", "{v}");
+        let record = if channel.is_some() { &v["record"] } else { &v };
+        assert_eq!(record["status"], "bad_args", "{v}");
+        if channel.is_some() {
+            assert_eq!(v["v"], crate::channel::VERSION, "{v}");
+        }
+    }
 }
 
 // ---- a turn that stops before an answer keeps its finished rounds, and continues ----------

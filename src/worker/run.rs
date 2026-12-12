@@ -213,6 +213,10 @@ fn exec_args(spec: &Spec, wt: &Worktree, dir: &Path) -> Vec<String> {
     if !spec.tools.is_empty() {
         a.extend(["--tools".into(), spec.tools.join(",")]);
     }
+    // The worker runs under its zwinger profile: that is the outer sandbox the shell tool needs.
+    if spec.tools.iter().any(|t| t.trim() == "bash") {
+        a.push("--unconfined-shell".into());
+    }
     a
 }
 

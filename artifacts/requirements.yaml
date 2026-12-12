@@ -1015,3 +1015,177 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T12:00:00Z
+
+  - id: REQ-EXEC-010
+    type: requirement
+    title: A confined write stays inside the workspace through links
+    status: draft
+    description: >
+      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused with a message that says so, and a confined write or edit shall not follow a link as the last component. Known limit: this also refuses legitimate hard links inside the workspace (pnpm stores, worktrees made with cp -al, some build outputs).
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-011
+    type: requirement
+    title: AGENTS.md is read only as a regular file inside the workspace
+    status: draft
+    description: >
+      AGENTS.md shall reach the system prompt only when it is a regular file with a single link that resolves inside the workspace, opened without blocking and read up to a bound.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-007
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-012
+    type: requirement
+    title: The shell tool is an explicit choice with a scrubbed environment
+    status: draft
+    description: >
+      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-013
+    type: requirement
+    title: An explicit config must exist; the default server is local
+    status: draft
+    description: >
+      A non-empty RE_CONFIG shall be treated as an explicit config path that must exist, and the built-in default server shall be on this machine.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-006
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-014
+    type: requirement
+    title: A token limit fails closed without reported usage
+    status: draft
+    description: >
+      When --max-tokens is set, a model call that reports no usage shall allow no further call; the turn ends with the token budget and a note.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-004
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-015
+    type: requirement
+    title: mcp-serve survives malformed and oversized input
+    status: draft
+    description: >
+      re mcp-serve shall answer a line that is not UTF-8, not JSON or over 1 MiB with a parse error and keep serving.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-016
+    type: requirement
+    title: A turn always ends with one final record and never stalls on its output
+    status: draft
+    description: >
+      re exec shall write exactly one final record even when its events file cannot be made, and an mcp-serve turn shall drain its child's stdout past the cap.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-003
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-017
+    type: requirement
+    title: web_fetch reaches only public addresses, also through translation
+    status: draft
+    description: >
+      web_fetch shall treat NAT64 and 6to4 addresses by the IPv4 address they carry, and refuse Teredo, local-use NAT64, documentation, benchmarking and reserved ranges.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-009
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-018
+    type: requirement
+    title: Confined file operations are bound to a directory handle
+    status: draft
+    description: >
+      Confined file operations shall be bound to the checked location by opening each component relative to a workspace directory handle without following links (openat with O_NOFOLLOW, RESOLVE_BENEATH on Linux), so a directory swapped after the check cannot redirect them. Open: not yet implemented.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-EXEC-019
+    type: requirement
+    title: A shell command cannot read the token from re's process
+    status: draft
+    description: >
+      A confined run's shell command shall not be able to read the provider token from re's own process (its environment or memory), for example through a non-dumpable process on Linux or a token handed over a pipe. Open: not yet implemented; under re worker the process holds no token.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T15:00:00Z

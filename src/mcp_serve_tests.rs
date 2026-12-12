@@ -276,6 +276,7 @@ fn serve_args(root: &std::path::Path) -> McpServeArgs {
         model: Some("m".into()),
         server_url: None,
         require_https: true,
+        unconfined_shell: false,
         system: None,
         max_steps: 7,
         max_tokens: Some(900),
@@ -330,4 +331,45 @@ fn bad_agent_flags_fail_at_start() {
     args.root = Some(root);
     args.name = " ".into();
     assert!(agent_spec(&args, PathBuf::from("re"), None).is_err());
+}
+
+#[test]
+fn bash_needs_the_unconfined_shell_flag_and_passes_it_on() {
+    let root = std::env::temp_dir();
+    let mut args = serve_args(&root);
+    args.tools = vec!["read".into(), "bash".into()];
+    let e = agent_spec(&args, PathBuf::from("re"), None).err().unwrap();
+    assert!(e.to_string().contains("--unconfined-shell"), "{e}");
+    args.unconfined_shell = true;
+    assert!(agent_spec(&args, PathBuf::from("re"), None).is_ok());
+    let argv = exec_args(&args, &["bash".into()], root.clone());
+    assert!(argv.iter().any(|a| a == "--unconfined-shell"), "{argv:?}");
+    args.unconfined_shell = false;
+    let argv = exec_args(&args, &["read".into()], root);
+    assert!(!argv.iter().any(|a| a == "--unconfined-shell"), "{argv:?}");
+}
+
+/// Bytes that are not UTF-8 and a line over the cap each get a parse error; the server keeps
+/// serving the next request.
+#[tokio::test]
+async fn bad_bytes_and_oversized_lines_are_parse_errors_not_the_end() {
+    let mut c = start(ReplyStatus::Done);
+    c.w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\xff}\n")
+        .await
+        .unwrap();
+    assert_eq!(c.next().await["error"]["code"], PARSE_ERROR);
+    let long = vec![b'x'; MAX_MESSAGE + 10];
+    c.w.write_all(&long).await.unwrap();
+    c.w.write_all(b"\n").await.unwrap();
+    let e = c.next().await;
+    assert_eq!(e["error"]["code"], PARSE_ERROR, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("longer than"),
+        "{e}"
+    );
+    let pong = c.request(7, "ping", json!({})).await;
+    assert!(pong.get("error").is_none(), "{pong}");
 }
