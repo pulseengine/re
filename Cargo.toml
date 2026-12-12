@@ -20,6 +20,9 @@ ratatui = "0.30.2"
 unicode-width = "0.2"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "stream", "rustls"] }
+# The process-wide TLS provider, aws-lc-rs: it offers the post-quantum hybrid X25519MLKEM768
+# first. Same version and backend reqwest already uses, so no new crate.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 similar = "3.2.1"
@@ -41,6 +44,10 @@ path = "src/lib.rs"
 # killpg for a worker's process group (checked, no /bin/kill), and in tests waitpid and
 # kill(pid, 0). Already in the lock file through tokio.
 libc = "0.2"
+
+[dev-dependencies]
+# Key generation for the local TLS server in the key-exchange test; already in the lock.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 
 [lints.clippy]
 collapsible_if = "allow"
