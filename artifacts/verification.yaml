@@ -295,12 +295,12 @@ artifacts:
     description: >
       Partial: a 1777 directory in the deny list lands in the profile's deny list and the run
       completes; a path the (fake) zwinger allows fails the run before the worker starts, with
-      the path named. The task's deny list keeps absolute paths that exist and refuses a
-      relative one. The refusal verdict needs every probe answered and none allowed. Under a
+      the path named. The task's deny list keeps every absolute path, a missing one
+      included, and refuses a relative one. The refusal verdict needs every probe answered and none allowed. Under a
       real zwinger only on a host that has it (ignored otherwise).
     fields:
       method: automated-test
-      test-name: denied_paths_are_proven_refused_before_the_worker_starts, the_task_deny_list_is_absolute_and_skips_missing_paths, refuses_all_needs_every_probe_refused_and_answered, zwinger_accepts_the_profile_and_grants_only_the_worktree
+      test-name: denied_paths_are_proven_refused_before_the_worker_starts, the_task_deny_list_is_absolute_and_keeps_missing_paths, refuses_all_needs_every_probe_refused_and_answered, zwinger_accepts_the_profile_and_grants_only_the_worktree
       test-location: src/worker/run_tests.rs, src/worker/cli_tests.rs, src/worker/profile_tests.rs
     links:
       - type: verifies

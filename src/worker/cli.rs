@@ -23,7 +23,8 @@
 //! prices_file: prices.yaml          # optional, relative to the task file; see `meter`
 //! max_cost: 0.50                     # optional, in the table's currency; needs prices_file
 //! deny: [/srv/secrets]               # optional: absolute paths denied read and write; the
-//!                                    # pre-flight check must confirm zwinger refuses both
+//!                                    # pre-flight check must confirm zwinger refuses both,
+//!                                    # and a path zwinger cannot deny stops the run
 //! ```
 //!
 //! The report goes to stdout as one JSON object. Exit 0 done, 3 incomplete, 1 failed, 2 for a
@@ -125,19 +126,16 @@ pub fn load(path: &Path) -> Result<Task> {
     Ok(task)
 }
 
-/// The run spec for `task`, read from `dir` (the task file's directory), with the provider
-/// from `config` and `re_bin` as the worker binary.
-/// What the worker's profile denies: every provider's token file and the task's `deny` paths
-/// that exist. A relative `deny` path is refused.
+/// What the worker's profile denies: every provider's token file and every path in the task's
+/// `deny`, whether it exists yet or not (a path the parent cannot see, or one made later, must
+/// not drop out; zwinger refuses the profile if it cannot deny one). A relative path is refused.
 fn denied(providers: &[crate::provider::ProviderConfig], deny: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = secrets(providers);
     for p in deny {
         if !p.is_absolute() {
             bail!("deny: {} is not an absolute path", p.display());
         }
-        if p.exists() {
-            out.push(p.clone());
-        }
+        out.push(p.clone());
     }
     out.sort();
     out.dedup();
@@ -164,6 +162,8 @@ fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<PathBuf> {
     out
 }
 
+/// The run spec for `task`, read from `dir` (the task file's directory), with the provider
+/// from `config` and `re_bin` as the worker binary.
 pub fn spec(
     task: Task,
     dir: &Path,

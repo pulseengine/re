@@ -1021,9 +1021,9 @@ artifacts:
     title: Paths the task denies are proven refused before a worker starts
     status: draft
     description: >
-      A task file shall be able to list absolute paths in `deny`; each one that exists shall
-      join the token files in the worker profile's deny list, and a relative one shall stop the
-      task. Before the worker starts, zwinger's pre-flight check shall be asked for read and
+      A task file shall be able to list absolute paths in `deny`; every one shall join the
+      token files in the worker profile's deny list, whether it exists yet or not, and a
+      relative one shall stop the task. Before the worker starts, zwinger's pre-flight check shall be asked for read and
       write on every denied path and shall refuse all of them, with an answer for each; if any
       is allowed or unanswered, the run shall fail without starting the worker.
     fields:
