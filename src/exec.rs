@@ -360,7 +360,7 @@ pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Conf
     let env = std::env::var_os("RE_CONFIG").map(PathBuf::from);
     load_config_from(
         chosen(explicit, env.as_deref()),
-        crate::config::config_path(None),
+        crate::config::default_path(),
     )
 }
 
@@ -369,10 +369,12 @@ fn chosen<'a>(explicit: Option<&'a Path>, env: Option<&'a Path>) -> Option<&'a P
     explicit.or(env.filter(|p| !p.as_os_str().is_empty()))
 }
 
-/// `explicit` must load; the default location loads only if a file is there, else defaults.
+/// `explicit` must load; the default location loads only if a file is there, else defaults. No
+/// default directory at all means defaults; an error finding the default file (more than one
+/// there) stops the run.
 fn load_config_from(
     explicit: Option<&Path>,
-    default: Result<PathBuf>,
+    default: Result<Option<PathBuf>>,
 ) -> Result<crate::config::Config> {
     if let Some(p) = explicit {
         // Config::load treats a missing file as "defaults" (right for the TUI's first run);
@@ -383,9 +385,9 @@ fn load_config_from(
         return crate::config::Config::load(p);
     }
     // Config::load already answers a missing default file with the defaults.
-    match default {
-        Ok(p) => crate::config::Config::load(&p),
-        Err(_) => Ok(crate::config::Config::default()),
+    match default? {
+        Some(p) => crate::config::Config::load(&p),
+        None => Ok(crate::config::Config::default()),
     }
 }
 

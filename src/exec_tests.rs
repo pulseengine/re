@@ -586,14 +586,20 @@ fn an_answered_run_carries_no_error() {
 fn a_missing_default_config_means_defaults_and_an_explicit_one_must_exist() {
     let w = ws("cfgsrc");
     let missing = w.base.join("nope.toml");
-    let cfg = load_config_from(None, Ok(missing.clone())).unwrap();
+    let cfg = load_config_from(None, Ok(Some(missing.clone()))).unwrap();
     assert_eq!(cfg.model.name, crate::config::Config::default().model.name);
-    assert!(load_config_from(None, Err(anyhow::anyhow!("no HOME"))).is_ok());
-    let e = load_config_from(Some(&missing), Ok(w.config.clone()))
+    assert!(
+        load_config_from(None, Ok(None)).is_ok(),
+        "no home: defaults"
+    );
+    // An error finding the default file (two of them) stops the run; it is not "defaults".
+    let two = load_config_from(None, Err(anyhow::anyhow!("more than one config file")));
+    assert!(two.is_err());
+    let e = load_config_from(Some(&missing), Ok(Some(w.config.clone())))
         .unwrap_err()
         .to_string();
     assert!(e.contains("not found"), "{e}");
-    let found = load_config_from(None, Ok(w.config.clone())).unwrap();
+    let found = load_config_from(None, Ok(Some(w.config.clone()))).unwrap();
     assert_eq!(found.model.name, "stub-model");
 }
 
@@ -605,7 +611,7 @@ fn re_config_is_explicit_and_the_flag_wins() {
     assert_eq!(chosen(Some(flag), Some(env)), Some(flag));
     assert_eq!(chosen(None, Some(Path::new(""))), None);
     assert_eq!(chosen(None, None), None);
-    let e = load_config_from(chosen(None, Some(env)), Ok(PathBuf::from("/none")));
+    let e = load_config_from(chosen(None, Some(env)), Ok(Some(PathBuf::from("/none"))));
     assert!(e.unwrap_err().to_string().contains("not found"));
 }
 

@@ -354,3 +354,20 @@ artifacts:
     links:
       - type: verifies
         target: REQ-WORKER-017
+
+  - id: VER-CONF-007
+    type: verification
+    title: One default config file is read, two are refused, and the refusal is not defaults
+    status: draft
+    description: >
+      Each of config.toml, config.yaml and config.yml alone is the file read, with its own
+      values; adding any second one makes the lookup an error naming both; with none, the
+      path is config.toml. A headless run given that error stops instead of using defaults,
+      while no home directory at all still means defaults.
+    fields:
+      method: automated-test
+      test-name: exactly_one_default_config_file_is_read_and_two_are_refused, a_missing_default_config_means_defaults_and_an_explicit_one_must_exist
+      test-location: src/config.rs, src/exec_tests.rs
+    links:
+      - type: verifies
+        target: REQ-CONF-007
