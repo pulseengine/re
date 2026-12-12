@@ -117,7 +117,7 @@ pub struct Check {
     pub requires: Vec<Require>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Require {
     pub access: String,
     pub path: String,

@@ -60,6 +60,10 @@ enum Command {
     Worker {
         /// The task file (YAML)
         task: std::path::PathBuf,
+        /// Only the checks before start: the profile, zwinger's grants and the deny probes, as
+        /// JSON. The worker never starts and no provider is asked. Exit 0 when it could start.
+        #[arg(long)]
+        check: bool,
     },
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
@@ -115,8 +119,8 @@ async fn run(cli: Cli) -> Result<()> {
             let code = re::exec::run_cli(*args, cli.config).await;
             std::process::exit(code);
         }
-        Some(Command::Worker { task }) => {
-            let code = re::worker::cli::run_cli(&task, cli.config).await;
+        Some(Command::Worker { task, check }) => {
+            let code = re::worker::cli::run_cli(&task, cli.config, check).await;
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,
