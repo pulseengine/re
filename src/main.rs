@@ -11,10 +11,14 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// `re --version`: the crate version and, when the build set `RE_BUILD_SHA`, the commit.
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| re::version_line(option_env!("RE_BUILD_SHA")));
+
 #[derive(Parser)]
 #[command(
     name = "re",
-    version,
+    version = VERSION.as_str(),
     about = "re — terminal IDE for local LLMs (llmster)"
 )]
 struct Cli {
