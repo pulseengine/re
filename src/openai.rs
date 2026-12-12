@@ -939,7 +939,7 @@ mod tests {
     #[ignore = "live llmster server — needs RE_LLMSTER_URL or the default host"]
     async fn live_reasoning_effort_controls_thinking() {
         let base =
-            std::env::var("RE_LLMSTER_URL").unwrap_or_else(|_| "http://192.168.2.227:1234".into());
+            std::env::var("RE_LLMSTER_URL").unwrap_or_else(|_| "http://127.0.0.1:1234".into());
         let client = LlmClient::new(&base, "");
 
         async fn drain(client: &LlmClient, effort: Option<ReasoningEffort>) -> (usize, usize) {

@@ -335,8 +335,19 @@ fn endpoint(
 
 /// The named config must exist; the default location is optional (a confined process may
 /// have no home directory at all), and its absence means defaults.
+/// `--config`, else a non-empty `$RE_CONFIG`, must name a file that loads; only the default
+/// location may be missing.
 pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
-    load_config_from(explicit, crate::config::config_path(None))
+    let env = std::env::var_os("RE_CONFIG").map(PathBuf::from);
+    load_config_from(
+        chosen(explicit, env.as_deref()),
+        crate::config::config_path(None),
+    )
+}
+
+/// The config path a headless run was told to use: the flag, else a non-empty `$RE_CONFIG`.
+fn chosen<'a>(explicit: Option<&'a Path>, env: Option<&'a Path>) -> Option<&'a Path> {
+    explicit.or(env.filter(|p| !p.as_os_str().is_empty()))
 }
 
 /// `explicit` must load; the default location loads only if a file is there, else defaults.

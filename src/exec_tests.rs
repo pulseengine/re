@@ -597,6 +597,24 @@ fn a_missing_default_config_means_defaults_and_an_explicit_one_must_exist() {
     assert_eq!(found.model.name, "stub-model");
 }
 
+/// $RE_CONFIG counts as an explicit path: a typo there must fail, not run on defaults.
+#[test]
+fn re_config_is_explicit_and_the_flag_wins() {
+    let (flag, env) = (Path::new("/a.toml"), Path::new("/typo.toml"));
+    assert_eq!(chosen(None, Some(env)), Some(env));
+    assert_eq!(chosen(Some(flag), Some(env)), Some(flag));
+    assert_eq!(chosen(None, Some(Path::new(""))), None);
+    assert_eq!(chosen(None, None), None);
+    let e = load_config_from(chosen(None, Some(env)), Ok(PathBuf::from("/none")));
+    assert!(e.unwrap_err().to_string().contains("not found"));
+}
+
+#[test]
+fn the_default_server_is_on_this_machine() {
+    let url = reqwest::Url::parse(crate::config::DEFAULT_SERVER_URL).unwrap();
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+}
+
 #[test]
 fn the_prompt_comes_from_the_flag_a_file_or_stdin() {
     let w = ws("promptsrc");
