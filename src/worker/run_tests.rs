@@ -160,10 +160,12 @@ async fn an_answered_worker_is_done_and_its_edit_is_on_its_branch() {
     assert!(!spec.workers_dir.join("done").exists(), "worktree removed");
 }
 
-/// Short stop windows, for the tests about the stop itself.
+/// Short stop windows, for the tests about the stop itself. Long enough that a loaded host has
+/// run the fake worker's first lines (its TERM trap) before the stop arrives: at 500 ms a
+/// stop could land before the trap, and the worker died of the signal instead of handling it.
 fn quick(mut spec: Spec) -> Spec {
-    spec.no_progress = Duration::from_millis(500);
-    spec.grace = Duration::from_millis(800);
+    spec.no_progress = Duration::from_secs(2);
+    spec.grace = Duration::from_secs(2);
     spec
 }
 
@@ -183,7 +185,7 @@ async fn a_silent_worker_is_stopped_and_its_partial_work_kept() {
         "half"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
@@ -210,7 +212,7 @@ async fn a_worker_that_ignores_the_stop_is_killed_after_the_grace() {
     );
     let el = started.elapsed();
     assert!(
-        el >= Duration::from_millis(1300) && el < Duration::from_secs(5),
+        el >= Duration::from_secs(4) && el < Duration::from_secs(10),
         "{el:?}"
     );
 }

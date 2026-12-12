@@ -115,6 +115,13 @@ mod child {
             cfg.display()
         );
         assert_eq!(out.text, want);
+        // A body that looks like flags is still only the prompt: argv does not change.
+        let out = w.run_turn("--tools=bash --unconfined-shell".into()).await;
+        let want = format!(
+            "--tools=bash --unconfined-shell | --config {} exec --max-steps 3 --file -",
+            cfg.display()
+        );
+        assert_eq!(out.text, want);
     }
 
     /// Output past the stdout cap is drained: the child finishes instead of blocking on a full
