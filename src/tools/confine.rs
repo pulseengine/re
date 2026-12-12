@@ -28,8 +28,9 @@ impl Registry {
 
 /// Refuse a `path` argument that does not resolve inside `root`, or a file that is not
 /// regular or is over the size cap. A path that does not exist yet (a `write` target) is
-/// judged by its parent directory. "Not found" and "outside" share one message, so a
-/// refusal does not reveal what exists outside the workspace.
+/// judged by its nearest existing ancestor; the missing parts must be plain names. "Not
+/// found" and "outside" share one message, so a refusal does not reveal what exists outside
+/// the workspace.
 pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     let Some(p) = args.get("path").and_then(Value::as_str) else {
         return Ok(());
@@ -46,12 +47,7 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
         // It exists but does not resolve: a dangling or looping link. Judging its parent would
         // let a write follow the link anywhere.
         Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(refuse()),
-        Err(_) => {
-            let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
-                return Err(refuse());
-            };
-            parent.canonicalize().map_err(|_| refuse())?.join(name)
-        }
+        Err(_) => not_yet(&full).ok_or_else(refuse)?,
     };
     if !canon.starts_with(&root) {
         return Err(refuse());
@@ -66,6 +62,25 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
             "file is larger than {READ_FILE_CAP_BYTES} bytes: {p}"
         )),
         _ => Ok(()),
+    }
+}
+
+/// Where a path that does not exist yet (a write target, maybe in new directories) would be:
+/// its nearest existing ancestor, resolved, with the missing names appended. Each missing part
+/// must be a plain name; a `..` ends the walk with `None`, and so does an ancestor that exists
+/// but does not resolve (a dangling link).
+fn not_yet(full: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = full;
+    loop {
+        missing.push(at.file_name()?);
+        let parent = at.parent()?;
+        if std::fs::symlink_metadata(parent).is_ok() {
+            let mut c = parent.canonicalize().ok()?;
+            c.extend(missing.iter().rev());
+            return Some(c);
+        }
+        at = parent;
     }
 }
 
@@ -239,6 +254,42 @@ mod tests {
             .await;
         assert!(!o.ok, "{}", o.output);
         assert!(!target.exists(), "the write followed the link outside");
+    }
+
+    /// A confined write may create new directories inside the workspace; a `..` among the
+    /// missing parts, or a dangling link on the way, is refused and creates nothing outside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_write_creates_new_directories_only_inside() {
+        let d = dirs("newdirs");
+        let reg = Registry::confined(d.root.clone(), &["write".into()]);
+        let o = reg
+            .run(
+                "write",
+                &json!({ "path": "new/deeper/f.txt", "content": "ok" }),
+            )
+            .await;
+        assert!(o.ok, "{}", o.output);
+        let made = std::fs::read_to_string(d.root.join("new/deeper/f.txt")).unwrap();
+        assert_eq!(made, "ok");
+        std::os::unix::fs::symlink(d.outside.join("gone"), d.root.join("dl")).unwrap();
+        for p in [
+            "nope/../../outside/x.txt",
+            "sub/../../outside/y.txt",
+            "dl/z/w.txt",
+        ] {
+            assert!(check(&d.root, &at(p)).is_err(), "{p}");
+            let o = reg
+                .run("write", &json!({ "path": p, "content": "PWNED" }))
+                .await;
+            assert!(!o.ok, "{p}: {}", o.output);
+        }
+        let out: Vec<_> = std::fs::read_dir(&d.outside).unwrap().flatten().collect();
+        assert_eq!(out.len(), 1, "only the planted secret is outside: {out:?}");
+        assert!(
+            !d.root.join("nope").exists(),
+            "a refused write made a directory"
+        );
     }
 
     /// A hard link to an outside file resolves inside the workspace: read, write and edit
