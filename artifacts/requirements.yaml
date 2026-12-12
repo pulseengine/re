@@ -1021,7 +1021,7 @@ artifacts:
     title: A confined write stays inside the workspace through links
     status: draft
     description: >
-      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused, and a confined write or edit shall not follow a link as the last component.
+      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused, and a confined write or edit shall not follow a link as the last component.
     fields:
       priority: must
       category: constraint
@@ -1038,7 +1038,7 @@ artifacts:
     title: AGENTS.md is read only as a regular file inside the workspace
     status: draft
     description: >
-      AGENTS.md shall reach the system prompt only when it is a regular file that resolves inside the workspace, opened without blocking and read up to a bound.
+      AGENTS.md shall reach the system prompt only when it is a regular file with a single link that resolves inside the workspace, opened without blocking and read up to a bound.
     fields:
       priority: must
       category: constraint
@@ -1057,7 +1057,7 @@ artifacts:
     title: The shell tool is an explicit choice with a scrubbed environment
     status: draft
     description: >
-      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped.
+      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
     fields:
       priority: must
       category: constraint

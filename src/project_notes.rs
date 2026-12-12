@@ -57,7 +57,9 @@ fn read_inside(root: &Path) -> Option<Vec<u8>> {
         o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let file = o.open(&path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    // A hard link resolves inside the workspace whatever file it names.
+    if !meta.is_file() || crate::tools::confine::links(&meta) > 1 {
         return None;
     }
     let mut bytes = Vec::new();
@@ -124,6 +126,9 @@ mod tests {
         std::fs::write(ws.join("rules.md"), "inside rules").unwrap();
         std::os::unix::fs::symlink("rules.md", ws.join(FILE_NAME)).unwrap();
         assert_eq!(load(&ws).as_deref(), Some("inside rules"));
+        std::fs::remove_file(ws.join(FILE_NAME)).unwrap();
+        std::fs::hard_link(&outside, ws.join(FILE_NAME)).unwrap();
+        assert_eq!(load(&ws), None, "a hard link to a file outside");
         std::fs::remove_file(ws.join(FILE_NAME)).unwrap();
         let made = std::process::Command::new("mkfifo")
             .arg(ws.join(FILE_NAME))

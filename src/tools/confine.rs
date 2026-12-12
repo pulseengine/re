@@ -38,7 +38,9 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("workspace root: {e}"))?;
-    let full = resolve(&root, p);
+    // Rebuilt from its components: a trailing `/` or `/.` would make the link checks below
+    // look through a dangling link instead of at it.
+    let full: PathBuf = resolve(&root, p).components().collect();
     let canon = match full.canonicalize() {
         Ok(c) => c,
         // It exists but does not resolve: a dangling or looping link. Judging its parent would
@@ -57,6 +59,7 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     match std::fs::metadata(&canon) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(m) if !m.is_file() => Err(format!("not a regular file: {p}")),
+        Ok(m) if links(&m) > 1 => Err(format!("file has other hard links: {p}")),
         Ok(m) if m.len() > READ_FILE_CAP_BYTES => Err(format!(
             "file is larger than {READ_FILE_CAP_BYTES} bytes: {p}"
         )),
@@ -69,7 +72,8 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
 pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
+    o.write(true).create(true);
     #[cfg(unix)]
     if confined {
         use std::os::unix::fs::OpenOptionsExt;
@@ -77,7 +81,27 @@ pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::
     }
     #[cfg(not(unix))]
     let _ = confined;
-    o.open(path)?.write_all(bytes)
+    let mut f = o.open(path)?;
+    if confined && links(&f.metadata()?) > 1 {
+        return Err(std::io::Error::other("file has other hard links"));
+    }
+    f.set_len(0)?;
+    f.write_all(bytes)
+}
+
+/// How many names the file has. A hard link to a file outside the workspace resolves inside
+/// it, so a confined tool refuses any file with more than one.
+pub(crate) fn links(m: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        1
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +235,44 @@ mod tests {
             .await;
         assert!(!o.ok, "{}", o.output);
         assert!(!target.exists(), "the write followed the link outside");
+    }
+
+    /// A hard link to an outside file resolves inside the workspace: read, write and edit
+    /// refuse it, and the outside file is unchanged. A dangling link with a trailing `/` or
+    /// `/.` is refused like the bare link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_links_and_trailing_slashes_cannot_reach_outside() {
+        let d = dirs("hardlink");
+        std::fs::hard_link(d.outside.join("secret.txt"), d.root.join("hl")).unwrap();
+        let e = check(&d.root, &at("hl")).unwrap_err();
+        assert!(e.contains("hard links"), "{e}");
+        let reg = Registry::confined(
+            d.root.clone(),
+            &["read".into(), "write".into(), "edit".into()],
+        );
+        for (tool, args) in [
+            ("read", json!({ "path": "hl" })),
+            ("write", json!({ "path": "hl", "content": "PWNED" })),
+            (
+                "edit",
+                json!({ "path": "hl", "old_string": "secret", "new_string": "PWNED" }),
+            ),
+        ] {
+            let o = reg.run(tool, &args).await;
+            assert!(
+                !o.ok && !o.output.contains("secret\n"),
+                "{tool}: {}",
+                o.output
+            );
+        }
+        assert!(write_file(&d.root.join("hl"), b"PWNED", true).is_err());
+        let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
+        assert_eq!(kept, "secret\n");
+        std::os::unix::fs::symlink(d.outside.join("none"), d.root.join("dangle")).unwrap();
+        for p in ["dangle/", "dangle//", "./dangle/./", "dangle/."] {
+            assert!(check(&d.root, &at(p)).is_err(), "{p}");
+        }
     }
 
     /// Past the check, a confined write still refuses a link as its last component.

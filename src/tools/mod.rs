@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
-mod confine;
+pub(crate) mod confine;
 mod websearch;
 
 pub mod subagent;
