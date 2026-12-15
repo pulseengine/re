@@ -1,0 +1,202 @@
+# Queue mode: Claude Code sessions drop mechanical work items; re works them one at a time per
+# worker slot, each confined by zwinger, and returns a branch plus the result of the item's own
+# check. The sender re-runs that check before anything merges. Design only (2026-12-15): no
+# code implements these yet. DD-003 records the shape and the strongest case against it.
+
+artifacts:
+
+  - id: REQ-QUEUE-001
+    type: requirement
+    title: A queue is a plain directory of item files that works without warte
+    status: draft
+    description: >
+      A queue shall be one directory on one host with the subdirectories inbox/, claimed/,
+      done/, failed/ and rejected/, and one file per item. Every state change shall be a
+      rename(2) inside that directory, so an item is in exactly one state at any time and a
+      half-written move cannot exist. `re queue add`, `re queue run` and `re queue show` shall
+      work with nothing else running; warte, when present, shall read the same directory and
+      move items through the same renames, and shall own no state the directory lacks.
+    fields:
+      priority: must
+      category: functional
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-002
+    type: requirement
+    title: An item names its repo, an exact base commit, an instruction, a check and a budget
+    status: draft
+    description: >
+      An item file shall be YAML read with deny_unknown_fields and shall hold: id; sender (the
+      address results go to); repo (a git URL or local path of a public repository); base (a
+      full 40-hex commit, never a branch name); instruction (the text for the worker); check (an
+      argv list, not a shell string, plus check_timeout_secs); protected (paths the worker may
+      not change, the check's own files at least); budget (max_requests, max_tokens, max_cost,
+      timeout_secs); route (local, remote or any) with an optional model; and priority (an
+      integer, default 0). Everything else a run needs (zwinger path, workers_dir, provider
+      config) shall come from the host's queue config, never from the item.
+    fields:
+      priority: must
+      category: interface
+    links:
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-003
+    type: requirement
+    title: Only items with an exact check are admitted
+    status: draft
+    description: >
+      `re queue add` shall move an item to rejected/ with a reason, and never to inbox/, when it
+      has no check, an empty argv, no check_timeout_secs, a base that is not a full commit id
+      present in the repo, a repo outside the host's allowed list, a missing budget field, an
+      empty protected list, or a route the host cannot serve. A check is a command whose exit
+      code alone decides the item; the queue shall not accept proofs, security work or design
+      work, and the item format shall have no field that could express them.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-004
+    type: requirement
+    title: One item per worker slot, claimed through with-device
+    status: draft
+    description: >
+      Each worker slot shall be a with-device device (worker-1, worker-2, ...). `re queue run`
+      shall take the next item in order (highest priority, then oldest enqueue time, then id),
+      rename it from inbox/ to claimed/<slot>/ and run it inside `with-device <slot> --purpose
+      <item id> --`; a slot that is already claimed shall not start a second item. A run shall
+      not begin until the claim is held, and the worker process shall assert it with
+      --require-claim.
+    fields:
+      priority: must
+      category: constraint
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-005
+    type: requirement
+    title: Every item runs under zwinger with its own worktree as the only writable repo path
+    status: draft
+    description: >
+      An item shall run as a `re worker` task built from the item and the host config, so every
+      REQ-WORKER and REQ-CONF control applies unchanged: its own worktree at base, zwinger with
+      that worktree and the worker's output directory as the only writable paths, the token
+      files denied and the deny probes refused before the worker starts. The check shall also
+      run under zwinger, with no network, on the worktree at the worker's final commit.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: CC-010
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-006
+    type: requirement
+    title: The sender gets a branch and a result record, and must re-run the check itself
+    status: draft
+    description: >
+      A finished item shall carry a result record next to it: item id, base, branch, head
+      commit, the diff's changed paths, whether any protected path changed, check argv, check
+      exit code, check duration, the last 200 lines of check output and the SHA-256 of all of
+      it, status (green, red, timeout, budget, crashed, refused), provider and model used,
+      requests, tokens and cost, the re and zwinger versions, and zwinger's end record. A
+      change to a protected path shall make the status refused whatever the check said. The
+      record is a claim made by the host, not evidence: the sender shall re-run the check at
+      the head commit in its own environment and shall merge only on its own result.
+    fields:
+      priority: must
+      category: interface
+    links:
+      - type: satisfies
+        target: SSC-003
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-007
+    type: requirement
+    title: Timeouts, red checks and crashes end an item; nothing retries on its own
+    status: draft
+    description: >
+      An item that exceeds timeout_secs shall be stopped as a worker run is (REQ-WORKER on
+      time bounds) and end in failed/ with status timeout; a red check shall end in failed/
+      with status red and keep its branch; a budget stop shall end with status budget. When
+      `re queue run` starts and finds an item in claimed/<slot>/ whose slot with-device reports
+      free, the holder died: the item shall move to failed/ with status crashed and its
+      worktree shall be marked untrusted, never committed. No item shall be retried
+      automatically; a retry is a new item from the sender. A quota error or HTTP 429 from a
+      provider shall pause the whole queue until an operator resumes it.
+    fields:
+      priority: must
+      category: functional
+    links:
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-008
+    type: requirement
+    title: The host maps an item's route to a provider, and local stays off until measured
+    status: draft
+    description: >
+      The host's queue config shall map each route (local, remote) to one provider and model,
+      and an item's optional model shall be honoured only when it is in that route's allowed
+      list. A host shall refuse a route it has no provider for. Route any shall resolve to
+      remote until the local-model replay has passed for the local model, and the record
+      of that replay shall be named in the host config that enables local for any.
+    fields:
+      priority: must
+      category: constraint
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-009
+    type: requirement
+    title: A local model is measured on 20 to 30 past mechanical tasks before it gets real work
+    status: draft
+    description: >
+      Before any real item routes to a local model, a replay shall run 20 to 30 past
+      mechanical tasks from public repositories, each rebuilt as an item at the parent of the
+      commit that did the work, with the check that went green on it. Each item runs through
+      the queue with the local model and, as baseline, through a Claude Code subagent at
+      model haiku with the same instruction, base and check. The replay shall record per item:
+      sender-verified check result, protected-path changes, diff size against the original
+      commit, wall time, requests and tokens. Local is enabled only if its verified pass rate
+      is at least haiku's minus one item per ten, with zero protected-path changes and zero
+      confinement violations; otherwise it stays off and the record says why. Paid baseline
+      runs need the coordinator's approval within the monthly budget.
+    fields:
+      priority: should
+      category: non-functional
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
