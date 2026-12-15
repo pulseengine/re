@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn roundtrip_preserves_fields() {
         let mut c = Config::default();
-        c.server.url = "http://10.0.0.9:8080/".into();
+        c.server.url = "http://127.0.0.1:8080/".into();
         c.model.temperature = 0.7;
         c.model.top_k = None;
         c.system.prompt = "be brief".into();
