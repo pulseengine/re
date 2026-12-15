@@ -77,7 +77,7 @@ via `spawn_blocking`; `bash` is async-native with a per-call timeout (default 60
 
 ```toml
 [server]
-url = "http://192.168.2.27:1234"   # llmster base URL, no /v1 suffix
+url = "http://127.0.0.1:1234"      # llmster base URL, no /v1 suffix
 api_token = ""                     # optional Bearer token
 # stream_idle_secs = 300           # max silence between SSE chunks before a stream is failed
 #                                  # (then retried); raise for servers that buffer long thinking
