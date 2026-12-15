@@ -1005,7 +1005,9 @@ artifacts:
       given path and, behind a link, the path it points to. No token value shall reach the
       worker's environment or arguments. On Linux the profile shall not grant /etc as a whole,
       only the files a worker needs there (the loader cache, the time zone, the CA roots), so a
-      deny under /etc can be honoured.
+      deny under /etc can be honoured. A deny makes a path unreadable and unwritable, not invisible:
+      on Linux the worker can still learn that a denied path exists and read its metadata (Landlock
+      does not restrict stat).
     fields:
       priority: must
       category: constraint
