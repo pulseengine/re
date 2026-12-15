@@ -236,8 +236,11 @@ artifacts:
       `Queue-Check-Class: <class>` trailer, and the sender shall keep both when it merges. A
       queue-made commit counts as reverted when a later commit on the default branch reverts
       it (a "This reverts commit <sha>" line) or carries `Queue-Fixes: <item id>`.
-      `re queue health REPO` shall count, from git history alone, merged and reverted
-      queue-made commits per check class. When more than 2 of the last 20 merged items of a
+      `re queue health REPO` shall count, from git history and the done records, merged and
+      reverted queue-made commits per check class. A done item whose recorded pull request is
+      merged while no default-branch commit carries its Queue-Item trailer shall count as a
+      sender failure, reported by item, and shall count toward the thresholds as a revert; a
+      done item with no recorded pull request after 14 days shall be reported as unaccounted. When more than 2 of the last 20 merged items of a
       class, or more than 5 of the last 100 merged items of a repo, are reverted, admission
       shall refuse that class or that repo with the counts as the reason, until the owner
       re-enables it in the host config with a dated note.
