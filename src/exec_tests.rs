@@ -10,6 +10,8 @@ enum Reply {
     Sse(String),
     Status(u16),
     Hang,
+    /// Close the connection without an answer: a transport error at the client.
+    Drop,
 }
 
 fn usage_chunk(prompt: u64, completion: u64) -> String {
@@ -103,6 +105,7 @@ async fn stub(script: Vec<Reply>) -> Stub {
                     Reply::Sse(_) => "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_string(),
                     Reply::Status(s) => format!("HTTP/1.1 {s} Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"),
                     Reply::Hang => return tokio::time::sleep(Duration::from_secs(600)).await,
+                    Reply::Drop => return drop(sock),
                 };
                 let sse = if let Reply::Sse(s) = &reply {
                     s.as_str()
@@ -364,6 +367,17 @@ async fn the_agent_sends_no_call_past_its_token_budget() {
         limited |= matches!(ev, AgentEvent::TokenLimit(30));
     }
     assert!(limited, "the turn must end with TokenLimit");
+}
+
+/// A dropped connection ends the turn: re exec never sends a model call again on its own,
+/// though the server would have answered the second try.
+#[tokio::test]
+async fn a_failed_model_call_is_not_sent_again() {
+    let w = ws("no-retry");
+    let s = stub(vec![Reply::Drop, text("late", (1, 1))]).await;
+    let (code, _, fin) = exec(args(&w, &s.url), &w).await;
+    assert_eq!(s.requests().len(), 1, "a second request was sent: {fin}");
+    assert_ne!(code, 0, "{fin}");
 }
 
 #[tokio::test]

@@ -12,8 +12,9 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::Value;
 
-/// Idle timeout between SSE chunks. A local server is silent during prefill but should
-/// not stall for minutes mid-stream.
+/// Default idle timeout between SSE chunks. A local server is silent during prefill but should
+/// not stall for minutes mid-stream; overridable per client via [`LlmClient::with_stream_idle`]
+/// (`[server] stream_idle_secs`) for servers that buffer long thinking.
 const CHUNK_IDLE: Duration = Duration::from_secs(300);
 
 /// How often a blocked chunk read wakes up to re-check the cancel flag, so Esc
@@ -232,15 +233,18 @@ pub struct EventSource {
     pending: VecDeque<ChunkEvent>,
     /// Set once `[DONE]` or EOF is seen; `None` is only returned after `pending` drains.
     done: bool,
+    /// Idle guard for this stream (from [`LlmClient::with_stream_idle`]).
+    idle: Duration,
 }
 
 impl EventSource {
-    fn from_body(body: Body) -> Self {
+    fn from_body(body: Body, idle: Duration) -> Self {
         Self {
             body,
             buf: String::new(),
             pending: VecDeque::new(),
             done: false,
+            idle,
         }
     }
 
@@ -277,10 +281,10 @@ impl EventSource {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    if last_data.elapsed() > CHUNK_IDLE {
+                    if last_data.elapsed() > self.idle {
                         return Err(anyhow!(
                             "server stalled (no data for {}s)",
-                            CHUNK_IDLE.as_secs()
+                            self.idle.as_secs()
                         ));
                     }
                     continue; // no data yet — re-check cancel on next tick
@@ -326,6 +330,8 @@ pub struct LlmClient {
     /// When set, requests go to the parent over the model channel instead of HTTP
     /// (`re exec --model-channel stdio`, see `crate::channel`).
     channel: Option<std::sync::Arc<crate::channel::StdioChannel>>,
+    /// SSE idle guard applied to every stream from this client (see `with_stream_idle`).
+    stream_idle: Duration,
 }
 
 /// Copilot endpoint details kept alongside a local-server client so one LlmClient can serve
@@ -379,6 +385,7 @@ impl LlmClient {
             caps: crate::provider::Caps::default(),
             copilot_backend: None,
             channel: None,
+            stream_idle: CHUNK_IDLE,
         }
     }
 
@@ -397,6 +404,16 @@ impl LlmClient {
     /// Optional request fields to send (named providers; the default sends all).
     pub fn with_caps(mut self, caps: crate::provider::Caps) -> Self {
         self.caps = caps;
+        self
+    }
+
+    /// Override the SSE idle guard (`[server] stream_idle_secs`): how long a streaming
+    /// response may stay silent between chunks before [`EventSource::next_event`] fails it
+    /// as stalled. Servers that buffer long thinking instead of streaming reasoning deltas
+    /// can be quiet for minutes mid-generation — raise this there. Clamped to >= 1 s; the
+    /// default is [`CHUNK_IDLE`].
+    pub fn with_stream_idle(mut self, d: Duration) -> Self {
+        self.stream_idle = d.max(Duration::from_secs(1));
         self
     }
 
@@ -490,6 +507,7 @@ impl LlmClient {
             }
             return Ok(EventSource::from_body(
                 futures_util::stream::iter([Ok(bytes::Bytes::from(text))]).boxed(),
+                self.stream_idle,
             ));
         }
         self.send_http(base, path, token, minimal, &body).await
@@ -535,7 +553,10 @@ impl LlmClient {
             ));
         }
 
-        Ok(EventSource::from_body(resp.bytes_stream().boxed()))
+        Ok(EventSource::from_body(
+            resp.bytes_stream().boxed(),
+            self.stream_idle,
+        ))
     }
 }
 
@@ -917,6 +938,7 @@ mod tests {
             buf: String::new(),
             pending: VecDeque::new(),
             done: false,
+            idle: CHUNK_IDLE,
         };
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
 
@@ -1067,6 +1089,52 @@ mod tests {
         assert!(
             err.matches(": ").count() >= 2,
             "the cause is in the chain, not only the wrapper: {err}"
+        );
+    }
+
+    /// `[server] stream_idle_secs` plumbing: a short idle makes a server that goes silent
+    /// *after the headers* fail fast with the stall error instead of waiting out the 300 s
+    /// default. (The guard covers inter-chunk silence; pre-header waits are connect/HTTP.)
+    #[tokio::test]
+    async fn a_silent_server_fails_after_the_configured_idle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // Headers only — then silence. No Content-Length → the body stays open.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let client = LlmClient::new(&format!("http://{addr}"), "")
+            .with_stream_idle(std::time::Duration::from_millis(1100));
+        let params = SamplingParams {
+            temperature: 0.2,
+            top_p: 0.9,
+            top_k: None,
+            max_tokens: None,
+        };
+        let mut src = client
+            .chat_stream(
+                "m",
+                &[json!({"role":"user","content":"x"})],
+                &[],
+                &params,
+                None,
+            )
+            .await
+            .expect("chat_stream");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let err = src.next_event(&cancel).await.unwrap_err();
+        assert!(format!("{err:#}").contains("server stalled"), "{err:#}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "must fail on the guard, not hang"
         );
     }
 }

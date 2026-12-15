@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{READ_FILE_CAP_BYTES, Registry, resolve};
+use super::fsops::READ_FILE_CAP_BYTES;
+use super::{Registry, resolve};
 
 impl Registry {
     /// Registry for headless runs: only the built-ins named in `allow`, none when it is
@@ -524,7 +525,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_confined_curl_gets_only_the_shell_and_proxy_variables() {
-        use crate::tools::{CURL_ENV, SHELL_ENV, keep_only};
+        use crate::tools::bash::{CURL_ENV, SHELL_ENV, keep_only};
         let d = dirs("curlenv");
         let curl = Registry::confined(d.root.clone(), &["web_fetch".into()]).curl();
         let set: Vec<String> = curl

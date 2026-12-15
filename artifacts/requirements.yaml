@@ -79,7 +79,9 @@ artifacts:
     description: >
       `re exec` shall stop the turn when the number of model calls exceeds --max-steps, the
       summed tokens exceed --max-tokens, or the wall-clock time exceeds --timeout, emit the budget reason, and exit 3. Both have
-      finite defaults.
+      finite defaults. A failed model call shall not be sent again on its own: the
+      interactive retry of transport and stream failures is off in `re exec`, because each try
+      is a billed request outside the token count.
     fields:
       priority: must
       category: constraint
