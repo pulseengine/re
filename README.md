@@ -132,7 +132,7 @@ you launched `re` from):
 | `write` | create or replace an entire file |
 | `edit` | replace an exact text fragment (`old_string` must occur once unless `replace_all`) |
 | `bash` | run a shell command via `/bin/sh -c`; returns exit code + stdout/stderr (60 s timeout, max 300) |
-| `web_fetch` | keyless web search (Bing with DuckDuckGo fallback, fetched via curl); numbered title/url/snippet results, no API key needed |
+| `web_fetch` | fetch a page (`url`, readable text, redirects re-vetted per hop) or search the web keyless (`query` → numbered title/url/snippet lines; Bing RSS/JSON first, DuckDuckGo last); no API key needed |
 | `task` | spawn parallel subagents for independent research or edits — see below |
 
 Commands run with your permissions in the launch directory — the same trust model as any
@@ -510,6 +510,9 @@ hand in the TOML file.
 [server]
 url = "http://127.0.0.1:1234"  # base URL, no /v1 suffix (settings page)
 api_token = ""                    # optional; sent as Bearer when non-empty (settings page)
+# stream_idle_secs = 300          # max seconds a response may stay silent between chunks before
+#                                 # the stream is treated as stalled (then retried); raise it for
+#                                 # servers that buffer long thinking instead of reasoning deltas
 
 [model]
 name = ""          # empty = auto-detect the loaded model from the server (hand-edited)

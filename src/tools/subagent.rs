@@ -34,9 +34,11 @@ pub const MAX_PARALLEL: usize = 8;
 const RESULT_CAP_CHARS: usize = 4_000;
 
 /// Wall-clock cap on one subagent's entire run (model calls + tool rounds). Generous — a
-/// worker may do several edit/bash rounds — but bounded so one stuck subagent cannot hang a
-/// `task` call (and the parent turn with it) indefinitely.
-const SUBAGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// worker may do several edit/bash rounds (a single bash call can burn 300 s by itself) and
+/// each model call takes minutes on a slow local server — but bounded so one stuck subagent
+/// cannot hang a `task` call (and the parent turn with it) indefinitely. Expiry fails only
+/// that subagent; siblings and the parent turn are untouched (see `run_one`).
+const SUBAGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// Read-only tools offered to `scout` subagents.
 const SCOUT_TOOLS: &[&str] = &["search", "read", "web_fetch"];
@@ -58,6 +60,8 @@ pub struct SubagentRunner {
     model: String,
     scout_model: String,
     max_parallel: usize,
+    /// Wall-clock cap per subagent ([`SUBAGENT_TIMEOUT`]); a field so tests can shrink it.
+    timeout: std::time::Duration,
 }
 
 impl SubagentRunner {
@@ -81,6 +85,7 @@ impl SubagentRunner {
             model,
             scout_model,
             max_parallel: max_parallel.clamp(1, MAX_PARALLEL),
+            timeout: SUBAGENT_TIMEOUT,
         }
     }
 
@@ -172,9 +177,8 @@ impl SubagentRunner {
             reasoning_effort: Some(ReasoningEffort::Low),
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let timeout_cancel = cancel.clone();
         let outcome = tokio::time::timeout(
-            SUBAGENT_TIMEOUT,
+            self.timeout,
             agent.run_turn(Vec::new(), &task, &cfg, tx, cancel),
         )
         .await;
@@ -182,12 +186,15 @@ impl SubagentRunner {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Err(format!("{e:#}")),
             Err(_) => {
-                // Flip the flag so the still-running stream notices and unwinds instead of
-                // being silently dropped mid-request.
-                timeout_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                // `timeout` has already dropped the child future: dropping its EventSource
+                // closes the HTTP request server-side. Deliberately do NOT flip the shared
+                // cancel flag here — it is the parent turn's Esc flag, and setting it would
+                // abort every sibling subagent and the user's whole turn just because this
+                // one hit the wall-clock cap. A real Esc still unwinds this subagent
+                // promptly: its streams poll `cancel` directly every 100 ms.
                 return Err(format!(
                     "subagent timed out after {}s",
-                    SUBAGENT_TIMEOUT.as_secs()
+                    self.timeout.as_secs_f64()
                 ));
             }
         };
@@ -375,6 +382,46 @@ mod tests {
         let out = r.run(&json!({"tasks": [{"task": "x"}]}), cancel).await;
         assert!(!out.ok, "{}", out.output);
         assert!(out.output.contains("FAILED"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Accepts connections and never answers — drives the wall-clock timeout path.
+    async fn hanging_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                // Hold the connection open without ever writing a response byte.
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    drop(sock);
+                });
+            }
+        });
+        url
+    }
+
+    /// The regression this locks: a subagent hitting the wall-clock cap used to flip the
+    /// *shared* cancel flag, which aborted every sibling and the parent's whole turn (Esc
+    /// semantics) over one slow task. Expiry must fail only that one subagent.
+    #[tokio::test]
+    async fn a_timed_out_subagent_does_not_cancel_the_parent_turn() {
+        let root = temp_root("timeout-isolation");
+        let url = hanging_server().await;
+        let mut r = runner(root.clone(), &url);
+        r.timeout = std::time::Duration::from_millis(300);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let out = r
+            .run(&json!({"tasks": [{"task": "x"}]}), cancel.clone())
+            .await;
+
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("timed out"), "{}", out.output);
+        assert!(
+            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "parent cancel flag must stay clear"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

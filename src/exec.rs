@@ -280,6 +280,7 @@ impl Setup {
         let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         agent.set_max_tokens(args.max_tokens);
+        agent.set_retry(false);
         Ok(Self {
             agent: Arc::new(agent),
             turn,
