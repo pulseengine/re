@@ -63,3 +63,78 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T08:00:00Z
+
+  - id: DD-003
+    type: design-decision
+    title: Queue mode is a directory of item files on each host, with with-device as the slot lock
+    status: draft
+    description: >
+      Claude Code sessions hand mechanical items to re as files in a host's queue directory.
+      The directory owns order, durability, state history and results; with-device owns the
+      exclusive claim of a worker slot; `re worker` owns confinement. Routing an item to a host
+      is the sender's (or warte's) choice: a queue does not span hosts.
+    fields:
+      decision: >
+        One queue directory per host, states as subdirectories moved by rename(2), one
+        with-device device per worker slot (declared as a bare entry in the host's with-device
+        registry, e.g. `worker-1:`; measured on with-device 0.5.0, an undeclared name exits 2),
+        each item run as a `re worker` task plus a confined check, and a result record the sender verifies by re-running the check. with-device
+        stays a lock: it gets no queue, priority or result features. Cross-host placement
+        stays out of both, with the sender or warte choosing a host's inbox.
+      rationale: >
+        rename(2) inside one directory is atomic and survives a restart, so order and state
+        need no daemon and no database, and warte can show and move items without owning them.
+        with-device already gives exclusive, deadlock-free claims that the kernel releases
+        when the holder dies, and a status view whose JSON already names the holder's purpose
+        (the item id) and pid. Two gaps are tracked by its owner: a slot appears in --status
+        only after its first claim (jess#363), and the claim start time is missing until
+        with-device 0.6.0 (jess#364). Its lockdir is host-local, which matches a per-host
+        queue. Reusing `re worker` keeps every existing confinement control and its
+        tests in force instead of building a second run path. Requiring an exact check keeps
+        the sender's verification mechanical, so the queue never asks anyone to judge work.
+        The strongest case against: the check is the whole safety argument, and a mechanical
+        task whose check is weak (a test suite that does not cover the change, a lint that
+        passes on deleted code) is verified by the sender re-running the same weak check, so
+        a wrong change arrives looking green twice. Protected paths stop the worker editing
+        the check, not the check being inadequate in the first place. A design wrong here
+        shows up as merged queue work later reverted; the replay (REQ-QUEUE-009) measures
+        pass rate but not check adequacy, so revert rate on queue-made commits must be tracked
+        as the kill criterion for the queue itself. Two mitigations bound it: a check class is
+        admitted only after a planted negative control turned it red (REQ-QUEUE-010), and every
+        queue-made commit carries its item id so the revert rate is counted and stops routing
+        past a set threshold (REQ-QUEUE-011).
+      alternatives: >
+        A queue inside warte (fails standalone-first and makes warte a runtime dependency);
+        one queue shared across hosts on a network filesystem (rename and flock are not
+        reliable there, and a crash on one host strands another's items); building order and
+        priority into with-device (turns a lock into a scheduler and couples every bench user
+        to queue semantics); git issues as the queue, as Expo's Exact does with markdown files
+        moved from issues/ to closed/ (readable, but a git push is not an atomic claim and two
+        agents can take one item).
+    links:
+      - type: satisfies
+        target: REQ-QUEUE-001
+      - type: satisfies
+        target: REQ-QUEUE-002
+      - type: satisfies
+        target: REQ-QUEUE-003
+      - type: satisfies
+        target: REQ-QUEUE-004
+      - type: satisfies
+        target: REQ-QUEUE-005
+      - type: satisfies
+        target: REQ-QUEUE-006
+      - type: satisfies
+        target: REQ-QUEUE-007
+      - type: satisfies
+        target: REQ-QUEUE-008
+      - type: satisfies
+        target: REQ-QUEUE-009
+      - type: satisfies
+        target: REQ-QUEUE-010
+      - type: satisfies
+        target: REQ-QUEUE-011
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T20:00:00Z
