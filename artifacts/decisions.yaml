@@ -95,7 +95,10 @@ artifacts:
         the check, not the check being inadequate in the first place. A design wrong here
         shows up as merged queue work later reverted; the replay (REQ-QUEUE-009) measures
         pass rate but not check adequacy, so revert rate on queue-made commits must be tracked
-        as the kill criterion for the queue itself.
+        as the kill criterion for the queue itself. Two mitigations bound it: a check class is
+        admitted only after a planted negative control turned it red (REQ-QUEUE-010), and every
+        queue-made commit carries its item id so the revert rate is counted and stops routing
+        past a set threshold (REQ-QUEUE-011).
       alternatives: >
         A queue inside warte (fails standalone-first and makes warte a runtime dependency);
         one queue shared across hosts on a network filesystem (rename and flock are not
@@ -123,6 +126,10 @@ artifacts:
         target: REQ-QUEUE-008
       - type: satisfies
         target: REQ-QUEUE-009
+      - type: satisfies
+        target: REQ-QUEUE-010
+      - type: satisfies
+        target: REQ-QUEUE-011
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5

@@ -32,7 +32,7 @@ artifacts:
       An item file shall be YAML read with deny_unknown_fields and shall hold: id; sender (the
       address results go to); repo (a git URL or local path of a public repository); base (a
       full 40-hex commit, never a branch name); instruction (the text for the worker); check (an
-      argv list, not a shell string, plus check_timeout_secs); protected (paths the worker may
+      argv list, not a shell string, plus check_timeout_secs, and check_class, the name of a registered check class whose argv it must equal); protected (paths the worker may
       not change, the check's own files at least); budget (max_requests, max_tokens, max_cost,
       timeout_secs); route (local, remote or any) with an optional model; and priority (an
       integer, default 0). Everything else a run needs (zwinger path, workers_dir, provider
@@ -56,7 +56,8 @@ artifacts:
       `re queue add` shall move an item to rejected/ with a reason, and never to inbox/, when it
       has no check, an empty argv, no check_timeout_secs, a base that is not a full commit id
       present in the repo, a repo outside the host's allowed list, a missing budget field, an
-      empty protected list, or a route the host cannot serve. A check is a command whose exit
+      empty protected list, a check_class that is unregistered or whose negative control has
+      not gone red on a planted control, a repo or check class stopped by its revert rate, or a route the host cannot serve. A check is a command whose exit
       code alone decides the item; the queue shall not accept proofs, security work or design
       work, and the item format shall have no field that could express them.
     fields:
@@ -200,3 +201,50 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-15T20:00:00Z
+
+  - id: REQ-QUEUE-010
+    type: requirement
+    title: A check class enters the queue only after a planted negative control turned it red
+    status: draft
+    description: >
+      The host's queue config shall register each check class with its argv, the repo it
+      applies to, and at least one planted negative control: a known-bad patch to that repo
+      that the check must fail on (the plant ci-controls pattern). `re queue control CLASS`
+      shall apply each plant to a fresh worktree at a given base, run the check under zwinger
+      as an item's check runs, and record the base, the plant and the exit code. A class shall
+      be admissible only while its most recent control run, at most 30 days old, exited
+      non-zero on every plant and zero on the unplanted base; a check that never went red on a
+      plant shall not admit an item. Plants shall touch the code a class's items change, not
+      the check's own files, so a red control shows the check sees such a change.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T21:00:00Z
+
+  - id: REQ-QUEUE-011
+    type: requirement
+    title: Queue-made commits carry the item id, and their revert rate stops routing
+    status: draft
+    description: >
+      Every commit a queue item produces shall end with a `Queue-Item: <item id>` trailer and a
+      `Queue-Check-Class: <class>` trailer, and the sender shall keep both when it merges. A
+      queue-made commit counts as reverted when a later commit on the default branch reverts
+      it (a "This reverts commit <sha>" line) or carries `Queue-Fixes: <item id>`.
+      `re queue health REPO` shall count, from git history alone, merged and reverted
+      queue-made commits per check class. When more than 2 of the last 20 merged items of a
+      class, or more than 5 of the last 100 merged items of a repo, are reverted, admission
+      shall refuse that class or that repo with the counts as the reason, until the owner
+      re-enables it in the host config with a dated note.
+    fields:
+      priority: must
+      category: constraint
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-15T21:00:00Z
