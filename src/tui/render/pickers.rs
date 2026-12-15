@@ -1,15 +1,15 @@
 //! Picker overlays: the model list (ctrl+l), session picker, `/login` account manager and the
 //! prompt-history search view.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph, Wrap};
-use ratatui::Frame;
 
-use crate::tui::theme::Theme;
 use super::gauges::{ellipsize, fit_hints};
 use crate::copilot;
+use crate::tui::theme::Theme;
 use crate::tui::{App, HistSearchState, LoginState, ModelState, SessionState};
 
 // ---------------------------------------------------------------------------
@@ -59,7 +59,12 @@ pub(super) fn draw_models(f: &mut Frame, app: &App, st: &ModelState) {
         )));
     }
     for (i, m) in app.models.iter().enumerate() {
-        lines.push(model_row(m, st.sel == i, app.active_model.as_deref() == Some(m.id.as_str()), &theme));
+        lines.push(model_row(
+            m,
+            st.sel == i,
+            app.active_model.as_deref() == Some(m.id.as_str()),
+            &theme,
+        ));
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
@@ -92,13 +97,23 @@ fn model_row(
         .map(|c| format!(" · {}k ctx", c / 1024))
         .unwrap_or_default();
     Line::from(vec![
-        Span::styled(format!("{} ", if sel { "→" } else { "  " }), theme.accent_style()),
+        Span::styled(
+            format!("{} ", if sel { "→" } else { "  " }),
+            theme.accent_style(),
+        ),
         Span::styled(format!("{mark} "), style),
         Span::styled(m.id.clone(), style),
         // Provider tag: Copilot-sourced models are marked so the merged list is readable.
-        Span::styled(if m.via_copilot { " [gh]" } else { "" }, theme.muted_style()),
         Span::styled(
-            if unusable { "  (no /chat/completions — not usable yet)" } else { "" },
+            if m.via_copilot { " [gh]" } else { "" },
+            theme.muted_style(),
+        ),
+        Span::styled(
+            if unusable {
+                "  (no /chat/completions — not usable yet)"
+            } else {
+                ""
+            },
             theme.base().fg(theme.warning),
         ),
         Span::styled(format!(" {}{ctx}", m.display_name), theme.muted_style()),
@@ -118,7 +133,10 @@ pub(super) fn draw_sessions(f: &mut Frame, app: &App, st: &SessionState) {
     }
     let now = crate::session::now_ms();
     for (i, info) in st.list.iter().enumerate() {
-        let active = app.session.as_ref().is_some_and(|s| s.meta.id == info.meta.id);
+        let active = app
+            .session
+            .as_ref()
+            .is_some_and(|s| s.meta.id == info.meta.id);
         lines.push(session_row(info, st.sel == i, active, now, &theme));
     }
     lines.push(Line::default());
@@ -152,7 +170,11 @@ fn session_row(
             theme.muted_style(),
         ),
         Span::styled(format!("s:{short_id}"), base),
-        if active { Span::styled("  ● current", base) } else { Span::raw("") },
+        if active {
+            Span::styled("  ● current", base)
+        } else {
+            Span::raw("")
+        },
         Span::styled(format!("  {} ", info.meta.model), theme.muted_style()),
         Span::styled(format!("“{}”", info.title), base),
         Span::styled(format!("  ({} msgs)", info.msg_count), theme.muted_style()),
@@ -195,7 +217,12 @@ pub(super) fn draw_login(f: &mut Frame, app: &App, st: &LoginState) {
         )));
     }
     for (i, a) in st.sessions.iter().enumerate() {
-        lines.push(login_account_row(a, st.sel == i, active_token.as_deref(), &theme));
+        lines.push(login_account_row(
+            a,
+            st.sel == i,
+            active_token.as_deref(),
+            &theme,
+        ));
     }
     // Action rows (after the session rows).
     let actions = ["log in to github.com…", "log in to GitHub Enterprise…"];
@@ -205,9 +232,20 @@ pub(super) fn draw_login(f: &mut Frame, app: &App, st: &LoginState) {
         lines.push(Line::from(vec![
             Span::styled(
                 format!("{} ", if sel { "→" } else { "  " }),
-                if sel { theme.accent_style().add_modifier(Modifier::BOLD) } else { theme.muted_style() },
+                if sel {
+                    theme.accent_style().add_modifier(Modifier::BOLD)
+                } else {
+                    theme.muted_style()
+                },
             ),
-            Span::styled(*label, if sel { theme.base() } else { theme.muted_style() }),
+            Span::styled(
+                *label,
+                if sel {
+                    theme.base()
+                } else {
+                    theme.muted_style()
+                },
+            ),
         ]));
     }
     lines.push(Line::default());
@@ -273,7 +311,10 @@ fn login_state_lines(st: &LoginState, theme: &Theme) -> Vec<Line<'static>> {
     if st.entering_url {
         return vec![Line::from(vec![
             Span::styled("GHE URL: ", theme.base()),
-            Span::styled(st.url.clone(), theme.accent_style().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                st.url.clone(),
+                theme.accent_style().add_modifier(Modifier::BOLD),
+            ),
             Span::styled("▏", theme.muted_style()),
             Span::styled("   (enter start · esc cancel)", theme.muted_style()),
         ])];
@@ -292,7 +333,10 @@ fn login_footer(st: &LoginState, theme: &Theme) -> Line<'static> {
             Span::styled(
                 format!(
                     "press d again to log out of {}",
-                    st.sessions[i].enterprise_domain.as_deref().unwrap_or("github.com")
+                    st.sessions[i]
+                        .enterprise_domain
+                        .as_deref()
+                        .unwrap_or("github.com")
                 ),
                 theme.base().fg(theme.error).add_modifier(Modifier::BOLD),
             ),
@@ -305,7 +349,12 @@ fn login_footer(st: &LoginState, theme: &Theme) -> Line<'static> {
 }
 
 /// `text` as spans where the char ranges in `hits` use `hit` and the rest `base`.
-fn highlight_spans(text: &str, hits: &[(usize, usize)], base: Style, hit: Style) -> Vec<Span<'static>> {
+fn highlight_spans(
+    text: &str,
+    hits: &[(usize, usize)],
+    base: Style,
+    hit: Style,
+) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut pos = 0;
@@ -351,7 +400,13 @@ pub(super) fn draw_history_view(f: &mut Frame, theme: &Theme, st: &HistSearchSta
     let start = crate::tui::histsearch::window_start(st.sel, st.results.len(), rows);
     let label_w = (inner.width as usize).saturating_sub(4).max(8);
     for (i, prompt) in st.results.iter().enumerate().skip(start).take(rows) {
-        lines.push(history_result_row(prompt, i == st.sel, &words, label_w, theme));
+        lines.push(history_result_row(
+            prompt,
+            i == st.sel,
+            &words,
+            label_w,
+            theme,
+        ));
     }
     // Pin the footer to the last row.
     while lines.len() + 1 < inner.height as usize {
@@ -373,14 +428,28 @@ fn history_result_row(
     let mut label = crate::tui::histsearch::label(prompt);
     // More lines than the one shown: say so, so a multi-line prompt isn't a surprise.
     let extra = prompt.trim().lines().count().saturating_sub(1);
-    let tail = if extra > 0 { format!("  (+{extra} lines)") } else { String::new() };
+    let tail = if extra > 0 {
+        format!("  (+{extra} lines)")
+    } else {
+        String::new()
+    };
     label = ellipsize(&label, label_w.saturating_sub(tail.chars().count()));
     let hits = crate::tui::histsearch::hit_ranges(&label, words);
-    let base = if sel { theme.base().add_modifier(Modifier::BOLD) } else { theme.base() };
-    let hit = theme.accent_style().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let base = if sel {
+        theme.base().add_modifier(Modifier::BOLD)
+    } else {
+        theme.base()
+    };
+    let hit = theme
+        .accent_style()
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     let mut spans = vec![Span::styled(
         format!("{} ", if sel { "→" } else { " " }),
-        if sel { theme.accent_style() } else { theme.muted_style() },
+        if sel {
+            theme.accent_style()
+        } else {
+            theme.muted_style()
+        },
     )];
     spans.extend(highlight_spans(&label, &hits, base, hit));
     if !tail.is_empty() {
@@ -397,7 +466,13 @@ fn history_footer(st: &HistSearchState, width: usize, theme: &Theme) -> Line<'st
         format!("{}/{}  ", st.sel + 1, st.results.len())
     };
     let hints = fit_hints(
-        &[("enter use", 0), ("esc close", 1), ("↑↓ select", 2), ("del remove", 3), ("ctrl+r next", 4)],
+        &[
+            ("enter use", 0),
+            ("esc close", 1),
+            ("↑↓ select", 2),
+            ("del remove", 3),
+            ("ctrl+r next", 4),
+        ],
         width.saturating_sub(count.chars().count()),
     );
     Line::from(Span::styled(format!("{count}{hints}"), theme.muted_style()))
@@ -412,14 +487,23 @@ mod tests {
         let base = Style::default();
         let hit = Style::default().add_modifier(Modifier::BOLD);
         let spans = highlight_spans("fix the parser", &[(0, 3), (8, 14)], base, hit);
-        let parts: Vec<(&str, bool)> = spans.iter().map(|s| (s.content.as_ref(), s.style == hit)).collect();
+        let parts: Vec<(&str, bool)> = spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style == hit))
+            .collect();
         assert_eq!(parts, [("fix", true), (" the ", false), ("parser", true)]);
         assert_eq!(highlight_spans("abc", &[], base, hit).len(), 1);
-        assert_eq!(highlight_spans("abc", &[(2, 99)], base, hit)[1].content.as_ref(), "c", "ranges clamp");
+        assert_eq!(
+            highlight_spans("abc", &[(2, 99)], base, hit)[1]
+                .content
+                .as_ref(),
+            "c",
+            "ranges clamp"
+        );
     }
 
     fn history_screen(st: &HistSearchState, w: u16, h: u16) -> Vec<String> {
-        use ratatui::{backend::TestBackend, Terminal};
+        use ratatui::{Terminal, backend::TestBackend};
         let theme = Theme::by_name("dark");
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw_history_view(f, &theme, st)).unwrap();
@@ -438,22 +522,41 @@ mod tests {
         let all = rows.join("\n");
         assert!(rows[1].contains("search pars"), "{all}");
         assert!(rows.iter().any(|r| r.contains("  fix the parser")), "{all}");
-        assert!(rows.iter().any(|r| r.contains("→ parser tests  (+1 lines)")), "{all}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("→ parser tests  (+1 lines)")),
+            "{all}"
+        );
         assert!(rows[10].starts_with("│2/2  enter use"), "{all}");
     }
 
     #[test]
     fn history_search_explains_empty_states() {
         let none = HistSearchState::default();
-        assert!(history_screen(&none, 70, 8).join("\n").contains("no saved prompts yet"));
-        let miss = HistSearchState { query: "zzz".into(), ..Default::default() };
-        assert!(history_screen(&miss, 70, 8).join("\n").contains("no prompt contains all of those words"));
+        assert!(
+            history_screen(&none, 70, 8)
+                .join("\n")
+                .contains("no saved prompts yet")
+        );
+        let miss = HistSearchState {
+            query: "zzz".into(),
+            ..Default::default()
+        };
+        assert!(
+            history_screen(&miss, 70, 8)
+                .join("\n")
+                .contains("no prompt contains all of those words")
+        );
     }
 
     #[test]
     fn history_search_scrolls_to_keep_the_selection_visible() {
         let results: Vec<String> = (0..30).map(|i| format!("prompt number {i}")).collect();
-        let st = HistSearchState { query: String::new(), sel: 25, results };
+        let st = HistSearchState {
+            query: String::new(),
+            sel: 25,
+            results,
+        };
         let rows = history_screen(&st, 60, 10).join("\n");
         assert!(rows.contains("→ prompt number 25"), "{rows}");
         assert!(!rows.contains("prompt number 0\n"), "{rows}");

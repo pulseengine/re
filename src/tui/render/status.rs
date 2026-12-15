@@ -56,7 +56,11 @@ pub(super) fn phase_text(p: &Phase) -> String {
     match p {
         Phase::Compacting => "compacting context…".to_string(),
         Phase::Tool(name, preview) => {
-            format!("{} {} …", name, crate::tui::toollabel::label(name, preview, 30))
+            format!(
+                "{} {} …",
+                name,
+                crate::tui::toollabel::label(name, preview, 30)
+            )
         }
         Phase::Thinking => "thinking…".to_string(),
         Phase::Writing => "writing…".to_string(),
@@ -120,7 +124,6 @@ pub(super) fn status_line(
     }
     spans
 }
-
 
 #[cfg(test)]
 mod tests {

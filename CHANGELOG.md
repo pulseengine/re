@@ -50,6 +50,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`web_fetch` results are trustworthy again**: search no longer scrapes Bing's HTML SERP first —
+  it reads Bing's *structured* endpoints (`search?format=rss`, then `format=json`), which carry the
+  real destination URL, so hits can no longer come back as undecoded `bing.com/ck/a…` redirects that
+  are useless for a follow-up fetch. HTML parsing (Bing and DuckDuckGo) remains only as a last
+  resort, and a search every provider blocked now names each failure instead of reporting "no
+  results". Page fetching got the same treatment: every redirect hop is resolved and checked for
+  public addresses before curl is pinned to it (`--resolve`, so DNS cannot change between check and
+  use), bodies are capped at 5 MB, and non-document responses (images, PDFs) are refused instead of
+  dumped as mojibake.
+- **Fetched pages no longer come back empty or full of chrome**: the HTML → text reader desynced on
+  a `<` inside `<script>`/`<style>` code (`if (a < b)`), which silently discarded every line after
+  it; comments were skipped to the *wrong* terminator and could swallow the `<title>` plus all markup
+  between two comments; void elements (`<meta>`, `<input>`, `<path/>`) stayed on the element stack, so
+  a dropped ancestor like `<form>` or `<svg>` never closed and ate the rest of the page. All three are
+  fixed (with tests built from a real mdBook page), and the reader now prefers a page's
+  `<main>`/`<article>` region over the surrounding header/sidebar/footer chrome, falling back to the
+  whole document when that region holds too little text.
+- **Real pages were misreported as bot challenges**: the challenge detector matched the bare word
+  "captcha", which appears in the markup of ordinary large pages (Wikipedia, GitHub), so fetching them
+  failed with "answered with a bot challenge" despite an HTTP 200 and full content. Only unambiguous
+  interstitial markers count now, and only inside a small body — challenges are tiny, articles are not.
 - **A timed-out subagent no longer cancels the whole turn**: the `task` tool's per-subagent
   wall-clock cap used to flip the parent turn's *shared* cancel flag, so one slow subagent
   aborted every sibling and the user's entire turn (Esc semantics) — the design doc always

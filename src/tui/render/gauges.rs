@@ -3,15 +3,21 @@
 
 use ratatui::text::Span;
 
-use crate::tui::theme::Theme;
 use crate::tui::App;
+use crate::tui::theme::Theme;
 
 /// The usage bar cells: `bar_w` wide, `=` consumed, space remaining (clamped at full on
 /// overage). Pure — unit-tested.
 fn usage_bar_cells(used: u64, limit: u64, bar_w: usize) -> String {
-    let frac = if limit == 0 { 0.0 } else { (used as f64 / limit as f64).clamp(0.0, 1.0) };
+    let frac = if limit == 0 {
+        0.0
+    } else {
+        (used as f64 / limit as f64).clamp(0.0, 1.0)
+    };
     let filled = (frac * bar_w as f64).round() as usize;
-    (0..bar_w).map(|i| if i < filled { '=' } else { ' ' }).collect()
+    (0..bar_w)
+        .map(|i| if i < filled { '=' } else { ' ' })
+        .collect()
 }
 
 /// Short label in front of the usage figure (T.U = total usage).
@@ -28,7 +34,10 @@ fn usage_text(q: &crate::copilot::Quota, room: usize) -> Option<(String, f64)> {
     let frac = q.used as f64 / q.limit as f64;
     let (u, l) = (q.used.to_string(), q.limit.to_string());
     let bar_w = 13;
-    let full = format!("  {USAGE_LABEL} {u} [{}] {l}", usage_bar_cells(q.used, q.limit, bar_w));
+    let full = format!(
+        "  {USAGE_LABEL} {u} [{}] {l}",
+        usage_bar_cells(q.used, q.limit, bar_w)
+    );
     if full.chars().count() <= room {
         return Some((full, frac));
     }
@@ -37,8 +46,15 @@ fn usage_text(q: &crate::copilot::Quota, room: usize) -> Option<(String, f64)> {
 }
 
 /// Styled spans for [`usage_text`]: warning from 80 %, error from 95 %, muted when stale.
-pub(super) fn usage_spans(q: &crate::copilot::Quota, stale: bool, room: usize, theme: &Theme) -> Vec<Span<'static>> {
-    let Some((text, frac)) = usage_text(q, room) else { return Vec::new() };
+pub(super) fn usage_spans(
+    q: &crate::copilot::Quota,
+    stale: bool,
+    room: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let Some((text, frac)) = usage_text(q, room) else {
+        return Vec::new();
+    };
     let color = if stale {
         theme.muted
     } else if frac >= 0.95 {
@@ -128,7 +144,10 @@ pub(super) fn fit_hints(segs: &[(&str, u8)], max: usize) -> String {
             .unwrap_or(0);
         keep.remove(worst);
     }
-    keep.iter().map(|&i| segs[i].0).collect::<Vec<_>>().join(" · ")
+    keep.iter()
+        .map(|&i| segs[i].0)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[cfg(test)]
@@ -137,12 +156,24 @@ mod tests {
 
     #[test]
     fn fit_hints_drops_lowest_priority_first_and_keeps_order() {
-        let segs = [("enter send", 0), ("F1 help", 1), ("tab complete", 3), ("ctrl+l models", 5)];
-        assert_eq!(fit_hints(&segs, 200), "enter send · F1 help · tab complete · ctrl+l models");
+        let segs = [
+            ("enter send", 0),
+            ("F1 help", 1),
+            ("tab complete", 3),
+            ("ctrl+l models", 5),
+        ];
+        assert_eq!(
+            fit_hints(&segs, 200),
+            "enter send · F1 help · tab complete · ctrl+l models"
+        );
         assert_eq!(fit_hints(&segs, 40), "enter send · F1 help · tab complete");
         assert_eq!(fit_hints(&segs, 20), "enter send · F1 help");
         assert_eq!(fit_hints(&segs, 10), "enter send");
-        assert_eq!(fit_hints(&segs, 3), "", "nothing fits: show nothing rather than clip");
+        assert_eq!(
+            fit_hints(&segs, 3),
+            "",
+            "nothing fits: show nothing rather than clip"
+        );
     }
 
     #[test]
@@ -193,17 +224,39 @@ mod tests {
         assert_eq!(usage_bar_cells(0, 300, 10), "          ");
         assert_eq!(usage_bar_cells(150, 300, 10), "=====     ");
         assert_eq!(usage_bar_cells(300, 300, 10), "==========");
-        assert_eq!(usage_bar_cells(450, 300, 10), "==========", "overage stays inside the bar");
-        assert_eq!(usage_bar_cells(5, 0, 4), "    ", "no limit never divides by zero");
+        assert_eq!(
+            usage_bar_cells(450, 300, 10),
+            "==========",
+            "overage stays inside the bar"
+        );
+        assert_eq!(
+            usage_bar_cells(5, 0, 4),
+            "    ",
+            "no limit never divides by zero"
+        );
     }
 
     #[test]
     fn usage_text_adapts_to_the_room() {
-        let q = crate::copilot::Quota { used: 142, limit: 300, unlimited: false };
-        assert_eq!(usage_text(&q, 40).unwrap().0, "  T.U: 142 [======       ] 300");
+        let q = crate::copilot::Quota {
+            used: 142,
+            limit: 300,
+            unlimited: false,
+        };
+        assert_eq!(
+            usage_text(&q, 40).unwrap().0,
+            "  T.U: 142 [======       ] 300"
+        );
         assert_eq!(usage_text(&q, 15).unwrap().0, "  T.U: 142/300");
-        assert!(usage_text(&q, 8).is_none(), "too narrow: nothing rather than a clipped bar");
-        let u = crate::copilot::Quota { used: 0, limit: 0, unlimited: true };
+        assert!(
+            usage_text(&q, 8).is_none(),
+            "too narrow: nothing rather than a clipped bar"
+        );
+        let u = crate::copilot::Quota {
+            used: 0,
+            limit: 0,
+            unlimited: true,
+        };
         assert_eq!(usage_text(&u, 40).unwrap().0, "  T.U: ∞");
     }
 
@@ -211,7 +264,11 @@ mod tests {
     fn usage_color_warns_then_errors_and_mutes_when_stale() {
         let theme = Theme::by_name("dark");
         let at = |used, stale| {
-            let q = crate::copilot::Quota { used, limit: 100, unlimited: false };
+            let q = crate::copilot::Quota {
+                used,
+                limit: 100,
+                unlimited: false,
+            };
             usage_spans(&q, stale, 40, &theme)[0].style.fg
         };
         assert_eq!(at(50, false), Some(theme.accent));

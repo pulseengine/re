@@ -22,20 +22,33 @@ pub(crate) type FileStamp = std::collections::HashMap<PathBuf, (u64, u64)>;
 
 /// Source-file extensions worth syncing to a language server after a bash edit.
 const LSP_WATCH_EXTS: &[&str] = &[
-    "rs", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "css", "scss",
-    "less", "html", "htm",
+    "rs", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "css", "scss", "less",
+    "html", "htm",
 ];
 
 /// Manifest/config files that change what language servers see (package graph, settings) even
 /// though they are not source files: servers are told via `workspace/didChangeWatchedFiles`.
 const LSP_WATCH_NAMES: &[&str] = &[
-    "go.mod", "go.sum", "go.work", "Cargo.toml", "Cargo.lock", "pyproject.toml",
-    "pyrightconfig.json", "tsconfig.json", "jsconfig.json", "package.json",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "Cargo.toml",
+    "Cargo.lock",
+    "pyproject.toml",
+    "pyrightconfig.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "package.json",
 ];
 
 pub(super) fn is_lsp_watched(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| LSP_WATCH_NAMES.contains(&n))
-        || path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| LSP_WATCH_NAMES.contains(&n))
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
 }
 
 /// Map of path → (mtime nanos, size) for source files under `root`, scanned shallowly and
@@ -45,7 +58,9 @@ pub(super) fn snapshot_mtimes(root: &Path) -> FileStamp {
     const MAX_FILES: usize = 5000;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in rd.flatten() {
             if out.len() >= MAX_FILES {
                 return out;
@@ -56,13 +71,29 @@ pub(super) fn snapshot_mtimes(root: &Path) -> FileStamp {
                 // Skip heavy/irrelevant trees.
                 let name = entry.file_name();
                 let n = name.to_string_lossy();
-                if matches!(n.as_ref(), ".git" | "target" | "node_modules" | ".venv" | "dist" | "vendor" | "build" | "__pycache__" | ".next" | ".tox") {
+                if matches!(
+                    n.as_ref(),
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "dist"
+                        | "vendor"
+                        | "build"
+                        | "__pycache__"
+                        | ".next"
+                        | ".tox"
+                ) {
                     continue;
                 }
                 stack.push(path);
             } else if is_lsp_watched(&path) {
                 if let Ok(m) = entry.metadata() {
-                    if let Some(ns) = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+                    if let Some(ns) = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    {
                         out.insert(path, (ns.as_nanos() as u64, m.len()));
                     }
                 }
@@ -107,12 +138,20 @@ impl Registry {
         }
         changed.sort_by_key(|(p, _)| p.clone());
         let mut batch: Vec<(PathBuf, u8)> = deleted.iter().map(|p| (p.clone(), 3)).collect();
-        batch.extend(changed.iter().map(|(p, _)| (p.clone(), if before.contains_key(p) { 2 } else { 1 })));
+        batch.extend(
+            changed
+                .iter()
+                .map(|(p, _)| (p.clone(), if before.contains_key(p) { 2 } else { 1 })),
+        );
         mgr.watched_batch(&batch).await;
 
         let mut newly_opened = 0;
         for (path, _) in &changed {
-            if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| LSP_WATCH_EXTS.contains(&e)) {
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| LSP_WATCH_EXTS.contains(&e))
+            {
                 continue; // manifest: the notification above was all it needed
             }
             if mgr.is_open_anywhere(path).await {
@@ -130,8 +169,12 @@ impl Registry {
     /// server and a slow one all leave the outcome as it was: the tool call never fails
     /// because of LSP.
     pub(super) async fn with_lsp_errors(&self, mut out: ToolOutcome, args: &Value) -> ToolOutcome {
-        let Some(mgr) = self.lsp.as_ref() else { return out };
-        let Ok(path_str) = arg_str(args, "path") else { return out };
+        let Some(mgr) = self.lsp.as_ref() else {
+            return out;
+        };
+        let Ok(path_str) = arg_str(args, "path") else {
+            return out;
+        };
         let path = resolve(&self.root, path_str);
         if !path.exists() {
             mgr.file_deleted(&path).await; // drop any stale diagnostics for a vanished file

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::Value;
 
-use super::{cap, resolve, SEARCH_MAX_RESULTS_CAP};
+use super::{SEARCH_MAX_RESULTS_CAP, cap, resolve};
 use crate::diff;
 
 const READ_FILE_CAP_BYTES: u64 = 1_000_000; // skip files larger than ~1 MB in search

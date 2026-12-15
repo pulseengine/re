@@ -1,13 +1,13 @@
 //! Settings overlay: the editable field list and its hint line.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::tui::theme::Theme;
-use crate::tui::{App, SettingsState, SETTINGS_FIELDS, SETTINGS_HINTS, SETTINGS_SECTIONS};
+use crate::tui::{App, SETTINGS_FIELDS, SETTINGS_HINTS, SETTINGS_SECTIONS, SettingsState};
 
 // ---------------------------------------------------------------------------
 // Settings view
@@ -50,8 +50,14 @@ fn settings_lines(
     lines.push(prompt_row(st, prompt, theme));
     lines.push(Line::default());
     // What the selected row accepts.
-    let hint = SETTINGS_HINTS.get(st.sel).copied().unwrap_or("enter opens the system prompt editor");
-    lines.push(Line::from(Span::styled(format!("  {hint}"), theme.muted_style())));
+    let hint = SETTINGS_HINTS
+        .get(st.sel)
+        .copied()
+        .unwrap_or("enter opens the system prompt editor");
+    lines.push(Line::from(Span::styled(
+        format!("  {hint}"),
+        theme.muted_style(),
+    )));
     lines.push(save_footer(status, theme));
     lines
 }
@@ -138,25 +144,66 @@ mod tests {
     use super::*;
 
     fn settings_state(sel: usize) -> SettingsState {
-        let mut st = SettingsState { sel, ..Default::default() };
-        for (i, v) in ["http://a:1", "", "0.7", "0.8", "20", "auto", "on", "auto", "2", "dark"].iter().enumerate() {
+        let mut st = SettingsState {
+            sel,
+            ..Default::default()
+        };
+        for (i, v) in [
+            "http://a:1",
+            "",
+            "0.7",
+            "0.8",
+            "20",
+            "auto",
+            "on",
+            "auto",
+            "2",
+            "dark",
+        ]
+        .iter()
+        .enumerate()
+        {
             st.edits[i] = v.to_string();
         }
         st
     }
 
     fn page_text(sel: usize) -> Vec<String> {
-        let lines = settings_lines(&settings_state(sel), "be brief", None, &Theme::by_name("dark"));
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+        let lines = settings_lines(
+            &settings_state(sel),
+            "be brief",
+            None,
+            &Theme::by_name("dark"),
+        );
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
     }
 
     #[test]
     fn settings_page_fits_a_24_row_terminal_and_groups_the_compaction_rows() {
         let text = page_text(0);
-        assert!(text.len() + 2 <= 24, "{} lines + border must fit 24 rows:\n{}", text.len(), text.join("\n"));
-        let at = |needle: &str| text.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}"));
-        assert_eq!(at("context.threshold"), at("context.auto_compact") + 1, "adjacent rows");
-        assert!(text[at("context.auto_compact") - 1].contains("Context"), "under a Context heading");
+        assert!(
+            text.len() + 2 <= 24,
+            "{} lines + border must fit 24 rows:\n{}",
+            text.len(),
+            text.join("\n")
+        );
+        let at = |needle: &str| {
+            text.iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle}"))
+        };
+        assert_eq!(
+            at("context.threshold"),
+            at("context.auto_compact") + 1,
+            "adjacent rows"
+        );
+        assert!(
+            text[at("context.auto_compact") - 1].contains("Context"),
+            "under a Context heading"
+        );
         assert!(text[at("context.threshold")].contains("auto"));
         for h in ["Server", "Model", "Context", "UI & prompt"] {
             assert!(text.iter().any(|l| l.trim() == h), "heading {h}");
@@ -165,8 +212,20 @@ mod tests {
 
     #[test]
     fn settings_hint_follows_the_selected_row() {
-        let hint = |sel| page_text(sel).iter().rev().nth(1).unwrap().trim().to_string();
-        assert!(hint(crate::tui::settings::F_THRESHOLD).contains("75%"), "{}", hint(crate::tui::settings::F_THRESHOLD));
+        let hint = |sel| {
+            page_text(sel)
+                .iter()
+                .rev()
+                .nth(1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert!(
+            hint(crate::tui::settings::F_THRESHOLD).contains("75%"),
+            "{}",
+            hint(crate::tui::settings::F_THRESHOLD)
+        );
         assert!(hint(crate::tui::settings::F_AUTO_COMPACT).contains("toggles"));
         assert!(hint(crate::tui::PROMPT_ROW).contains("prompt editor"));
         assert_eq!(crate::tui::SETTINGS_HINTS.len(), SETTINGS_FIELDS.len());

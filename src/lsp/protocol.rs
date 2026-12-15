@@ -50,8 +50,12 @@ pub(crate) fn answer_server_request(msg: &Value) -> Option<Value> {
 /// The UI is woken only when something visible changed, so a chatty report stream does not
 /// redraw for nothing.
 pub(crate) fn apply_progress(inner: &Inner, params: &Value) {
-    let Some(token) = params.get("token") else { return };
-    let Some(value) = params.get("value") else { return };
+    let Some(token) = params.get("token") else {
+        return;
+    };
+    let Some(value) = params.get("value") else {
+        return;
+    };
     let key = token.to_string();
     let changed = {
         let mut map = crate::lock_unpoisoned(&inner.progress);
@@ -59,7 +63,11 @@ pub(crate) fn apply_progress(inner: &Inner, params: &Value) {
             Some(kind @ ("begin" | "report")) => {
                 let before = map.get(&key).cloned();
                 // A `report` for a token we never saw `begin` for is treated as a begin.
-                let mut task = if kind == "begin" { Task::default() } else { before.clone().unwrap_or_default() };
+                let mut task = if kind == "begin" {
+                    Task::default()
+                } else {
+                    before.clone().unwrap_or_default()
+                };
                 task.update(value);
                 let changed = before.as_ref() != Some(&task);
                 map.insert(key, task);

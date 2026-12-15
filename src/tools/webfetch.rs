@@ -1,8 +1,8 @@
-//! The web_fetch tool: keyless web search (Bing → DuckDuckGo HTML endpoints via curl) and
-//! single-page fetching with SSRF guards. Async-native like bash; a fixed timeout keeps the
-//! agent loop responsive when the network is slow or blocked. curl is used because its
-//! TLS/HTTP2 fingerprint matches real browsers more closely than an embedded client; SERP
-//! providers challenge non-browser fingerprints (some answer 202 with a JS page instead).
+//! The web_fetch tool: keyless web search (see [`super::webserp`]) and single-page fetching with
+//! SSRF guards. Async-native like bash; a fixed timeout keeps the agent loop responsive when the
+//! network is slow or blocked. curl is used because its TLS/HTTP2 fingerprint matches real browsers
+//! more closely than an embedded client; SERP providers challenge non-browser fingerprints (some
+//! answer 202 with a JS page instead).
 
 use std::time::Duration;
 
@@ -10,27 +10,33 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use super::fsops::arg_str;
-use super::websearch::{
-    collapse_ws, html_to_text, is_public_ip, parse_bing_results, parse_ddg_results,
-    percent_encode, split_http_url, WebResult,
-};
+use super::webserp::{WebResult, bing_urls, ddg_url, is_bot_challenge, parse_serp, percent_encode};
+use super::webtext::{collapse_ws, is_public_ip, page_text, split_http_url};
 use super::{Registry, ToolOutcome, cap, first_line_capped};
 
 const WEB_FETCH_DEFAULT_RESULTS: usize = 8;
 pub(super) const WEB_FETCH_MAX_RESULTS_CAP: usize = 20;
 const WEB_FETCH_TIMEOUT_SECS: u64 = 30;
-/// A browser-like UA; bare client UAs get challenged more often. Sent verbatim by curl,
-/// which keeps the request byte-identical to what a real browser sends.
+/// A browser-like UA; bare client UAs get challenged more often. Sent verbatim by curl, which keeps
+/// the request byte-identical to what a real browser sends.
 const WEB_FETCH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const WEB_SNIPPET_CAP_CHARS: usize = 300; // per-result snippet cap, before the global OUTPUT_CAP_CHARS
+/// Refuse pages larger than this — a 5 MB HTML document is never what an agent asked for, and it
+/// would blow past the output cap anyway.
+const WEB_MAX_BODY_BYTES: u64 = 5_000_000;
 
 impl Registry {
-    /// Web search over keyless HTML endpoints via curl. Provider chain: Bing first (works
-    /// from most networks, incl. datacenter), DuckDuckGo as fallback — both are best-effort
-    /// and can be rate-limited per IP.
+    /// Web search over keyless endpoints via curl, tried in order until one answers with organic
+    /// results (Bing's RSS/JSON feeds first — see [`super::webserp`]). Every provider is
+    /// best-effort and can be rate-limited per IP; when none works the failure says so instead of
+    /// reporting "no results".
     pub(super) async fn run_web_fetch(&self, args: &Value) -> ToolOutcome {
         if let Some(url) = args.get("url").and_then(Value::as_str) {
-            if args.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty()) {
+            if args
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|q| !q.trim().is_empty())
+            {
                 return ToolOutcome::err("give exactly one of `url` or `query`, not both");
             }
             return self.fetch_page(url.trim()).await;
@@ -48,52 +54,36 @@ impl Registry {
             .unwrap_or(WEB_FETCH_DEFAULT_RESULTS as u64) as usize)
             .clamp(1, WEB_FETCH_MAX_RESULTS_CAP);
 
-        // (name, url with query already percent-encoded) per provider, tried in order.
+        // (provider name, url with the query already percent-encoded), tried in order.
         let q = percent_encode(query.as_bytes());
-        let providers: [(&str, String); 2] = [
-            ("bing", format!("https://www.bing.com/search?q={q}")),
-            (
-                "duckduckgo",
-                format!("https://html.duckduckgo.com/html/?q={q}"),
-            ),
-        ];
+        let mut providers: Vec<(&str, String)> = bing_urls(&q).to_vec();
+        providers.push(("duckduckgo", ddg_url(&q)));
 
+        self.search_providers(&query, &providers, max_results).await
+    }
+
+    /// Ask each provider in turn; the first one that returns organic results wins. Provider
+    /// failures are collected so the caller can see *why* a search came back empty.
+    async fn search_providers(
+        &self,
+        query: &str,
+        providers: &[(&str, String)],
+        max_results: usize,
+    ) -> ToolOutcome {
         let mut blocked: Vec<String> = Vec::new();
         for (name, url) in providers {
-            match self.curl_get(&url).await {
-                Err(e) => {
-                    blocked.push(format!("{name}: {e}"));
-                    continue;
-                }
-                Ok(body) => {
-                    // known bot-challenge markers → treat as blocked, not "no results"
-                    let challenged = body.contains("challenge-form") || body.contains("anomaly.js");
-                    let results = if name == "bing" {
-                        parse_bing_results(&body)
-                    } else {
-                        parse_ddg_results(&body)
-                    };
-                    if !results.is_empty() {
-                        return self.format_web_results(&query, &results, max_results);
+            match self.curl_get(url).await {
+                Err(e) => blocked.push(format!("{name}: {e}")),
+                Ok(body) => match parse_serp(name, &body) {
+                    resp if !resp.results.is_empty() => {
+                        return self.format_web_results(query, &resp.results, max_results);
                     }
-                    if challenged {
-                        blocked.push(format!("{name}: bot challenge"));
-                        continue;
-                    }
-                    // clean 200 with zero results — a genuine "no results" from this provider
-                    return ToolOutcome {
-                        ok: true,
-                        output: format!("no results for `{query}`"),
-                        diff: None,
-                        summary: "web_fetch: no results".into(),
-                        lsp_before: None,
-                    };
-                }
+                    resp => blocked.push(format!("{name}: {}", resp.note)),
+                },
             }
         }
-
         ToolOutcome::err(format!(
-            "web search unavailable ({}) — retry later",
+            "web search unavailable ({}) — retry later or rephrase the query",
             blocked.join("; ")
         ))
     }
@@ -113,17 +103,18 @@ impl Registry {
         ToolOutcome::err("too many redirects (max 5)")
     }
 
-    /// One hop of [`Self::fetch_page`]: resolve + vet the host, curl with `--resolve`, follow
-    /// one redirect or hand back the page text.
+    /// One hop of [`Self::fetch_page`]: resolve + vet the host, curl with `--resolve`, follow one
+    /// redirect or hand back the page text.
     async fn fetch_one_hop(&self, url: &str) -> Hop {
         let (host, port) = match split_http_url(url) {
             Ok(hp) => hp,
             Err(e) => return Hop::Err(e),
         };
-        let addrs: Vec<std::net::IpAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(it) => it.map(|a| a.ip()).collect(),
-            Err(e) => return Hop::Err(format!("cannot resolve {host}: {e}")),
-        };
+        let addrs: Vec<std::net::IpAddr> =
+            match tokio::net::lookup_host((host.as_str(), port)).await {
+                Ok(it) => it.map(|a| a.ip()).collect(),
+                Err(e) => return Hop::Err(format!("cannot resolve {host}: {e}")),
+            };
         if addrs.is_empty() {
             return Hop::Err(format!("cannot resolve {host}"));
         }
@@ -132,19 +123,15 @@ impl Registry {
                 "refusing to fetch {host}: resolves to non-public address {bad}"
             ));
         }
-        let out = match self.curl_pinned(&host, port, addrs[0], url).await {
-            Err(msg) => return Hop::Err(msg),
-            Ok(out) => out,
-        };
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Hop::Err(format!("curl exit {}: {}", out.status.code().unwrap_or(-1), collapse_ws(stderr.trim())));
+        match self.curl_pinned(&host, port, addrs[0], url).await {
+            Err(msg) => Hop::Err(msg),
+            Ok(out) if !out.status.success() => Hop::Err(curl_failure(&out)),
+            Ok(out) => self.classify_response(url, &out),
         }
-        self.classify_response(url, &out)
     }
 
-    /// curl one URL pinned to a vetted IP (`--resolve`): DNS cannot change between the check
-    /// above and this request. Returns stdout with the `-w` status trailer appended.
+    /// curl one URL pinned to a vetted IP (`--resolve`): DNS cannot change between the check above
+    /// and this request. Returns stdout with the `-w` trailer appended.
     async fn curl_pinned(
         &self,
         host: &str,
@@ -154,11 +141,29 @@ impl Registry {
     ) -> std::result::Result<std::process::Output, String> {
         let pin = format!("{host}:{port}:{ip}");
         let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
+        let size = WEB_MAX_BODY_BYTES.to_string();
         let fut = tokio::process::Command::new("curl")
             .args([
-                "-sS", "--max-time", &max_time, "--max-filesize", "5000000",
-                "--proto", "=http,https", "--resolve", &pin, "-A", WEB_FETCH_UA,
-                "-w", "\n%{http_code}\n%{redirect_url}\n%{content_type}", url,
+                "-sS",
+                "--max-time",
+                &max_time,
+                "--max-filesize",
+                &size,
+                "--proto",
+                "=http,https",
+                "--resolve",
+                &pin,
+                "-A",
+                WEB_FETCH_UA,
+                "-H",
+                "Accept: text/html,application/xhtml+xml",
+                // ask for compression: most HTML pages shrink 3-5x and curl decodes it
+                "-H",
+                "Accept-Encoding: gzip, deflate",
+                "--compressed",
+                "-w",
+                "\n%{http_code}\n%{redirect_url}\n%{content_type}",
+                url,
             ])
             .kill_on_drop(true)
             .output();
@@ -168,8 +173,8 @@ impl Registry {
             .and_then(|r| r.map_err(|e| format!("failed to run curl: {e}")))
     }
 
-    /// Split a finished hop into redirect / error / page. The `-w` trailer carries the status
-    /// code, redirect target and content type as the last three lines of stdout.
+    /// Split a finished hop into redirect / error / page. The `-w` trailer carries the status code,
+    /// redirect target and content type as the last three lines of stdout.
     fn classify_response(&self, url: &str, out: &std::process::Output) -> Hop {
         let raw = String::from_utf8_lossy(&out.stdout).into_owned();
         let mut tail = raw.rsplitn(4, '\n');
@@ -183,14 +188,32 @@ impl Registry {
         if !(200..=299).contains(&code) {
             return Hop::Err(format!("HTTP {code} fetching {url}"));
         }
-        let is_html = ctype.to_ascii_lowercase().contains("html")
-            || body.trim_start().get(..15).is_some_and(|h| h.to_ascii_lowercase().starts_with("<!doctype html") || h.to_ascii_lowercase().starts_with("<html"));
-        let text = if is_html { html_to_text(&body) } else { body };
+        // a challenge page is not content: say so instead of handing the model boilerplate
+        if is_bot_challenge(&body) {
+            return Hop::Err(format!(
+                "{url} answered with a bot challenge (no readable content for automated clients)"
+            ));
+        }
+        let text = match page_text(&ctype, &body) {
+            Some(t) => t,
+            None => {
+                return Hop::Err(format!(
+                    "{} is not a document this tool can read ({})",
+                    url,
+                    if ctype.is_empty() {
+                        "unknown content type".into()
+                    } else {
+                        ctype.clone()
+                    }
+                ));
+            }
+        };
+        let header = format!("{url}\n\n");
         Hop::Page(ToolOutcome {
             ok: true,
-            output: cap(&format!("{url}\n\n{text}")),
+            output: cap(&format!("{header}{text}")),
             diff: None,
-            summary: format!("web_fetch: {url}"),
+            summary: format!("web_fetch: {}", first_line_capped(url, 60)),
             lsp_before: None,
         })
     }
@@ -200,13 +223,25 @@ impl Registry {
     /// bounds the whole transfer, so a slow drip cannot stall the agent loop.
     pub(super) async fn curl_get(&self, url: &str) -> Result<String> {
         let max_time = WEB_FETCH_TIMEOUT_SECS.to_string();
+        let size = WEB_MAX_BODY_BYTES.to_string();
         let fut = tokio::process::Command::new("curl")
             .args([
                 "-sSL", // follow redirects (DDG 302s to html.duckduckgo.com)
                 "--max-time",
                 &max_time,
+                "--max-filesize",
+                &size,
+                "--proto",
+                "=http,https",
                 "-A",
                 WEB_FETCH_UA,
+                "-H",
+                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "-H",
+                "Accept-Language: en-US,en;q=0.9",
+                "-H",
+                "Accept-Encoding: gzip, deflate",
+                "--compressed",
                 "-w",
                 "\n%{http_code}",
                 url,
@@ -219,12 +254,7 @@ impl Registry {
             .context("failed to run curl (is it installed?)")?;
 
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "curl exit {}: {}",
-                out.status.code().unwrap_or(-1),
-                collapse_ws(stderr.trim())
-            ));
+            return Err(anyhow!(curl_failure(&out)));
         }
         let body = String::from_utf8_lossy(&out.stdout).into_owned();
         // the status line is the last "\n<code>" appended by -w; split it off
@@ -241,7 +271,8 @@ impl Registry {
         Ok(body.to_string())
     }
 
-    /// Numbered title/url/snippet lines for the model, capped per snippet and globally.
+    /// Numbered title/url/snippet lines for the model, capped per snippet and globally. The source
+    /// is named so the model knows how much to trust a hit without re-fetching it.
     fn format_web_results(
         &self,
         query: &str,
@@ -270,6 +301,16 @@ impl Registry {
             lsp_before: None,
         }
     }
+}
+
+/// curl's exit status plus its (collapsed) stderr as one line — the only diagnostic a blocked or
+/// broken request leaves behind.
+fn curl_failure(out: &std::process::Output) -> String {
+    format!(
+        "curl exit {}: {}",
+        out.status.code().unwrap_or(-1),
+        collapse_ws(String::from_utf8_lossy(&out.stderr).trim())
+    )
 }
 
 /// Outcome of one redirect hop while fetching a page.

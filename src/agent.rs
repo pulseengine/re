@@ -103,7 +103,10 @@ pub enum AgentEvent {
     LoginFinished(Option<String>, Result<crate::copilot::StoredAuth, String>),
     /// The model's continuation of the half-typed prompt `typed` (raw text, not yet cleaned).
     /// Stale when the input has moved on; the UI checks.
-    PromptSuggestion { typed: String, completion: String },
+    PromptSuggestion {
+        typed: String,
+        completion: String,
+    },
     /// Result of a background Copilot quota fetch (`None` = failed or no quota reported).
     Quota(Option<crate::copilot::Quota>),
 }
@@ -126,7 +129,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(llm: LlmClient, tools: Arc<Registry>) -> Self {
-        Self { llm: std::sync::Mutex::new(llm), tools }
+        Self {
+            llm: std::sync::Mutex::new(llm),
+            tools,
+        }
     }
 
     /// Replace the client in place (e.g. after re-resolving the Copilot connection).
@@ -174,7 +180,9 @@ impl Agent {
             // Live context metering: every model call (including tool rounds inside one
             // user turn) refreshes the UI's prompt-size estimate. Without this the bar
             // only counted streamed deltas and badly under-reported agentic turns.
-            let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(&request_messages)));
+            let _ = tx.send(AgentEvent::ContextEstimate(estimate_history_tokens(
+                &request_messages,
+            )));
 
             let llm = crate::lock_unpoisoned(&self.llm).clone();
             let mut src = match llm
@@ -267,8 +275,15 @@ impl Agent {
                 if attempt + 1 < STREAM_MAX_ATTEMPTS {
                     let _ = tx.send(AgentEvent::StreamReset);
                     attempt += 1;
-                    let retrying =
-                        wait_to_retry(&tx, "stream failed", &err, attempt, retry_backoff(attempt), &cancel).await;
+                    let retrying = wait_to_retry(
+                        &tx,
+                        "stream failed",
+                        &err,
+                        attempt,
+                        retry_backoff(attempt),
+                        &cancel,
+                    )
+                    .await;
                     if !retrying {
                         self.abort(&mut history, start_len);
                         let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
@@ -329,7 +344,11 @@ impl Agent {
                     });
 
                     let outcome = match serde_json::from_str::<Value>(call_args) {
-                        Ok(args) => self.tools.run_with_cancel(call_name, &args, cancel.clone()).await,
+                        Ok(args) => {
+                            self.tools
+                                .run_with_cancel(call_name, &args, cancel.clone())
+                                .await
+                        }
                         Err(e) => crate::tools::ToolOutcome {
                             ok: false,
                             output: format!("error: tool arguments are not valid JSON ({e})"),
@@ -370,8 +389,8 @@ impl Agent {
 
             // ---- final text ----------------------------------------------------
             history.push(assistant_msg(&turn));
-            let timing = (decode_ns > 0 && gen_tokens > 0)
-                .then(|| (gen_tokens, decode_ns as f64 / 1e9));
+            let timing =
+                (decode_ns > 0 && gen_tokens > 0).then(|| (gen_tokens, decode_ns as f64 / 1e9));
             return Ok((history, last_usage, timing));
         }
     }
@@ -387,7 +406,12 @@ impl Agent {
     /// Ask the model how the half-typed prompt `typed` continues, given the tail of `history`.
     /// Returns the raw model text (the caller cleans it). Cheap by construction: a short context,
     /// no tools, no thinking, `SUGGEST_MAX_TOKENS` tokens. Cancel by aborting the task.
-    pub async fn complete_prompt(&self, model: &str, history: &[Value], typed: &str) -> Result<String> {
+    pub async fn complete_prompt(
+        &self,
+        model: &str,
+        history: &[Value],
+        typed: &str,
+    ) -> Result<String> {
         let tail = &history[history.len().saturating_sub(SUGGEST_CONTEXT_MESSAGES)..];
         let context: Vec<Value> = tail
             .iter()
@@ -406,7 +430,12 @@ impl Agent {
             json!({ "role": "system", "content": SUGGEST_PROMPT }),
             json!({ "role": "user", "content": user }),
         ];
-        let params = SamplingParams { temperature: 0.2, top_p: 1.0, top_k: None, max_tokens: Some(SUGGEST_MAX_TOKENS) };
+        let params = SamplingParams {
+            temperature: 0.2,
+            top_p: 1.0,
+            top_k: None,
+            max_tokens: Some(SUGGEST_MAX_TOKENS),
+        };
         let cancel = AtomicBool::new(false);
         let llm = self.llm.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut src = llm
@@ -440,7 +469,9 @@ impl Agent {
 
         let cancel = Arc::new(AtomicBool::new(false)); // compaction is short; not cancellable via Esc
         let llm = crate::lock_unpoisoned(&self.llm).clone();
-        let mut src = llm.chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None).await?;
+        let mut src = llm
+            .chat_stream(&cfg.model, &request_messages, &[], &cfg.params, None)
+            .await?;
         let mut turn = AssistantTurn::default();
         loop {
             match src.next_event(&cancel).await {
@@ -559,17 +590,27 @@ pub fn render_history_for_summary(history: &[Value]) -> String {
     for m in history {
         match role_of(m) {
             Some("user") | Some("assistant") => {
-                let label = if role_of(m) == Some("user") { "USER" } else { "ASSISTANT" };
+                let label = if role_of(m) == Some("user") {
+                    "USER"
+                } else {
+                    "ASSISTANT"
+                };
                 let content = m.get("content").and_then(Value::as_str).unwrap_or("");
                 out.push_str(&format!("{label}: {content}\n"));
                 if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
                     for c in calls {
-                        let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("?");
+                        let name = c
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?");
                         let args = c
                             .pointer("/function/arguments")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        out.push_str(&format!("  [tool call] {name} {}\n", truncate_chars(args, 200)));
+                        out.push_str(&format!(
+                            "  [tool call] {name} {}\n",
+                            truncate_chars(args, 200)
+                        ));
                     }
                 }
             }
@@ -640,11 +681,13 @@ fn assistant_msg_with_calls(turn: &AssistantTurn) -> Value {
     let calls_json: Vec<Value> = turn
         .real_tool_calls()
         .iter()
-        .map(|t| json!({
-            "id": t.id,
-            "type": "function",
-            "function": { "name": t.name, "arguments": t.arguments }
-        }))
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "type": "function",
+                "function": { "name": t.name, "arguments": t.arguments }
+            })
+        })
         .collect();
     let mut msg = assistant_msg(turn);
     msg["tool_calls"] = Value::Array(calls_json);
@@ -703,7 +746,9 @@ mod tests {
         let h = vec![user("a"), user("b")];
         assert_eq!(compaction_split(&h, COMPACT_KEEP_TAIL), None);
         // keep_tail + 2 messages is still "everything fits"
-        let h: Vec<Value> = (0..COMPACT_KEEP_TAIL + 2).map(|i| user(&i.to_string())).collect();
+        let h: Vec<Value> = (0..COMPACT_KEEP_TAIL + 2)
+            .map(|i| user(&i.to_string()))
+            .collect();
         assert_eq!(compaction_split(&h, COMPACT_KEEP_TAIL), None);
     }
 
@@ -744,7 +789,8 @@ mod tests {
             h2.push(tool_result(&format!("c{i}")));
         }
         // n=19, keep_tail=6 → naive start=13. Backward: 13(tool),12(assist),...,3(user "c").
-        let split = compaction_split(&h2, COMPACT_KEEP_TAIL).expect("split found via backward scan");
+        let split =
+            compaction_split(&h2, COMPACT_KEEP_TAIL).expect("split found via backward scan");
         assert_eq!(role_of(&h2[split]), Some("user"));
         assert!(split >= 2);
     }
@@ -781,7 +827,7 @@ mod tests {
         let long = user(&"x".repeat(2000));
         let text = render_history_for_summary(&[long]);
         assert!(text.len() < 3000); // content itself is not truncated for user messages,
-                                    // but tool results are — sanity-check the cap path below.
+        // but tool results are — sanity-check the cap path below.
     }
 
     #[test]
@@ -830,7 +876,12 @@ mod tests {
     fn test_cfg() -> TurnConfig {
         TurnConfig {
             model: "m".into(),
-            params: SamplingParams { temperature: 0.2, top_p: 0.95, top_k: None, max_tokens: None },
+            params: SamplingParams {
+                temperature: 0.2,
+                top_p: 0.95,
+                top_k: None,
+                max_tokens: None,
+            },
             system_prompt: "sys".into(),
             reasoning_effort: None,
         }
@@ -841,11 +892,18 @@ mod tests {
     }
 
     /// Run one turn against `url` and collect the notes the UI would have shown.
-    async fn drive(url: &str, tag: &str, cancel: Arc<AtomicBool>) -> (Vec<Value>, Vec<(NoteKind, String)>) {
+    async fn drive(
+        url: &str,
+        tag: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> (Vec<Value>, Vec<(NoteKind, String)>) {
         let root = std::env::temp_dir().join(format!("re-test-agent-retry-{tag}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let agent = Agent::new(LlmClient::new(url, ""), Arc::new(Registry::new(root.clone(), &[])));
+        let agent = Agent::new(
+            LlmClient::new(url, ""),
+            Arc::new(Registry::new(root.clone(), &[])),
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (history, _usage, _timing) = agent
             .run_turn(vec![], "go", &test_cfg(), tx, cancel)
@@ -888,7 +946,8 @@ mod tests {
         }
     }
 
-    const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    const SSE_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
     fn sse_answer(content: &str) -> String {
         format!(
@@ -911,7 +970,9 @@ mod tests {
                 }
                 tokio::spawn(async move {
                     read_request(&mut sock).await;
-                    let _ = sock.write_all(format!("{SSE_HEAD}{}", sse_answer(answer)).as_bytes()).await;
+                    let _ = sock
+                        .write_all(format!("{SSE_HEAD}{}", sse_answer(answer)).as_bytes())
+                        .await;
                     let _ = sock.shutdown().await;
                 });
             }
@@ -965,7 +1026,10 @@ mod tests {
     /// (declared Content-Length far larger than what was written): the client parses the
     /// token, then hits a stream error. Later connections answer with a canned finished SSE
     /// stream. Counts connections.
-    async fn truncate_then_server(truncate_first: usize, answer: &'static str) -> (String, Arc<AtomicUsize>) {
+    async fn truncate_then_server(
+        truncate_first: usize,
+        answer: &'static str,
+    ) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let conns = Arc::new(AtomicUsize::new(0));
@@ -998,9 +1062,16 @@ mod tests {
     async fn transient_connect_failure_is_retried_and_the_turn_recovers() {
         let (url, conns) = flaky_server(1, "Hello").await;
         let (history, notes) = drive(&url, "recover", Arc::new(AtomicBool::new(false))).await;
-        assert_eq!(conns.load(Ordering::Relaxed), 2, "one failed attempt + one retry");
         assert_eq!(
-            history.last().and_then(|m| m.get("content")).and_then(Value::as_str),
+            conns.load(Ordering::Relaxed),
+            2,
+            "one failed attempt + one retry"
+        );
+        assert_eq!(
+            history
+                .last()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str),
             Some("Hello")
         );
         assert!(has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
@@ -1011,7 +1082,11 @@ mod tests {
     async fn http_rejection_is_final_and_never_retried() {
         let (url, conns) = status_server(400).await;
         let (history, notes) = drive(&url, "http400", Arc::new(AtomicBool::new(false))).await;
-        assert_eq!(conns.load(Ordering::Relaxed), 1, "a 4xx verdict must not be re-sent");
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "a 4xx verdict must not be re-sent"
+        );
         assert!(has_note(&notes, NoteKind::Error, "HTTP 400"), "{notes:?}");
         // the turn rolls back to just the user message — no dangling assistant entry
         assert_eq!(history.len(), 1);
@@ -1023,9 +1098,17 @@ mod tests {
         // Every attempt shows a token then dies: still retried (StreamReset clears the shown
         // text each time), but bounded — after the budget the failure surfaces as before.
         let (url, conns) = truncate_then_server(usize::MAX, "never").await;
-        let (history, notes) = drive(&url, "midstream-exhausted", Arc::new(AtomicBool::new(false))).await;
+        let (history, notes) = drive(
+            &url,
+            "midstream-exhausted",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
         assert_eq!(conns.load(Ordering::Relaxed), STREAM_MAX_ATTEMPTS);
-        assert!(has_note(&notes, NoteKind::Error, "stream failed"), "{notes:?}");
+        assert!(
+            has_note(&notes, NoteKind::Error, "stream failed"),
+            "{notes:?}"
+        );
         let retries: Vec<_> = notes
             .iter()
             .filter(|(k, t)| *k == NoteKind::Info && t.contains("retry"))
@@ -1039,10 +1122,14 @@ mod tests {
         // The disconnect happens *after* a token was shown: the retry still recovers, and
         // history carries exactly the fresh answer — no duplicated "partial" prefix.
         let (url, conns) = truncate_then_server(1, "Hello").await;
-        let (history, notes) = drive(&url, "midstream-recover", Arc::new(AtomicBool::new(false))).await;
+        let (history, notes) =
+            drive(&url, "midstream-recover", Arc::new(AtomicBool::new(false))).await;
         assert_eq!(conns.load(Ordering::Relaxed), 2);
         assert_eq!(
-            history.last().and_then(|m| m.get("content")).and_then(Value::as_str),
+            history
+                .last()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str),
             Some("Hello")
         );
         assert!(has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
@@ -1057,10 +1144,19 @@ mod tests {
         let root = std::env::temp_dir().join("re-test-agent-retry-order");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let agent = Agent::new(LlmClient::new(&url, ""), Arc::new(Registry::new(root.clone(), &[])));
+        let agent = Agent::new(
+            LlmClient::new(&url, ""),
+            Arc::new(Registry::new(root.clone(), &[])),
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         agent
-            .run_turn(vec![], "go", &test_cfg(), tx, Arc::new(AtomicBool::new(false)))
+            .run_turn(
+                vec![],
+                "go",
+                &test_cfg(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
             .await
             .unwrap();
         let mut evs = Vec::new();
@@ -1068,11 +1164,16 @@ mod tests {
             evs.push(ev);
         }
         std::fs::remove_dir_all(&root).ok();
-        let reset_at = evs.iter().position(|e| matches!(e, AgentEvent::StreamReset));
+        let reset_at = evs
+            .iter()
+            .position(|e| matches!(e, AgentEvent::StreamReset));
         let note_at = evs
             .iter()
             .position(|e| matches!(e, AgentEvent::Note(NoteKind::Info, t) if t.contains("retry")));
-        let (reset_at, note_at) = (reset_at.expect("a StreamReset"), note_at.expect("a retry note"));
+        let (reset_at, note_at) = (
+            reset_at.expect("a StreamReset"),
+            note_at.expect("a retry note"),
+        );
         assert!(reset_at < note_at, "reset at {reset_at}, note at {note_at}");
     }
 
@@ -1086,7 +1187,10 @@ mod tests {
             .filter(|(k, t)| *k == NoteKind::Info && t.contains("retry"))
             .collect();
         assert_eq!(retries.len(), STREAM_MAX_ATTEMPTS - 1, "{notes:?}");
-        assert!(has_note(&notes, NoteKind::Error, "cannot reach"), "{notes:?}");
+        assert!(
+            has_note(&notes, NoteKind::Error, "cannot reach"),
+            "{notes:?}"
+        );
         assert_eq!(history.len(), 1);
     }
 
@@ -1120,7 +1224,13 @@ mod tests {
         // A real connect failure (nothing listens on port 1) carries reqwest::Error.
         let llm = LlmClient::new("http://127.0.0.1:1", "");
         let err = match llm
-            .chat_stream("m", &[json!({"role": "user", "content": "x"})], &[], &test_cfg().params, None)
+            .chat_stream(
+                "m",
+                &[json!({"role": "user", "content": "x"})],
+                &[],
+                &test_cfg().params,
+                None,
+            )
             .await
         {
             Ok(_) => panic!("connecting to port 1 must fail"),
@@ -1142,6 +1252,9 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         let started = Instant::now();
         assert!(!sleep_cancellable(Duration::from_secs(30), &cancel).await);
-        assert!(started.elapsed() < Duration::from_secs(1), "must notice the flag promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must notice the flag promptly"
+        );
     }
 }

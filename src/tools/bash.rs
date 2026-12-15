@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::fsops::arg_str;
 use super::lsp_report::FileStamp;
-use super::{cap, first_line_capped, first_nonempty, Registry, ToolOutcome};
+use super::{Registry, ToolOutcome, cap, first_line_capped, first_nonempty};
 
 pub(super) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 pub(super) const BASH_MAX_TIMEOUT_SECS: u64 = 300;
@@ -53,7 +53,8 @@ impl Registry {
             Err(e) => return ToolOutcome::err(format!("failed to start shell: {e}")),
         };
 
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+            .await
         {
             Err(_) => ToolOutcome {
                 ok: false,

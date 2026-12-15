@@ -6,7 +6,7 @@ use serde_json::json;
 use super::bash::BASH_MAX_TIMEOUT_SECS;
 use super::subagent;
 use super::webfetch::WEB_FETCH_MAX_RESULTS_CAP;
-use super::{ToolSpec, SEARCH_MAX_RESULTS_CAP};
+use super::{SEARCH_MAX_RESULTS_CAP, ToolSpec};
 
 /// Old names still accepted in `allow_tools` so existing configs keep working after a rename
 /// (`web_search` became `web_fetch`).

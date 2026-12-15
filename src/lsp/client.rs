@@ -24,7 +24,11 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn save_support_of(sync: &Value) -> Option<bool> {
     match sync.get("save")? {
         Value::Bool(true) => Some(false),
-        Value::Object(o) => Some(o.get("includeText").and_then(Value::as_bool).unwrap_or(false)),
+        Value::Object(o) => Some(
+            o.get("includeText")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
         _ => None,
     }
 }
@@ -55,7 +59,12 @@ impl Task {
     /// Fold a `begin` or `report` value into the task: a report that leaves a field out keeps
     /// what `begin` said (servers send the title once).
     pub fn update(&mut self, value: &Value) {
-        let text = |k: &str| value.get(k).and_then(Value::as_str).map(|t| t.trim().to_string());
+        let text = |k: &str| {
+            value
+                .get(k)
+                .and_then(Value::as_str)
+                .map(|t| t.trim().to_string())
+        };
         if let Some(t) = text("title") {
             self.title = t;
         }
@@ -106,11 +115,7 @@ pub struct LspClient {
 
 impl LspClient {
     /// Build the client around freshly spawned pipes (see [`super::server::start_server`]).
-    pub(crate) fn new(
-        name: String,
-        inner: Arc<Inner>,
-        tx: mpsc::UnboundedSender<Vec<u8>>,
-    ) -> Self {
+    pub(crate) fn new(name: String, inner: Arc<Inner>, tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
         Self {
             name,
             inner,
@@ -177,22 +182,40 @@ impl LspClient {
         let diags = self.inner.diags.lock().await;
         let mut errors: Vec<Diag> = diags
             .get(&uri)
-            .map(|p| p.items.iter().filter(|d| d.severity == 1).cloned().collect())
+            .map(|p| {
+                p.items
+                    .iter()
+                    .filter(|d| d.severity == 1)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         errors.sort_by_key(|d| (d.line, d.col));
         Ok(errors)
     }
 
     async fn generation(&self, uri: &str) -> u64 {
-        self.inner.diags.lock().await.get(uri).map_or(0, |p| p.generation)
+        self.inner
+            .diags
+            .lock()
+            .await
+            .get(uri)
+            .map_or(0, |p| p.generation)
     }
 
-    pub(crate) async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         if !self.is_alive() {
             bail!("lsp server `{}` is down", self.name);
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = encode_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let frame = encode_frame(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        );
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().await.insert(id, tx);
         if self.tx.send(frame).is_err() {
@@ -211,7 +234,9 @@ impl LspClient {
     }
 
     pub(crate) fn notify(&self, method: &str, params: Value) {
-        let _ = self.tx.send(encode_frame(&json!({ "jsonrpc": "2.0", "method": method, "params": params })));
+        let _ = self.tx.send(encode_frame(
+            &json!({ "jsonrpc": "2.0", "method": method, "params": params }),
+        ));
     }
 
     /// Open or update a file in the server and request diagnostics. Safe to call repeatedly;
@@ -260,7 +285,14 @@ impl LspClient {
 
     /// `textDocument/didOpen` for a first sync, `didChange` afterwards. The LSP languageId
     /// (`typescript`, not `ts`) rides along on open: servers key their behaviour on it.
-    fn notify_open_or_change(&self, uri: &str, version: i64, text: &str, is_new: bool, path: &Path) {
+    fn notify_open_or_change(
+        &self,
+        uri: &str,
+        version: i64,
+        text: &str,
+        is_new: bool,
+        path: &Path,
+    ) {
         if is_new {
             let lang = path
                 .extension()
@@ -297,7 +329,10 @@ impl LspClient {
         let was_open = self.opened.lock().await.remove(&uri);
         self.versions.lock().await.remove(&uri);
         if was_open {
-            self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+            self.notify(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": uri } }),
+            );
             // type 3 = Deleted
             self.notify(
                 "workspace/didChangeWatchedFiles",
@@ -318,7 +353,10 @@ impl LspClient {
             .iter()
             .map(|(p, t)| json!({ "uri": path_to_uri(p), "type": t }))
             .collect();
-        self.notify("workspace/didChangeWatchedFiles", json!({ "changes": list }));
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": list }),
+        );
     }
 
     /// Whether this client has `path` open (it got a `didOpen` and no `didClose`).

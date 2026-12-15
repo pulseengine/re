@@ -122,7 +122,10 @@ async fn build_registry(
     let mut registry = Registry::new(root.to_path_buf(), &cfg.agent.allow_tools);
     let mcp_status = connect_mcp_servers(cfg, &mut registry).await;
     let lsp = if cfg.lsp.enabled {
-        Some(Arc::new(LspManager::new(cfg.lsp.clone(), root.to_path_buf())))
+        Some(Arc::new(LspManager::new(
+            cfg.lsp.clone(),
+            root.to_path_buf(),
+        )))
     } else {
         None
     };
@@ -441,7 +444,9 @@ async fn poll_once(
 /// interval is created once and re-armed after each fire (a fired sleep cannot be re-polled, but
 /// resetting the deadline in place keeps a single timer alive).
 fn lsp_backstop(app: &App) -> Option<tokio::time::Interval> {
-    app.lsp.is_some().then(|| tokio::time::interval(std::time::Duration::from_secs(2)))
+    app.lsp
+        .is_some()
+        .then(|| tokio::time::interval(std::time::Duration::from_secs(2)))
 }
 
 /// An agent event arrived: apply it, then start any queued prompt. A finished login also

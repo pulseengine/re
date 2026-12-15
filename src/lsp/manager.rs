@@ -120,7 +120,8 @@ impl LspManager {
     /// `path` (a manifest or source file) was created or changed on disk: tell every running
     /// server via `workspace/didChangeWatchedFiles`. Never starts a server.
     pub async fn watched_changed(&self, path: &Path, created: bool) {
-        self.watched_batch(&[(path.to_path_buf(), if created { 1 } else { 2 })]).await;
+        self.watched_batch(&[(path.to_path_buf(), if created { 1 } else { 2 })])
+            .await;
     }
 
     /// As [`LspManager::watched_changed`] for many files at once, one notification per server
@@ -189,7 +190,10 @@ impl LspManager {
             return None;
         }
         let candidates = candidates_for(path, &self.cfg);
-        let installed: Vec<&LangSpec> = candidates.iter().filter(|s| binary_on_path(&s.command)).collect();
+        let installed: Vec<&LangSpec> = candidates
+            .iter()
+            .filter(|s| binary_on_path(&s.command))
+            .collect();
         if installed.is_empty() {
             if !candidates.is_empty() {
                 self.record_missing(path, &candidates);
@@ -219,8 +223,7 @@ impl LspManager {
                     tracing::warn!(server = %spec.name, "lsp start failed: {e:#}");
                     let reason = format!("{e:#}");
                     let reason = reason.lines().next().unwrap_or("").to_string();
-                    crate::lock_unpoisoned(&self.failed)
-                        .insert(spec.name.clone(), reason);
+                    crate::lock_unpoisoned(&self.failed).insert(spec.name.clone(), reason);
                     self.notify_subs(); // the failure shows in the sidebar now
                 }
             }

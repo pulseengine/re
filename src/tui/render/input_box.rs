@@ -1,11 +1,11 @@
 //! The input box: size math, the bordered text area with caret/ghost rendering, and the
 //! floating completion popup.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Paragraph};
-use ratatui::Frame;
 
 use crate::tui::theme::Theme;
 use crate::tui::wrap;
@@ -40,19 +40,49 @@ pub(super) fn draw_completion(
     if bounds.height < 3 || bounds.width < 12 {
         return;
     }
-    let rows = p.items.len().min(crate::tui::complete::VISIBLE_ROWS).min(bounds.height as usize - 2);
-    let label_w = p.items.iter().map(|i| i.label.chars().map(wrap::cell_width).sum::<usize>()).max().unwrap_or(0);
-    let detail_w = p.items.iter().map(|i| i.detail.chars().count()).max().unwrap_or(0);
+    let rows = p
+        .items
+        .len()
+        .min(crate::tui::complete::VISIBLE_ROWS)
+        .min(bounds.height as usize - 2);
+    let label_w = p
+        .items
+        .iter()
+        .map(|i| i.label.chars().map(wrap::cell_width).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let detail_w = p
+        .items
+        .iter()
+        .map(|i| i.detail.chars().count())
+        .max()
+        .unwrap_or(0);
     let want = label_w + if detail_w > 0 { detail_w + 2 } else { 0 } + 4;
     let width = want.clamp(20, bounds.width as usize) as u16;
     let x = popup_anchor_x(input, input_inner, p, bounds, width);
     let height = rows as u16 + 2;
-    let area = Rect::new(x, input_inner.y.saturating_sub(1).saturating_sub(height).max(bounds.y), width, height);
+    let area = Rect::new(
+        x,
+        input_inner
+            .y
+            .saturating_sub(1)
+            .saturating_sub(height)
+            .max(bounds.y),
+        width,
+        height,
+    );
 
     // Scroll so the selection stays visible.
-    let top = p.sel.saturating_sub(rows.saturating_sub(1)).min(p.items.len() - rows);
+    let top = p
+        .sel
+        .saturating_sub(rows.saturating_sub(1))
+        .min(p.items.len() - rows);
     let lines = popup_item_lines(p, top, rows, width as usize - 2, theme);
-    let title = if p.items.len() > rows { format!(" {}/{} ", p.sel + 1, p.items.len()) } else { String::new() };
+    let title = if p.items.len() > rows {
+        format!(" {}/{} ", p.sel + 1, p.items.len())
+    } else {
+        String::new()
+    };
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines).block(
@@ -84,7 +114,9 @@ fn popup_anchor_x(
     let anchor = rows_of_line
         .get(wrap::row_of(&rows_of_line, p.ctx.start))
         .map_or(0, |r| wrap::cells_between(&chars, r.start, p.ctx.start));
-    (input_inner.x + anchor as u16).min(bounds.right().saturating_sub(width)).max(bounds.x)
+    (input_inner.x + anchor as u16)
+        .min(bounds.right().saturating_sub(width))
+        .max(bounds.x)
 }
 
 /// The popup's candidate rows: selected one reversed, long labels tail-truncated (the end of a
@@ -99,12 +131,23 @@ fn popup_item_lines(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
     for (i, item) in p.items.iter().enumerate().skip(top).take(rows) {
         let selected = i == p.sel;
-        let base = if selected { theme.base().add_modifier(Modifier::REVERSED) } else { theme.base() };
+        let base = if selected {
+            theme.base().add_modifier(Modifier::REVERSED)
+        } else {
+            theme.base()
+        };
         let mut label = item.label.clone();
         let max_label = inner_w.saturating_sub(1);
         if label.chars().count() > max_label {
             // keep the tail of a long path: the end is what tells candidates apart
-            let tail: String = label.chars().rev().take(max_label.saturating_sub(1)).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail: String = label
+                .chars()
+                .rev()
+                .take(max_label.saturating_sub(1))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             label = format!("…{tail}");
         }
         let used = label.chars().count();
@@ -113,7 +156,10 @@ fn popup_item_lines(
         if !item.detail.is_empty() && fill > 3 {
             let d: String = item.detail.chars().take(fill - 2).collect();
             fill -= d.chars().count() + 2;
-            spans.push(Span::styled(format!("  {d}"), if selected { base } else { theme.muted_style() }));
+            spans.push(Span::styled(
+                format!("  {d}"),
+                if selected { base } else { theme.muted_style() },
+            ));
         }
         spans.push(Span::styled(" ".repeat(fill), base));
         lines.push(Line::from(spans));
@@ -139,7 +185,14 @@ pub(super) fn draw_input_text(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
     for (v, (li, row)) in layout.iter().enumerate().skip(start).take(h) {
         let caret_col = (v == caret_v).then_some(input.col);
-        lines.push(input_row_line(&input.lines[*li], *row, caret_col, ghost, inner.width as usize, theme));
+        lines.push(input_row_line(
+            &input.lines[*li],
+            *row,
+            caret_col,
+            ghost,
+            inner.width as usize,
+            theme,
+        ));
     }
     while lines.len() < h {
         lines.push(Line::default());
@@ -160,7 +213,12 @@ fn input_row_line(
     theme: &Theme,
 ) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
-    for (i, ch) in line.chars().enumerate().skip(row.start).take(row.end - row.start) {
+    for (i, ch) in line
+        .chars()
+        .enumerate()
+        .skip(row.start)
+        .take(row.end - row.start)
+    {
         let at_caret = caret_col == Some(i);
         let style = if at_caret {
             theme.base().add_modifier(Modifier::REVERSED)
@@ -170,10 +228,17 @@ fn input_row_line(
         spans.push(Span::styled(ch.to_string(), style));
     }
     if caret_col.is_some_and(|c| c >= row.end) {
-        spans.push(Span::styled(" ", theme.base().add_modifier(Modifier::REVERSED)));
+        spans.push(Span::styled(
+            " ",
+            theme.base().add_modifier(Modifier::REVERSED),
+        ));
         if let Some(g) = ghost {
-            let used: usize =
-                line.chars().skip(row.start).take(row.end - row.start).map(wrap::cell_width).sum();
+            let used: usize = line
+                .chars()
+                .skip(row.start)
+                .take(row.end - row.start)
+                .map(wrap::cell_width)
+                .sum();
             let need: usize = g.chars().map(wrap::cell_width).sum();
             if used + 1 + need <= width {
                 spans.push(Span::styled(g.to_string(), theme.muted_style()));
@@ -188,8 +253,14 @@ mod tests {
     use super::super::testkit::row_text;
     use super::*;
 
-    fn render_input(lines: &[&str], row: usize, col: usize, w: u16, h: u16) -> (ratatui::buffer::Buffer, u16) {
-        use ratatui::{backend::TestBackend, Terminal};
+    fn render_input(
+        lines: &[&str],
+        row: usize,
+        col: usize,
+        w: u16,
+        h: u16,
+    ) -> (ratatui::buffer::Buffer, u16) {
+        use ratatui::{Terminal, backend::TestBackend};
         let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         let (_, n) = input_metrics(&lines, w, 30);
         let editor = crate::tui::Editor { lines, row, col };
@@ -253,34 +324,74 @@ mod tests {
         // exactly fills the 11-cell wrap width; the caret needs the spare 12th cell.
         let (buf, _) = render_input(&["abcdefghijk"], 0, 11, 14, 3);
         assert_eq!(row_text(&buf, 0, 12), "abcdefghijk");
-        assert!(buf[(11, 0)].modifier.contains(Modifier::REVERSED), "caret cell drawn in the spare column");
+        assert!(
+            buf[(11, 0)].modifier.contains(Modifier::REVERSED),
+            "caret cell drawn in the spare column"
+        );
     }
 
     #[test]
     fn caret_is_highlighted_on_its_char_and_scrolls_into_view() {
         let (buf, _) = render_input(&["hello wonderful world"], 0, 6, 14, 6);
-        assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED), "caret on the 'w' that starts row 1");
+        assert!(
+            buf[(0, 1)].modifier.contains(Modifier::REVERSED),
+            "caret on the 'w' that starts row 1"
+        );
         // five-row cap: a 40-line input shows the caret's neighbourhood, not the top
         let many: Vec<&str> = std::iter::repeat_n("line", 40).collect();
         let (buf, n) = render_input(&many, 39, 4, 14, 12);
         assert_eq!(n, 10); // 30/3
-        assert!(buf[(4, n - 1)].modifier.contains(Modifier::REVERSED), "caret on the last visible row");
+        assert!(
+            buf[(4, n - 1)].modifier.contains(Modifier::REVERSED),
+            "caret on the last visible row"
+        );
     }
 
     #[test]
     fn wide_glyph_rows_stay_inside_the_box() {
         let (buf, n) = render_input(&["日本語日本語日本語"], 0, 0, 14, 6);
         assert_eq!(n, 2, "9 glyphs × 2 cells = 18 cells over an 11-cell width");
-        assert_eq!(row_text(&buf, 0, 12).chars().filter(|c| !c.is_whitespace()).count(), 5);
+        assert_eq!(
+            row_text(&buf, 0, 12)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count(),
+            5
+        );
     }
 
-    fn popup_screen(items: &[(&str, &str)], sel: usize, input: &str, token_start: usize, w: u16) -> ratatui::buffer::Buffer {
+    fn popup_screen(
+        items: &[(&str, &str)],
+        sel: usize,
+        input: &str,
+        token_start: usize,
+        w: u16,
+    ) -> ratatui::buffer::Buffer {
         use crate::tui::complete::{Context, Item, Kind, Popup};
-        use ratatui::{backend::TestBackend, Terminal};
-        let editor = crate::tui::Editor { lines: vec![input.into()], row: 0, col: input.chars().count() };
+        use ratatui::{Terminal, backend::TestBackend};
+        let editor = crate::tui::Editor {
+            lines: vec![input.into()],
+            row: 0,
+            col: input.chars().count(),
+        };
         let popup = Some(Popup {
-            ctx: Context { kind: Kind::File, row: 0, start: token_start, end: input.chars().count(), at: true, query: String::new() },
-            items: items.iter().map(|(l, d)| Item { value: l.to_string(), label: l.to_string(), detail: d.to_string(), is_dir: false }).collect(),
+            ctx: Context {
+                kind: Kind::File,
+                row: 0,
+                start: token_start,
+                end: input.chars().count(),
+                at: true,
+                query: String::new(),
+            },
+            items: items
+                .iter()
+                .map(|(l, d)| Item {
+                    value: l.to_string(),
+                    label: l.to_string(),
+                    detail: d.to_string(),
+                    is_dir: false,
+                })
+                .collect(),
             sel,
             moved: false,
             explicit: false,
@@ -289,7 +400,14 @@ mod tests {
         term.draw(|f| {
             let body = Rect::new(0, 1, w, 14);
             let inner = Rect::new(1, 17, w - 2, 1);
-            draw_completion(f, &editor, popup.as_ref(), inner, body, &Theme::by_name("dark"));
+            draw_completion(
+                f,
+                &editor,
+                popup.as_ref(),
+                inner,
+                body,
+                &Theme::by_name("dark"),
+            );
         })
         .unwrap();
         term.backend().buffer().clone()
@@ -303,23 +421,49 @@ mod tests {
     fn popup_floats_above_the_input_anchored_at_the_token() {
         let buf = popup_screen(&[("src/a.rs", ""), ("src/b.rs", "")], 0, "see @sr", 4, 60);
         let rows = screen_text(&buf, 60);
-        let top = rows.iter().position(|r| r.contains('┌')).expect("popup top border");
-        assert!(rows[top + 1].contains("src/a.rs") && rows[top + 2].contains("src/b.rs"), "{rows:?}");
+        let top = rows
+            .iter()
+            .position(|r| r.contains('┌'))
+            .expect("popup top border");
+        assert!(
+            rows[top + 1].contains("src/a.rs") && rows[top + 2].contains("src/b.rs"),
+            "{rows:?}"
+        );
         assert!(rows[top + 3].contains('└'), "{rows:?}");
         assert!(top + 3 < 17, "ends above the input row (y=17): {rows:?}");
-        assert_eq!(rows[top + 1].find('│'), Some(5), "left edge under the token (x=1 + 4 cells)");
+        assert_eq!(
+            rows[top + 1].find('│'),
+            Some(5),
+            "left edge under the token (x=1 + 4 cells)"
+        );
         // selected row is reversed, the other is not
-        assert!(buf[(7, (top + 1) as u16)].modifier.contains(Modifier::REVERSED));
-        assert!(!buf[(7, (top + 2) as u16)].modifier.contains(Modifier::REVERSED));
+        assert!(
+            buf[(7, (top + 1) as u16)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buf[(7, (top + 2) as u16)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 
     #[test]
     fn popup_scrolls_to_keep_the_selection_visible_and_shows_position() {
-        let items: Vec<(String, String)> = (0..20).map(|i| (format!("file{i:02}"), String::new())).collect();
-        let refs: Vec<(&str, &str)> = items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let items: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("file{i:02}"), String::new()))
+            .collect();
+        let refs: Vec<(&str, &str)> = items
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
         let buf = popup_screen(&refs, 15, "@f", 0, 60);
         let text = screen_text(&buf, 60).join("\n");
-        assert!(text.contains("file15") && !text.contains("file00"), "window follows the selection:\n{text}");
+        assert!(
+            text.contains("file15") && !text.contains("file00"),
+            "window follows the selection:\n{text}"
+        );
         assert!(text.contains("16/20"), "position indicator:\n{text}");
     }
 
@@ -330,10 +474,20 @@ mod tests {
         let rows = screen_text(&buf, 40);
         let top = rows.iter().position(|r| r.contains('┌')).unwrap();
         let chars: Vec<char> = rows[top].chars().collect();
-        assert_eq!(chars.iter().rposition(|&c| c == '┐'), Some(39), "right edge flush with the screen: {rows:?}");
+        assert_eq!(
+            chars.iter().rposition(|&c| c == '┐'),
+            Some(39),
+            "right edge flush with the screen: {rows:?}"
+        );
         let label_row = &rows[top + 1];
-        assert!(label_row.contains("file_name.rs") && label_row.contains('…'), "{rows:?}");
-        assert!(!label_row.contains("very/"), "head is cut, tail kept: {rows:?}");
+        assert!(
+            label_row.contains("file_name.rs") && label_row.contains('…'),
+            "{rows:?}"
+        );
+        assert!(
+            !label_row.contains("very/"),
+            "head is cut, tail kept: {rows:?}"
+        );
         assert!(label_row.chars().count() <= 40);
     }
 
@@ -341,6 +495,9 @@ mod tests {
     fn popup_shows_details_for_commands() {
         let buf = popup_screen(&[("/clear", "clear the screen")], 0, "/cl", 0, 60);
         let text = screen_text(&buf, 60).join("\n");
-        assert!(text.contains("/clear") && text.contains("clear the screen"), "{text}");
+        assert!(
+            text.contains("/clear") && text.contains("clear the screen"),
+            "{text}"
+        );
     }
 }

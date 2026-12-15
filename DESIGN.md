@@ -14,7 +14,7 @@ MCP tools defined in TOML config.
 - Auto-detect the *active* model: `GET /api/v1/models` → first LLM with
   `loaded_instances`; fallback to `GET /v1/models` first entry.
 - Built-in tools: `search`, `read`, `write`, `edit`, `bash` (shell, timeout-capped),
-  `web_fetch` (keyless web search via curl: Bing → DuckDuckGo fallback chain).
+  `web_fetch` (page fetch + keyless web search via curl: Bing RSS/JSON → HTML → DuckDuckGo).
   Every file mutation renders a unified diff (inline summary + full-screen viewer).
 - MCP servers declared in config (stdio JSON-RPC) become model-callable tools.
 - System prompt, sampling params (`temperature`, `top_p`, `top_k`, `max_tokens`),
@@ -176,7 +176,7 @@ so plainly because models otherwise default to shell habits learned elsewhere.
 | `write` | `path`, `content` | creates parents; **diff against previous content when the file existed** |
 | `edit` | `path`, `old_string`, `new_string`, `replace_all?` | exact literal match; 0 matches → error; >1 without `replace_all` → error with count; returns unified diff of the whole file (context 3) |
 | `bash` | `command`, `timeout?≤300s (default 60)` | runs `/bin/sh -c` in the workspace root; output = exit code + stdout/stderr, each stream capped at 8 KB; non-zero exit or timeout → failed outcome with a one-line summary |
-| `web_fetch` | `query`, `max_results?≤20 (default 8)` | keyless HTML endpoints fetched via **curl** (its browser-like TLS fingerprint passes bot checks that embedded clients fail), no API: Bing (`www.bing.com/search`) first — real URL decoded from the `u=a1<base64url>` redirect param — then DuckDuckGo (`html.duckduckgo.com/html/`); numbered title/url/snippet lines, snippet capped ~300 chars; 30 s timeout per provider; bot-challenge pages detected and skipped; all providers blocked → error note (rate limited) |
+| `web_fetch` | `url`, or `query` + `max_results?≤20 (default 8)` | **Fetch** (`url`): http(s) only, every redirect hop resolved and vetted for public addresses before curl is pinned to it with `--resolve`; body capped at 5 MB; HTML → readable text (script/style/nav dropped, `<main>`/`<article>` preferred over page chrome), JSON/text passed through, binaries refused. **Search** (`query`): keyless endpoints fetched via **curl** (its browser-like TLS fingerprint passes bot checks that embedded clients fail), tried in order until one answers with organic results — Bing's *structured* feeds first (`search?format=rss`, then `format=json`, both carrying the real destination URL so no redirect has to be decoded), then Bing HTML and DuckDuckGo's HTML endpoint as a last resort; numbered title/url/snippet lines, snippet cut on word boundaries (~40 words); 30 s timeout per provider; challenge pages detected (unambiguous markers in a small body only — a large page that merely mentions "captcha" is content) and skipped; all providers blocked → error naming each one instead of reporting "no results" |
 | `task` | `tasks: [{task, agent?}]` (1..=`max_parallel`, default cap 2, hard cap 8) | spawns one throwaway [`Agent`] per entry, all run concurrently (`join_all`); see "Subagents" below |
 
 Diff semantics: computed *before* writing for `edit`; after reading old content for

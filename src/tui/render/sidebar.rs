@@ -1,31 +1,33 @@
 //! Sidebar: MODELS / TOOLS / SERVICES sections and the CONTEXT meter. Lines wrap rather than
 //! clip so a long model id stays readable in the narrow column.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use ratatui::Frame;
 
 use super::gauges::{ctx_bar_cells, ctx_used, ctx_zone_color, fmt_tokens};
-use crate::tui::theme::Theme;
 use super::{effort_label, lsp_activity_of};
 use crate::tui::App;
+use crate::tui::theme::Theme;
 
 /// Which models the sidebar MODELS section shows: the local (llmster) model in use — or the
 /// local default when a Copilot model is selected — plus the selected Copilot model, if any.
 fn sidebar_model_picks<'a>(
     models: &'a [crate::llmster::ModelInfo],
     active_id: Option<&str>,
-) -> (Option<&'a crate::llmster::ModelInfo>, Option<&'a crate::llmster::ModelInfo>) {
+) -> (
+    Option<&'a crate::llmster::ModelInfo>,
+    Option<&'a crate::llmster::ModelInfo>,
+) {
     let is_active = |m: &&crate::llmster::ModelInfo| Some(m.id.as_str()) == active_id;
     let local = models
         .iter()
         .find(|m| !m.via_copilot && is_active(m))
         .or_else(|| models.iter().find(|m| !m.via_copilot && m.loaded))
         .or_else(|| models.iter().find(|m| !m.via_copilot));
-    let cp = active_id
-        .and_then(|id| models.iter().find(|m| m.via_copilot && m.id == id));
+    let cp = active_id.and_then(|id| models.iter().find(|m| m.via_copilot && m.id == id));
     (local, cp)
 }
 
@@ -36,10 +38,20 @@ fn tool_rows(enabled: &[String], unknown: &[String], theme: &Theme) -> Vec<Line<
     if enabled.is_empty() && unknown.is_empty() {
         return vec![];
     }
-    let mut spans = vec![Span::styled(format!("  {}", enabled.join(" · ")), theme.base())];
+    let mut spans = vec![Span::styled(
+        format!("  {}", enabled.join(" · ")),
+        theme.base(),
+    )];
     for (i, t) in unknown.iter().enumerate() {
-        let sep = if i == 0 && enabled.is_empty() { "" } else { " · " };
-        spans.push(Span::styled(format!("{sep}{t}?"), theme.base().fg(theme.warning)));
+        let sep = if i == 0 && enabled.is_empty() {
+            ""
+        } else {
+            " · "
+        };
+        spans.push(Span::styled(
+            format!("{sep}{t}?"),
+            theme.base().fg(theme.warning),
+        ));
     }
     vec![Line::from(spans)]
 }
@@ -90,7 +102,12 @@ fn models_section(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     let active_id = app.active_model.as_deref();
     let (local_pick, cp_pick) = sidebar_model_picks(&app.models, active_id);
     if let Some(m) = local_pick {
-        out.push(local_model_line(m, active_id == Some(m.id.as_str()), app, theme));
+        out.push(local_model_line(
+            m,
+            active_id == Some(m.id.as_str()),
+            app,
+            theme,
+        ));
     }
     if let Some(m) = cp_pick {
         out.extend(cp_model_lines(m, app, theme));
@@ -166,7 +183,9 @@ fn services_section(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         )));
     }
     for (name, alive, errors, warnings) in &app.lsp_status {
-        out.extend(lsp_server_lines(app, name, *alive, *errors, *warnings, theme));
+        out.extend(lsp_server_lines(
+            app, name, *alive, *errors, *warnings, theme,
+        ));
     }
     // Languages whose server binary is missing from $PATH — actionable hint.
     if show_lsp {
@@ -263,12 +282,12 @@ fn context_section(app: &App, theme: &Theme) -> Vec<Line<'static>> {
         "auto off".into()
     };
     // [gh] tag: the budget is the selected Copilot model's own window, not the config.
-    let gh_tag = if crate::tui::gh_context_window(&app.models, app.active_model.as_deref()).is_some()
-    {
-        " [gh]"
-    } else {
-        ""
-    };
+    let gh_tag =
+        if crate::tui::gh_context_window(&app.models, app.active_model.as_deref()).is_some() {
+            " [gh]"
+        } else {
+            ""
+        };
     out.push(Line::from(Span::styled(
         format!(
             "  {} / {} tok · {auto}{gh_tag}",
@@ -287,18 +306,30 @@ mod tests {
 
     #[test]
     fn sidebar_wraps_long_lines_instead_of_clipping() {
-        use ratatui::{backend::TestBackend, Terminal};
+        use ratatui::{Terminal, backend::TestBackend};
         let lines = vec![
             Line::from("  ☁ claude-sonnet-5.5 [gh] (high)"),
             Line::from("    ⚠ no /chat/completions support"),
         ];
         let mut term = Terminal::new(TestBackend::new(30, 8)).unwrap();
-        term.draw(|f| draw_sidebar(f, Rect::new(0, 0, 30, 8), lines.clone())).unwrap();
+        term.draw(|f| draw_sidebar(f, Rect::new(0, 0, 30, 8), lines.clone()))
+            .unwrap();
         let buf = term.backend().buffer().clone();
-        let text: String = (0..8).map(|y| row_text(&buf, y, 30)).collect::<Vec<_>>().join(" ");
+        let text: String = (0..8)
+            .map(|y| row_text(&buf, y, 30))
+            .collect::<Vec<_>>()
+            .join(" ");
         let squashed: String = text.split_whitespace().collect();
-        for needle in ["claude-sonnet-5.5", "[gh]", "(high)", "no/chat/completionssupport"] {
-            assert!(squashed.contains(needle), "{needle:?} fully visible in: {text:?}");
+        for needle in [
+            "claude-sonnet-5.5",
+            "[gh]",
+            "(high)",
+            "no/chat/completionssupport",
+        ] {
+            assert!(
+                squashed.contains(needle),
+                "{needle:?} fully visible in: {text:?}"
+            );
         }
         // the 33-cell model line really did wrap: no single row holds all of it
         let rows: Vec<String> = (0..8).map(|y| row_text(&buf, y, 30)).collect();
@@ -309,14 +340,25 @@ mod tests {
     #[test]
     fn tool_rows_are_one_wrappable_line_with_unknown_names_flagged() {
         let theme = Theme::by_name("dark");
-        let rows = tool_rows(&["read".into(), "web_fetch".into()], &["web_serach".into()], &theme);
+        let rows = tool_rows(
+            &["read".into(), "web_fetch".into()],
+            &["web_serach".into()],
+            &theme,
+        );
         assert_eq!(rows.len(), 1, "one line, the sidebar wraps it");
         let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "  read · web_fetch · web_serach?");
         let warn = rows[0].spans.last().unwrap();
         assert_eq!(warn.style.fg, Some(theme.warning));
         let only_bad = tool_rows(&[], &["x".into()], &theme);
-        assert_eq!(only_bad[0].spans.iter().map(|s| s.content.as_ref()).collect::<String>(), "  x?");
+        assert_eq!(
+            only_bad[0]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>(),
+            "  x?"
+        );
         assert!(tool_rows(&[], &[], &theme).is_empty());
     }
 

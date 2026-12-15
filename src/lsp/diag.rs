@@ -31,12 +31,21 @@ pub(crate) fn parse_diags(list: &[Value]) -> Vec<Diag> {
     list.iter()
         .map(|d| {
             let start = d.get("range").and_then(|r| r.get("start"));
-            let pos = |key: &str| start.and_then(|s| s.get(key)).and_then(Value::as_u64).unwrap_or(0);
+            let pos = |key: &str| {
+                start
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
             Diag {
                 line: pos("line") + 1,
                 col: pos("character") + 1,
                 severity: d.get("severity").and_then(Value::as_u64).unwrap_or(1),
-                message: d.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                message: d
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             }
         })
         .collect()

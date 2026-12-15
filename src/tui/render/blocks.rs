@@ -4,8 +4,8 @@ use ratatui::layout::Alignment;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
-use crate::tui::theme::Theme;
 use crate::agent::NoteKind;
+use crate::tui::theme::Theme;
 use crate::tui::{Block, ToolStatus};
 
 /// Output lines shown per tool when expanded (alt+e).
@@ -39,19 +39,22 @@ pub(super) fn block_lines(
 
 /// A user message: the first line carries the `❯` prompt, continuation lines indent to it.
 fn user_lines(t: &str, theme: &Theme) -> Vec<Line<'static>> {
-    t.split('\n').enumerate().map(|(i, l)| {
-        if i == 0 {
-            Line::from(vec![
-                Span::styled(
-                    "❯ ",
-                    theme.base().fg(theme.user).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(l.to_string(), theme.base().fg(theme.user)),
-            ])
-        } else {
-            Line::from(Span::styled(format!("  {l}"), theme.base().fg(theme.user)))
-        }
-    }).collect()
+    t.split('\n')
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                Line::from(vec![
+                    Span::styled(
+                        "❯ ",
+                        theme.base().fg(theme.user).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(l.to_string(), theme.base().fg(theme.user)),
+                ])
+            } else {
+                Line::from(Span::styled(format!("  {l}"), theme.base().fg(theme.user)))
+            }
+        })
+        .collect()
 }
 
 /// A tool call: status-glyph head line (so a column of calls scans like a checklist), then the
@@ -65,10 +68,17 @@ fn tool_lines(b: &Block, expand_tools: bool, theme: &Theme) -> Vec<Line<'static>
         diff_stats,
         output,
         ..
-    } = b else {
+    } = b
+    else {
         return vec![]; // only Block::Tool reaches here (block_lines dispatches on the variant)
     };
-    let mut out = vec![tool_head_line(name, args_preview, status, *diff_stats, theme)];
+    let mut out = vec![tool_head_line(
+        name,
+        args_preview,
+        status,
+        *diff_stats,
+        theme,
+    )];
     if summary.is_empty() || *status == ToolStatus::Running {
         return out;
     }
@@ -148,47 +158,100 @@ mod tests {
     use super::*;
 
     fn plain(lines: &[Line<'static>]) -> Vec<String> {
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
     }
-
 
     #[test]
     fn tool_rows_lead_with_status_and_a_compact_target() {
         let t = Theme::by_name("dark");
-        let ok = tool("read", r#"{"path": "Cargo.toml", "start_line": 1, "end_line": 3}"#, ToolStatus::Success, None);
-        assert_eq!(plain(&block_lines(&ok, &t, true, false)), ["✓ read Cargo.toml:1-3", "  42 lines"]);
-        let run = tool("bash", r#"{"command": "cargo test"}"#, ToolStatus::Running, None);
-        assert_eq!(plain(&block_lines(&run, &t, true, false)), ["… bash cargo test"], "no summary while running");
-        let bad = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Failed, Some((1, 1)));
-        assert_eq!(plain(&block_lines(&bad, &t, true, false))[0], "✗ edit a.rs", "no diff stats on failure");
-        let edit = tool("edit", r#"{"path": "a.rs"}"#, ToolStatus::Success, Some((3, 1)));
-        assert_eq!(plain(&block_lines(&edit, &t, true, false))[0], "✓ edit a.rs  +3 −1");
+        let ok = tool(
+            "read",
+            r#"{"path": "Cargo.toml", "start_line": 1, "end_line": 3}"#,
+            ToolStatus::Success,
+            None,
+        );
+        assert_eq!(
+            plain(&block_lines(&ok, &t, true, false)),
+            ["✓ read Cargo.toml:1-3", "  42 lines"]
+        );
+        let run = tool(
+            "bash",
+            r#"{"command": "cargo test"}"#,
+            ToolStatus::Running,
+            None,
+        );
+        assert_eq!(
+            plain(&block_lines(&run, &t, true, false)),
+            ["… bash cargo test"],
+            "no summary while running"
+        );
+        let bad = tool(
+            "edit",
+            r#"{"path": "a.rs"}"#,
+            ToolStatus::Failed,
+            Some((1, 1)),
+        );
+        assert_eq!(
+            plain(&block_lines(&bad, &t, true, false))[0],
+            "✗ edit a.rs",
+            "no diff stats on failure"
+        );
+        let edit = tool(
+            "edit",
+            r#"{"path": "a.rs"}"#,
+            ToolStatus::Success,
+            Some((3, 1)),
+        );
+        assert_eq!(
+            plain(&block_lines(&edit, &t, true, false))[0],
+            "✓ edit a.rs  +3 −1"
+        );
     }
 
     #[test]
     fn expanded_tool_output_replaces_the_summary_and_reports_the_rest() {
         let t = Theme::by_name("dark");
         let mut b = tool("bash", r#"{"command": "ls"}"#, ToolStatus::Success, None);
-        assert_eq!(plain(&block_lines(&b, &t, true, true)), ["✓ bash ls", "  line1", "  line2", "  line3"]);
+        assert_eq!(
+            plain(&block_lines(&b, &t, true, true)),
+            ["✓ bash ls", "  line1", "  line2", "  line3"]
+        );
         if let Block::Tool { output, .. } = &mut b {
             *output = (0..60).map(|i| format!("r{i}\n")).collect();
         }
         let rows = plain(&block_lines(&b, &t, true, true));
         assert_eq!(rows.len(), 1 + EXPANDED_TOOL_LINES + 1);
         assert_eq!(rows.last().unwrap(), "  … 20 more lines");
-        assert_eq!(plain(&block_lines(&b, &t, true, false)), ["✓ bash ls", "  42 lines"], "collapsed keeps the summary");
+        assert_eq!(
+            plain(&block_lines(&b, &t, true, false)),
+            ["✓ bash ls", "  42 lines"],
+            "collapsed keeps the summary"
+        );
         if let Block::Tool { output, .. } = &mut b {
             output.clear();
         }
-        assert_eq!(plain(&block_lines(&b, &t, true, true)).len(), 2, "no stored output: summary stays");
+        assert_eq!(
+            plain(&block_lines(&b, &t, true, true)).len(),
+            2,
+            "no stored output: summary stays"
+        );
     }
 
     #[test]
     fn finished_thinking_folds_and_live_thinking_stays_open() {
         let t = Theme::by_name("dark");
-        let b = Block::Thinking { text: "one\ntwo\nthree".into() };
+        let b = Block::Thinking {
+            text: "one\ntwo\nthree".into(),
+        };
         assert_eq!(block_lines(&b, &t, true, false).len(), 1);
-        assert_eq!(block_lines(&b, &t, false, false).len(), 4, "header + 3 lines");
+        assert_eq!(
+            block_lines(&b, &t, false, false).len(),
+            4,
+            "header + 3 lines"
+        );
     }
 
     #[test]

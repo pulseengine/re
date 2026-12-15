@@ -13,7 +13,8 @@ mod fsops;
 mod lsp_report;
 mod specs;
 mod webfetch;
-mod websearch;
+mod webserp;
+mod webtext;
 
 pub mod subagent;
 
@@ -78,7 +79,11 @@ impl Registry {
             all
         } else {
             all.into_iter()
-                .filter(|s| allow_builtins.iter().any(|a| canonical_tool_name(a) == s.name))
+                .filter(|s| {
+                    allow_builtins
+                        .iter()
+                        .any(|a| canonical_tool_name(a) == s.name)
+                })
                 .collect()
         };
         Self {
@@ -147,7 +152,12 @@ impl Registry {
     /// `run_with_cancel` with an always-false flag — used by callers (tests, one-off scripts)
     /// that have no cancellation source of their own.
     pub async fn run(&self, name: &str, args: &Value) -> ToolOutcome {
-        self.run_with_cancel(name, args, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+        self.run_with_cancel(
+            name,
+            args,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
     }
 
     /// Execute a tool call with a shared cancellation flag. `task` forwards it to every

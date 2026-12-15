@@ -7,10 +7,10 @@
 
 use std::io;
 
+use ratatui::DefaultTerminal;
 use ratatui::buffer::Buffer;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
-use ratatui::DefaultTerminal;
 
 use crate::tui::{App, View};
 
@@ -83,7 +83,11 @@ fn sidebar_visible(enabled: bool, width: u16) -> bool {
 
 /// The activity label to show under server `name`: only while it is alive (a dead server is
 /// not working) and only when it reported some.
-fn lsp_activity_of<'a>(activity: &'a [(String, String)], name: &str, alive: bool) -> Option<&'a str> {
+fn lsp_activity_of<'a>(
+    activity: &'a [(String, String)],
+    name: &str,
+    alive: bool,
+) -> Option<&'a str> {
     if !alive {
         return None;
     }
@@ -108,14 +112,32 @@ mod tests {
         // Activity display is generic across servers (see AGENTS.md): any live server whose
         // label is non-empty shows its `↻ <label>` line, rust-analyzer or not.
         let act = vec![
-            ("rust-analyzer".to_string(), "cargo check 3/10 30%".to_string()),
+            (
+                "rust-analyzer".to_string(),
+                "cargo check 3/10 30%".to_string(),
+            ),
             ("pyright".to_string(), String::new()),
             ("tsserver".to_string(), "Indexing 40%".to_string()),
         ];
-        assert_eq!(lsp_activity_of(&act, "rust-analyzer", true), Some("cargo check 3/10 30%"));
-        assert_eq!(lsp_activity_of(&act, "rust-analyzer", false), None, "a dead server is not working");
-        assert_eq!(lsp_activity_of(&act, "pyright", true), None, "an empty label is nothing");
-        assert_eq!(lsp_activity_of(&act, "tsserver", true), Some("Indexing 40%"), "any server's activity shows");
+        assert_eq!(
+            lsp_activity_of(&act, "rust-analyzer", true),
+            Some("cargo check 3/10 30%")
+        );
+        assert_eq!(
+            lsp_activity_of(&act, "rust-analyzer", false),
+            None,
+            "a dead server is not working"
+        );
+        assert_eq!(
+            lsp_activity_of(&act, "pyright", true),
+            None,
+            "an empty label is nothing"
+        );
+        assert_eq!(
+            lsp_activity_of(&act, "tsserver", true),
+            Some("Indexing 40%"),
+            "any server's activity shows"
+        );
         assert_eq!(lsp_activity_of(&act, "gopls", true), None);
         assert_eq!(lsp_activity_of(&[], "rust-analyzer", true), None);
     }

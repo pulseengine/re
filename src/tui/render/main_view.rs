@@ -1,20 +1,20 @@
 //! The main view: transcript + sidebar body, title bar, status bar, input box and completion
 //! popup.
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph, Wrap};
-use ratatui::Frame;
 
 use super::blocks::block_lines;
 use super::gauges::{ctx_used, usage_spans};
 use super::input_box::{draw_completion, draw_input_text, input_metrics};
 use super::sidebar::{draw_sidebar, sidebar_lines};
 use super::status::{phase_of, phase_text, status_line};
-use crate::tui::theme::Theme;
 use super::{effort_label, measure_lines, sidebar_visible};
 use crate::tui::App;
+use crate::tui::theme::Theme;
 
 pub(super) fn draw_main(f: &mut Frame, app: &mut App) {
     let theme = Theme::by_name(&app.cfg.ui.theme);
@@ -37,7 +37,10 @@ pub(super) fn draw_main(f: &mut Frame, app: &mut App) {
 
     // ---- body: transcript (+ optional sidebar) -----------------------------
     let body_chunks = if sidebar_visible(app.cfg.ui.sidebar, area.width) {
-        vec![Constraint::Min(10), Constraint::Length(if area.width >= 110 { 36 } else { 30 })]
+        vec![
+            Constraint::Min(10),
+            Constraint::Length(if area.width >= 110 { 36 } else { 30 }),
+        ]
     } else {
         vec![Constraint::Min(10)]
     };
@@ -63,7 +66,12 @@ fn render_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         // Thinking stays open while it streams (last block of a running turn) or when the
         // user expanded all of it (alt+t); finished blocks fold to one line.
         let live = app.generating && i + 1 == app.transcript.len();
-        let bl = block_lines(b, theme, !app.thinking_expanded && !live, app.tools_expanded);
+        let bl = block_lines(
+            b,
+            theme,
+            !app.thinking_expanded && !live,
+            app.tools_expanded,
+        );
         // Re-measure everything while generating (blocks mutate), otherwise only on resize.
         if app.measure_width != area.width || app.generating {
             app.block_heights[i] = measure_lines(&bl, area.width);
@@ -81,7 +89,9 @@ fn render_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let offset = scroll_offset(app, area.height as usize);
     app.view_top = offset;
     f.render_widget(
-        Paragraph::new(all).wrap(Wrap { trim: false }).scroll((offset as u16, 0)),
+        Paragraph::new(all)
+            .wrap(Wrap { trim: false })
+            .scroll((offset as u16, 0)),
         area,
     );
     app.measure_width = area.width;
@@ -125,7 +135,14 @@ fn draw_input_box(
     );
     let ghost = crate::tui::ghost_text(app);
     draw_input_text(f, inner, &app.input, ghost.as_deref(), theme);
-    draw_completion(f, &app.input, app.completion.popup.as_ref(), inner, body_a, theme);
+    draw_completion(
+        f,
+        &app.input,
+        app.completion.popup.as_ref(),
+        inner,
+        body_a,
+        theme,
+    );
 }
 
 /// The status bar. While a turn runs (or the context is being compacted) the left side says
@@ -187,7 +204,12 @@ fn status_right(app: &App, theme: &Theme) -> (String, ratatui::style::Style) {
         .map(|id| app.models.iter().any(|m| m.id == *id && m.via_copilot))
         .unwrap_or(false);
     (
-        format!("{}{} · {}", model, if cp { " [gh]" } else { "" }, app.cfg.ui.theme),
+        format!(
+            "{}{} · {}",
+            model,
+            if cp { " [gh]" } else { "" },
+            app.cfg.ui.theme
+        ),
         theme.muted_style(),
     )
 }
@@ -221,7 +243,6 @@ fn decode_rate(app: &App) -> Option<u64> {
     (secs >= 1.0).then(|| (app.tokens_this_turn as f64 / secs).round() as u64)
 }
 
-
 fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
     let mut spans = vec![
         Span::styled(" re", theme.accent_style().add_modifier(Modifier::BOLD)),
@@ -238,7 +259,10 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
         }
         None => spans.push(Span::styled("no model", theme.muted_style())),
     }
-    spans.push(Span::styled(format!(" ({})", effort_label(app)), theme.muted_style()));
+    spans.push(Span::styled(
+        format!(" ({})", effort_label(app)),
+        theme.muted_style(),
+    ));
     // Which session is being written to (short id; full ids in the ctrl+o picker).
     if let Some(s) = &app.session {
         let short: String = s.meta.id.chars().take(8).collect();
@@ -269,4 +293,3 @@ fn title_spans(app: &App, theme: &Theme, width: u16) -> Vec<Span<'static>> {
     }
     spans
 }
-

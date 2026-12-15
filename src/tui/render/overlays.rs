@@ -1,10 +1,10 @@
 //! Full-screen-ish overlays: the multi-line prompt editor and the diff viewer.
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WBlock, Borders, Fill, Paragraph};
-use ratatui::Frame;
 
 use crate::tui::theme::Theme;
 use crate::tui::{App, Block, DiffState, PromptEditState};

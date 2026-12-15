@@ -9,11 +9,20 @@ use crate::tui::{Block, ToolStatus};
 
 /// One buffer row as trimmed text.
 pub(super) fn row_text(buf: &Buffer, y: u16, w: u16) -> String {
-    (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()
+    (0..w)
+        .map(|x| buf[(x, y)].symbol().to_string())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// A tool block with canned output, for the block/status renderers.
-pub(super) fn tool(name: &str, args: &str, status: ToolStatus, stats: Option<(usize, usize)>) -> Block {
+pub(super) fn tool(
+    name: &str,
+    args: &str,
+    status: ToolStatus,
+    stats: Option<(usize, usize)>,
+) -> Block {
     Block::Tool {
         name: name.into(),
         args_preview: args.into(),

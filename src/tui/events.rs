@@ -98,7 +98,10 @@ fn on_reasoning(app: &mut App, t: String) {
 /// untouched. Token counters are deliberately not touched here: the ContextEstimate that
 /// opens the retry restarts them, exactly like it does for a tool round.
 fn drop_partial_answer(blocks: &mut Vec<Block>) {
-    while matches!(blocks.last(), Some(Block::Assistant { .. }) | Some(Block::Thinking { .. })) {
+    while matches!(
+        blocks.last(),
+        Some(Block::Assistant { .. }) | Some(Block::Thinking { .. })
+    ) {
         blocks.pop();
     }
 }
@@ -290,9 +293,15 @@ mod tests {
         let mut blocks = vec![
             Block::User("keep".into()),
             Block::Thinking { text: "hmm".into() },
-            Block::Assistant { text: "partial".into() },
-            Block::Thinking { text: "more".into() },
-            Block::Assistant { text: "tail".into() },
+            Block::Assistant {
+                text: "partial".into(),
+            },
+            Block::Thinking {
+                text: "more".into(),
+            },
+            Block::Assistant {
+                text: "tail".into(),
+            },
         ];
         drop_partial_answer(&mut blocks);
         assert_eq!(blocks.len(), 1);

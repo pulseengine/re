@@ -50,7 +50,6 @@ final answer: what you found or changed, and anything the caller needs to know. 
 clarifying questions; make reasonable assumptions and state them. Keep the final answer short — \
 a verdict and the key facts, not a transcript of what you did.";
 
-
 /// Runs `task` tool calls: builds one throwaway [`Agent`] per subagent and drives it to
 /// completion, then collects each one's final text.
 pub struct SubagentRunner {
@@ -74,7 +73,11 @@ impl SubagentRunner {
         scout_model: String,
         max_parallel: usize,
     ) -> Self {
-        let scout_model = if scout_model.is_empty() { model.clone() } else { scout_model };
+        let scout_model = if scout_model.is_empty() {
+            model.clone()
+        } else {
+            scout_model
+        };
         Self {
             root,
             llm,
@@ -144,11 +147,19 @@ impl SubagentRunner {
         }
     }
 
-    async fn run_one(&self, task: String, kind: String, cancel: Arc<AtomicBool>) -> Result<String, String> {
+    async fn run_one(
+        &self,
+        task: String,
+        kind: String,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<String, String> {
         let (tools, model): (Vec<String>, &str) = if kind == "worker" {
             (self.worker_tools.clone(), self.model.as_str())
         } else {
-            (SCOUT_TOOLS.iter().map(|s| s.to_string()).collect(), self.scout_model.as_str())
+            (
+                SCOUT_TOOLS.iter().map(|s| s.to_string()).collect(),
+                self.scout_model.as_str(),
+            )
         };
 
         let registry = Arc::new(Registry::new(self.root.clone(), &tools));
@@ -156,7 +167,12 @@ impl SubagentRunner {
         let system_prompt = crate::project_notes::system_prompt(SYSTEM_PROMPT, &self.root, "");
         let cfg = TurnConfig {
             model: model.to_string(),
-            params: SamplingParams { temperature: 0.2, top_p: 0.95, top_k: Some(20), max_tokens: None },
+            params: SamplingParams {
+                temperature: 0.2,
+                top_p: 0.95,
+                top_k: Some(20),
+                max_tokens: None,
+            },
             system_prompt,
             reasoning_effort: Some(ReasoningEffort::Low),
         };
@@ -255,7 +271,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 8192];
@@ -312,7 +330,12 @@ mod tests {
         assert!(!out.ok);
         assert!(out.output.contains("too many subagents"));
 
-        let out = r.run(&json!({"tasks": [{"task": "x", "agent": "bogus"}]}), cancel.clone()).await;
+        let out = r
+            .run(
+                &json!({"tasks": [{"task": "x", "agent": "bogus"}]}),
+                cancel.clone(),
+            )
+            .await;
         assert!(!out.ok);
         assert!(out.output.contains("must be"));
 
@@ -389,11 +412,16 @@ mod tests {
         r.timeout = std::time::Duration::from_millis(300);
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let out = r.run(&json!({"tasks": [{"task": "x"}]}), cancel.clone()).await;
+        let out = r
+            .run(&json!({"tasks": [{"task": "x"}]}), cancel.clone())
+            .await;
 
         assert!(!out.ok, "{}", out.output);
         assert!(out.output.contains("timed out"), "{}", out.output);
-        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed), "parent cancel flag must stay clear");
+        assert!(
+            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "parent cancel flag must stay clear"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

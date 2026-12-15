@@ -61,7 +61,8 @@ fn spawn_child(spec: &LangSpec, root: &Path) -> Result<tokio::process::Child> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    cmd.spawn().with_context(|| format!("spawning lsp `{}`", spec.command))
+    cmd.spawn()
+        .with_context(|| format!("spawning lsp `{}`", spec.command))
 }
 
 /// Drain stderr to logs so a chatty server cannot block on a full pipe.
@@ -190,7 +191,9 @@ fn init_params(root: &Path) -> Value {
 
 /// Handshake: initialize → remember capabilities → initialized notification.
 async fn handshake(client: &LspClient, root: &Path) -> Result<()> {
-    let init_result = client.request("initialize", init_params(root), INIT_TIMEOUT).await?;
+    let init_result = client
+        .request("initialize", init_params(root), INIT_TIMEOUT)
+        .await?;
     *client.server_caps_mut().lock().await = init_result
         .get("capabilities")
         .cloned()
