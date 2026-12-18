@@ -93,9 +93,16 @@ async fn stub(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 /// zwinger from RE_TEST_ZWINGER, if it can start a sandbox here. If it cannot, the test is
-/// skipped with zwinger's reason, or fails when RE_TEST_ZWINGER_REQUIRED is set.
+/// skipped with zwinger's reason, or fails when RE_TEST_ZWINGER_REQUIRED is set; so does a
+/// missing RE_TEST_ZWINGER when it is required.
 fn zwinger() -> Option<PathBuf> {
-    let zw = PathBuf::from(std::env::var_os("RE_TEST_ZWINGER")?);
+    let Some(zw) = std::env::var_os("RE_TEST_ZWINGER").map(PathBuf::from) else {
+        assert!(
+            std::env::var_os("RE_TEST_ZWINGER_REQUIRED").is_none(),
+            "RE_TEST_ZWINGER_REQUIRED is set but RE_TEST_ZWINGER is not: no zwinger to run"
+        );
+        return None;
+    };
     let dir = std::env::temp_dir().join(format!("re-wz-probe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let profile = dir.join("probe.yaml");
