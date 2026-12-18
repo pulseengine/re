@@ -30,8 +30,8 @@ async fn a_request_that_could_pass_the_limits_is_not_sent() {
         body: String::new(),
         diff: "x".repeat(40_000),
     };
-    // About 20 000 prompt tokens and 2 000 for the answer: 0.22 at this price.
-    for (cap, max_tokens) in [(0.1, 1_000_000), (1.0, 10_000)] {
+    // Up to 40 000 prompt tokens, one a byte, and 2 000 for the answer: 0.42 at this price.
+    for (cap, max_tokens) in [(0.3, 1_000_000), (1.0, 30_000)] {
         let mut judge = Judge {
             url: "http://127.0.0.1:9/never".into(),
             token: String::new(),
