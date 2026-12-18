@@ -17,10 +17,22 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A fake zwinger: `check` approves, `run PROFILE -- CMD...` execs CMD unconfined.
+/// A fake zwinger: `check` grants every `--require` except one on a path that the profile
+/// lists under deny_read (unless the path holds `leaky`); `run PROFILE -- CMD...` execs CMD
+/// unconfined.
 const FAKE_ZWINGER: &str = r#"
 if [ "$1" = check ]; then
-  echo '{"schema":"zwinger-check/1","result":"ok","refusal":null,"requires":[{"access":"write","path":"w","allowed":true}]}'
+  prof=$2; shift 4
+  reqs=""; all=ok
+  while [ $# -gt 0 ]; do
+    r=$2; shift 2
+    acc=${r%%:*}; p=${r#*:}; ok=true
+    if grep '^deny_read:' "$prof" | grep -qF "\"$p\""; then
+      case "$p" in *leaky*) ;; *) ok=false; all=unmet ;; esac
+    fi
+    reqs="$reqs${reqs:+,}{\"access\":\"$acc\",\"path\":\"$p\",\"allowed\":$ok}"
+  done
+  echo "{\"schema\":\"zwinger-check/1\",\"result\":\"$all\",\"refusal\":null,\"requires\":[$reqs]}"
   exit 0
 fi
 printf "%s\n" "$@" > "$HOME/argv.txt"
@@ -53,9 +65,15 @@ ask*)
   printf '%s\n' "$resp" > resp.txt
   fin '{"status":"answered","exit_code":0,"answer":"asked"}'
   exit 0 ;;
+quitter*)
+  # Breaks the channel and is gone before the parent can kill it.
+  echo quit > quit.txt
+  echo 'not the protocol'
+  exit 0 ;;
 chatter*)
-  echo '{"type":"start"}'
+  # The file first: once the line below is out, the parent may kill this process at once.
   echo chatter > chatter.txt
+  echo '{"type":"start"}'
   sleep 30 ;;
 stall*)
   trap 'fin "{\"status\":\"budget\",\"exit_code\":3,\"budget\":\"stopped\"}"; exit 3' TERM
@@ -147,10 +165,12 @@ async fn an_answered_worker_is_done_and_its_edit_is_on_its_branch() {
     assert!(!spec.workers_dir.join("done").exists(), "worktree removed");
 }
 
-/// Short stop windows, for the tests about the stop itself.
+/// Short stop windows, for the tests about the stop itself. Long enough that a loaded host has
+/// run the fake worker's first lines (its TERM trap) before the stop arrives: at 500 ms a
+/// stop could land before the trap, and the worker died of the signal instead of handling it.
 fn quick(mut spec: Spec) -> Spec {
-    spec.no_progress = Duration::from_millis(500);
-    spec.grace = Duration::from_millis(800);
+    spec.no_progress = Duration::from_secs(2);
+    spec.grace = Duration::from_secs(2);
     spec
 }
 
@@ -170,7 +190,7 @@ async fn a_silent_worker_is_stopped_and_its_partial_work_kept() {
         "half"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
@@ -197,7 +217,7 @@ async fn a_worker_that_ignores_the_stop_is_killed_after_the_grace() {
     );
     let el = started.elapsed();
     assert!(
-        el >= Duration::from_millis(1300) && el < Duration::from_secs(5),
+        el >= Duration::from_secs(4) && el < Duration::from_secs(10),
         "{el:?}"
     );
 }
@@ -468,5 +488,113 @@ fn a_run_the_cost_cap_ended_is_incomplete_unless_its_worktree_was_left() {
     assert_eq!(
         capped(report(Status::Done, Some("x"), false)).status,
         Status::Done
+    );
+}
+
+/// A denied path (here a 1777 directory, like a shared lock dir) is in the profile's deny list
+/// and the pre-flight check proves zwinger refuses read and write on it; a profile zwinger
+/// would still let through stops the run before the worker starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn denied_paths_are_proven_refused_before_the_worker_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut spec = setup("deny", "answer please");
+    let lock = spec.workers_dir.parent().unwrap().join("shared-lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    spec.secrets = vec![lock.clone()];
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    let profile = std::fs::read_to_string(spec.workers_dir.join("deny.d/profile.yaml")).unwrap();
+    let deny = profile
+        .lines()
+        .find(|l| l.starts_with("deny_read:"))
+        .unwrap();
+    assert!(deny.contains(&format!("\"{}\"", lock.display())), "{deny}");
+
+    let mut spec = setup("leak", "answer please");
+    let leaky = spec.workers_dir.parent().unwrap().join("leaky-lock");
+    std::fs::create_dir_all(&leaky).unwrap();
+    spec.secrets = vec![leaky];
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.unwrap_or_default();
+    assert!(
+        e.contains("does not deny") && e.contains("leaky-lock"),
+        "{e}"
+    );
+    assert!(
+        !spec.workers_dir.join("leak.d/argv.txt").exists(),
+        "the worker started"
+    );
+}
+
+/// `--check` proves the deny probes, starts no worker, asks no provider and leaves nothing
+/// behind: a real run of the same task follows and completes.
+#[tokio::test]
+async fn the_check_proves_the_probes_and_leaves_nothing_behind() {
+    let mut spec = setup("pre", "answer please");
+    let lock = spec.workers_dir.parent().unwrap().join("pre-lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    spec.secrets = vec![lock.clone()];
+    let p = crate::worker::preflight::check(&spec).await.unwrap();
+    assert!(p.ok, "{p:?}");
+    let lock = lock.display().to_string();
+    for access in ["read", "write"] {
+        assert!(
+            p.answers
+                .iter()
+                .any(|r| r.access == access && r.path == lock && !r.allowed),
+            "{access} {lock} not refused: {p:?}"
+        );
+    }
+    assert!(p.answers.iter().any(|r| r.access == "write" && r.allowed));
+    let dir = spec.workers_dir.join("pre.d");
+    assert!(!dir.exists(), "the worker's directory is left");
+    assert!(
+        !spec.workers_dir.join("pre").exists(),
+        "the worktree is left"
+    );
+    let branches = sh(&spec.repo, &["branch", "--list", "re-worker/pre"]);
+    assert!(branches.trim().is_empty(), "the branch is left: {branches}");
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "a run after the check: {r:?}");
+}
+
+/// A deny path zwinger would allow: the check says so and nothing starts.
+#[tokio::test]
+async fn the_check_reports_a_path_zwinger_would_allow() {
+    let mut spec = setup("preleak", "answer please");
+    let leaky = spec.workers_dir.parent().unwrap().join("leaky-pre");
+    std::fs::create_dir_all(&leaky).unwrap();
+    spec.secrets = vec![leaky];
+    let p = crate::worker::preflight::check(&spec).await.unwrap();
+    assert!(!p.ok, "{p:?}");
+    let e = p.error.unwrap();
+    assert!(
+        e.contains("does not deny") && e.contains("leaky-pre"),
+        "{e}"
+    );
+    assert!(!spec.workers_dir.join("preleak.d").exists());
+}
+
+/// A worker that breaks the channel and exits at once, before the parent's kill: the run is
+/// still failed for the violation (not done because it exited 0), its worktree is left as it
+/// is, untrusted, and nothing hangs on the gone process group.
+#[tokio::test]
+async fn a_violator_that_exits_before_the_kill_still_fails_for_the_violation() {
+    let spec = setup("quitter", "quitter now");
+    let started = std::time::Instant::now();
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.as_deref().unwrap();
+    assert!(e.contains("breaking the model channel"), "{e}");
+    assert_eq!(r.branch, None, "an untrusted worktree is not committed");
+    let left = r.left_worktree.clone().expect("the worktree is named");
+    assert!(left.join("quit.txt").is_file(), "left as it is: {left:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
     );
 }

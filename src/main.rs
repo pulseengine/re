@@ -11,10 +11,14 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// `re --version`: the crate version and, when the build set `RE_BUILD_SHA`, the commit.
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| re::version_line(option_env!("RE_BUILD_SHA")));
+
 #[derive(Parser)]
 #[command(
     name = "re",
-    version,
+    version = VERSION.as_str(),
     about = "re — terminal IDE for local LLMs (llmster)"
 )]
 struct Cli {
@@ -56,6 +60,10 @@ enum Command {
     Worker {
         /// The task file (YAML)
         task: std::path::PathBuf,
+        /// Only the checks before start: the profile, zwinger's grants and the deny probes, as
+        /// JSON. The worker never starts and no provider is asked. Exit 0 when it could start.
+        #[arg(long)]
+        check: bool,
     },
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
@@ -89,11 +97,17 @@ enum AuthCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
-    init_logging(matches!(
+    re::tls::install_provider();
+    let headless = matches!(
         cli.command,
         Some(Command::Exec(_) | Command::Worker { .. } | Command::McpServe(_))
-    ));
+    );
+    if headless {
+        // A shell the model runs must not read the token from this process (Linux).
+        re::harden::not_dumpable();
+    }
+    // exec, worker and mcp-serve: stdout is the protocol or the report, logs go to stderr
+    init_logging(headless);
 
     if let Err(e) = run(cli).await {
         eprintln!("re: error: {e:#}");
@@ -110,8 +124,8 @@ async fn run(cli: Cli) -> Result<()> {
             let code = re::exec::run_cli(*args, cli.config).await;
             std::process::exit(code);
         }
-        Some(Command::Worker { task }) => {
-            let code = re::worker::cli::run_cli(&task, cli.config).await;
+        Some(Command::Worker { task, check }) => {
+            let code = re::worker::cli::run_cli(&task, cli.config, check).await;
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,

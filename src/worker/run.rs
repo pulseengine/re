@@ -48,7 +48,8 @@ pub struct Spec {
     pub zwinger: PathBuf,
     pub re_bin: PathBuf,
     pub upstream: Upstream,
-    /// Files the worker must never read, such as the provider's token file; denied by its profile.
+    /// Paths the worker must neither read nor write: the token files and the task's `deny` list.
+    /// Its profile denies them and the pre-flight check proves zwinger refuses them.
     pub secrets: Vec<PathBuf>,
 }
 
@@ -116,11 +117,11 @@ pub async fn run(spec: &Spec) -> Result<Report> {
     std::fs::create_dir(&dir).context("worker: cannot create its directory")?;
     let dir = dir.canonicalize()?;
     let outcome = match prepare(spec, &wt, &dir).await {
-        Ok(profile) => {
+        Ok(prepared) => {
             let at = Place {
                 wt: &wt,
                 dir: &dir,
-                profile: &profile,
+                profile: &prepared.profile,
             };
             supervise(spec, &at, &mut host).await
         }
@@ -145,8 +146,9 @@ fn capped(mut report: Report) -> Report {
 }
 
 /// Write the config, the prompt and the profile; zwinger must confirm that the worktree and
-/// the output directory are writable.
-async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
+/// the output directory are writable, and that every path in `spec.secrets` is neither readable
+/// nor writable.
+pub(super) async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<Prepared> {
     std::fs::write(dir.join("config.toml"), "")?;
     let out = out_dir(dir);
     std::fs::create_dir(&out).context("worker: cannot create its output directory")?;
@@ -165,10 +167,38 @@ async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<PathBuf> {
         format!("write:{}", wt.path.display()),
         format!("write:{}", out.display()),
     ];
-    profile::check(&spec.zwinger, &path, &want)
-        .await?
-        .verdict()?;
-    Ok(path)
+    let grants = profile::check(&spec.zwinger, &path, &want).await?;
+    grants.verdict()?;
+    let mut answers = grants.requires;
+    // Every path the worker must not touch: zwinger must refuse both read and write on it.
+    let probe: Vec<String> = spec
+        .secrets
+        .iter()
+        .flat_map(|p| {
+            [
+                format!("read:{}", p.display()),
+                format!("write:{}", p.display()),
+            ]
+        })
+        .collect();
+    if !probe.is_empty() {
+        let denied = profile::check(&spec.zwinger, &path, &probe).await?;
+        denied.refuses_all(probe.len())?;
+        for r in &denied.requires {
+            tracing::info!(access = %r.access, path = %r.path, "worker: zwinger refuses");
+        }
+        answers.extend(denied.requires);
+    }
+    Ok(Prepared {
+        profile: path,
+        answers,
+    })
+}
+
+/// A prepared worker: its profile, and zwinger's answer for every access asked about.
+pub(super) struct Prepared {
+    pub profile: PathBuf,
+    pub answers: Vec<profile::Require>,
 }
 
 /// What the supervised process produced.
@@ -307,7 +337,7 @@ struct Limits {
 /// Serve the worker until it ends. Silence for `no_progress`, or reaching `until`, sends
 /// SIGTERM, and `grace` after that the group is killed. A protocol violation kills it at once.
 async fn watch(
-    mut g: Group,
+    g: Group,
     io: (ChildStdout, ChildStdin),
     host: &mut Host,
     limits: Limits,
@@ -343,11 +373,20 @@ async fn watch(
         Err(Violation(why)) => {
             signal_group(g.pgid, libc::SIGKILL);
             o.error = Some(format!("killed for breaking the model channel: {why}"));
+            // Its work is not committed however it ended: it may have exited before the kill.
+            o.untrusted = Some("it broke the model channel".into());
         }
         Ok(_) => {}
     }
     drop(input);
-    // A worker that lingers after its final record gets the grace period, then the kill.
+    reap(g, &mut o, grace).await;
+    o
+}
+
+/// Wait for zwinger (a worker that lingers after its final record gets the grace period, then
+/// the kill), mark the worktree untrusted if a process may still write in it, and end the
+/// group, its keeper and the log copy.
+async fn reap(mut g: Group, o: &mut Outcome, grace: Duration) {
     let status = match tokio::time::timeout(grace, g.child.wait()).await {
         Ok(s) => s,
         Err(_) => {
@@ -359,10 +398,11 @@ async fn watch(
             }
         }
     };
-    o.untrusted = match &status {
+    let ended = match &status {
         Ok(s) => session_left(s),
         Err(e) => Some(format!("the parent could not wait for zwinger: {e}")),
     };
+    o.untrusted = o.untrusted.take().or(ended);
     o.exit_code = status.ok().and_then(|s| s.code());
     // Anything the worker left in its group goes too, before the parent commits. The keeper
     // is still unreaped, so the group id is still this group's.
@@ -371,7 +411,6 @@ async fn watch(
     let _ = tokio::time::timeout(grace, g.keeper.wait()).await;
     // The log is complete once every holder of the pipe is gone; a stray one gets the grace.
     let _ = tokio::time::timeout(grace, g.log).await;
-    o
 }
 
 /// zwinger exits 75 when it could not end every process of the session. If it exits 75, or

@@ -18,7 +18,7 @@ Available tools:
 - write: create or replace an entire file
 - edit: replace an exact existing text fragment in a file (old_string must match exactly)
 - bash: run a shell command in the workspace directory (Unix /bin/sh, Windows powershell.exe); returns exit code, stdout and stderr
-- web_fetch: search the web via curl (Bing with DuckDuckGo fallback, no API key); returns numbered title/url/snippet results
+- web_fetch: fetch a page (`url` → readable text) or search the web (`query` → numbered title/url/snippet results, keyless Bing/DuckDuckGo via curl)
 - task: run one or more subagents in parallel for independent research or edits (see its own description for scout vs. worker)
 MCP tools may also be available, named mcp__<server>__<tool>.
 
@@ -243,6 +243,12 @@ pub struct ServerConfig {
     pub url: String,
     /// Optional bearer token sent as `Authorization: Bearer <token>`.
     pub api_token: String,
+    /// Max seconds a streaming response may stay silent between chunks before the turn
+    /// treats the stream as stalled and fails (then retries) it. Servers that buffer long
+    /// thinking instead of streaming reasoning deltas can be quiet for minutes mid-
+    /// generation — raise this there rather than eating false "server stalled" failures.
+    /// Default 300.
+    pub stream_idle_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -250,6 +256,7 @@ impl Default for ServerConfig {
         Self {
             url: DEFAULT_SERVER_URL.into(),
             api_token: String::new(),
+            stream_idle_secs: 300,
         }
     }
 }
@@ -384,8 +391,7 @@ impl Default for UiConfig {
 
 /// Resolve the config file path.
 /// Precedence: explicit flag > `$RE_CONFIG` > `$XDG_CONFIG_HOME/re/` (or `~/.config/re/`).
-/// In that directory `config.yaml` wins when it exists; otherwise `config.toml`, the format
-/// `re init` writes. A path's extension picks its format (see [`is_yaml`]).
+/// In that directory see [`default_in`]. A path's extension picks its format (see [`is_yaml`]).
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
@@ -395,19 +401,39 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
             return Ok(PathBuf::from(p));
         }
     }
-    match dirs::config_dir() {
-        Some(base) => Ok(default_in(&base.join("re"))),
+    match default_path()? {
+        Some(p) => Ok(p),
         None => anyhow::bail!("cannot determine config directory (no HOME?)"),
     }
 }
 
-/// The config file in `dir`: `config.yaml` if it exists, else `config.toml`.
-pub fn default_in(dir: &Path) -> PathBuf {
-    let yaml = dir.join("config.yaml");
-    if yaml.exists() {
-        yaml
-    } else {
-        dir.join("config.toml")
+/// The config file in the default directory (`$XDG_CONFIG_HOME/re/` or `~/.config/re/`), or
+/// `None` when there is no such directory (a confined process may have no home at all).
+pub fn default_path() -> Result<Option<PathBuf>> {
+    dirs::config_dir()
+        .map(|base| default_in(&base.join("re")))
+        .transpose()
+}
+
+/// The config file in `dir`: whichever of `config.yaml`, `config.yml` and `config.toml` exists,
+/// else `config.toml` (the file `re init` writes). More than one is an error that names them:
+/// re must not pick one silently and leave edits to the other without effect.
+pub fn default_in(dir: &Path) -> Result<PathBuf> {
+    let found: Vec<PathBuf> = ["config.yaml", "config.yml", "config.toml"]
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.exists())
+        .collect();
+    match found.as_slice() {
+        [] => Ok(dir.join("config.toml")),
+        [one] => Ok(one.clone()),
+        many => {
+            let names: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+            anyhow::bail!(
+                "more than one config file: {}; keep one, or name it with --config or $RE_CONFIG",
+                names.join(", ")
+            )
+        }
     }
 }
 
@@ -507,7 +533,7 @@ mod tests {
     #[test]
     fn roundtrip_preserves_fields() {
         let mut c = Config::default();
-        c.server.url = "http://10.0.0.9:8080/".into();
+        c.server.url = "http://127.0.0.1:8080/".into();
         c.model.temperature = 0.7;
         c.model.top_k = None;
         c.system.prompt = "be brief".into();
@@ -537,6 +563,17 @@ mod tests {
         // Old configs without a [session] table must still parse.
         let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
         assert!(c.session.auto_resume);
+    }
+
+    #[test]
+    fn stream_idle_secs_defaults_and_overrides() {
+        // Old configs without the key keep the 300 s default …
+        let c: Config = toml::from_str("[server]\nurl = \"http://a:1\"\n").unwrap();
+        assert_eq!(c.server.stream_idle_secs, 300);
+        // … and a partial [server] table fills it from the override or the default.
+        let c: Config =
+            toml::from_str("[server]\nurl = \"http://a:1\"\nstream_idle_secs = 900\n").unwrap();
+        assert_eq!(c.server.stream_idle_secs, 900);
     }
 
     #[test]
@@ -723,26 +760,47 @@ reasoning_effort = "high"
         d
     }
 
+    /// One config file in the directory is the one; none means `config.toml`; two or more is an
+    /// error naming them, whichever two.
     #[test]
-    fn config_yaml_is_read_first_and_config_toml_still_counts() {
+    fn exactly_one_default_config_file_is_read_and_two_are_refused() {
         let d = cfg_dir("pick");
         assert_eq!(
-            default_in(&d),
+            default_in(&d).unwrap(),
             d.join("config.toml"),
             "nothing there: toml, as re init writes"
         );
-        std::fs::write(d.join("config.toml"), "[server]\nurl = \"http://toml:1\"\n").unwrap();
-        assert_eq!(default_in(&d), d.join("config.toml"));
-        assert_eq!(
-            Config::load(&default_in(&d)).unwrap().server.url,
-            "http://toml:1"
-        );
-        std::fs::write(d.join("config.yaml"), "server:\n  url: http://yaml:1\n").unwrap();
-        assert_eq!(default_in(&d), d.join("config.yaml"));
-        assert_eq!(
-            Config::load(&default_in(&d)).unwrap().server.url,
-            "http://yaml:1"
-        );
+        let files = [
+            (
+                "config.toml",
+                "[server]\nurl = \"http://toml:1\"\n",
+                "http://toml:1",
+            ),
+            (
+                "config.yaml",
+                "server:\n  url: http://yaml:1\n",
+                "http://yaml:1",
+            ),
+            (
+                "config.yml",
+                "server:\n  url: http://yml:1\n",
+                "http://yml:1",
+            ),
+        ];
+        for (name, text, url) in files {
+            std::fs::write(d.join(name), text).unwrap();
+            let p = default_in(&d).unwrap();
+            assert_eq!(p, d.join(name));
+            assert_eq!(Config::load(&p).unwrap().server.url, url);
+            for (other, other_text, _) in files.iter().filter(|f| f.0 != name) {
+                std::fs::write(d.join(other), other_text).unwrap();
+                let e = default_in(&d).unwrap_err().to_string();
+                assert!(e.starts_with("more than one config file"), "{e}");
+                assert!(e.contains(name) && e.contains(other), "{e}");
+                std::fs::remove_file(d.join(other)).unwrap();
+            }
+            std::fs::remove_file(d.join(name)).unwrap();
+        }
     }
 
     #[test]

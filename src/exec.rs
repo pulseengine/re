@@ -95,6 +95,9 @@ pub struct ExecArgs {
     /// Write the JSON-lines events to this file instead of stdout
     #[arg(long)]
     pub events: Option<PathBuf>,
+    /// The first line of stdin holds the token variables (`re::handover`). Set by `re mcp-serve`
+    #[arg(long, hide = true, conflicts_with = "model_channel")]
+    pub tokens_on_stdin: bool,
 }
 
 /// Run `re exec` and return the process exit code. Every path, including bad arguments,
@@ -232,6 +235,9 @@ struct Setup {
 
 impl Setup {
     fn build(args: &ExecArgs, config: Option<&Path>) -> Result<Self> {
+        if args.tokens_on_stdin {
+            crate::handover::receive(&mut std::io::stdin().lock())?;
+        }
         let cfg = load_config(config)?;
         let channel = model_channel(args)?;
         let prompt = read_prompt(args)?;
@@ -274,6 +280,7 @@ impl Setup {
         let mut agent = Agent::new(client, Arc::new(registry));
         agent.set_max_steps(Some(args.max_steps));
         agent.set_max_tokens(args.max_tokens);
+        agent.set_retry(false);
         Ok(Self {
             agent: Arc::new(agent),
             turn,
@@ -336,8 +343,8 @@ fn endpoint(
     let client = match provider {
         Some(p) => p.client(Some(&url))?,
         None => {
-            let token =
-                std::env::var("RE_API_TOKEN").unwrap_or_else(|_| cfg.server.api_token.clone());
+            let token = crate::handover::var(crate::handover::SERVER_TOKEN)
+                .unwrap_or_else(|| cfg.server.api_token.clone());
             LlmClient::new(&url, &token)
         }
     };
@@ -360,7 +367,7 @@ pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Conf
     let env = std::env::var_os("RE_CONFIG").map(PathBuf::from);
     load_config_from(
         chosen(explicit, env.as_deref()),
-        crate::config::config_path(None),
+        crate::config::default_path(),
     )
 }
 
@@ -369,10 +376,12 @@ fn chosen<'a>(explicit: Option<&'a Path>, env: Option<&'a Path>) -> Option<&'a P
     explicit.or(env.filter(|p| !p.as_os_str().is_empty()))
 }
 
-/// `explicit` must load; the default location loads only if a file is there, else defaults.
+/// `explicit` must load; the default location loads only if a file is there, else defaults. No
+/// default directory at all means defaults; an error finding the default file (more than one
+/// there) stops the run.
 fn load_config_from(
     explicit: Option<&Path>,
-    default: Result<PathBuf>,
+    default: Result<Option<PathBuf>>,
 ) -> Result<crate::config::Config> {
     if let Some(p) = explicit {
         // Config::load treats a missing file as "defaults" (right for the TUI's first run);
@@ -383,9 +392,9 @@ fn load_config_from(
         return crate::config::Config::load(p);
     }
     // Config::load already answers a missing default file with the defaults.
-    match default {
-        Ok(p) => crate::config::Config::load(&p),
-        Err(_) => Ok(crate::config::Config::default()),
+    match default? {
+        Some(p) => crate::config::Config::load(&p),
+        None => Ok(crate::config::Config::default()),
     }
 }
 

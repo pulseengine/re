@@ -13,19 +13,40 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// System directories a dynamically linked `re` needs to start, on macOS and Linux. Each is
-/// granted when it exists (`read_if_present`), so one list serves both.
-const SYSTEM_READ: &[&str] = &[
+/// What `re` and the programs its shell starts need to read on Linux, each granted when it
+/// exists (`read_if_present`). Never all of `/etc`: Landlock cannot take a deny out of a
+/// granted tree, so a deny under it (a token file, say) would make zwinger refuse the profile,
+/// and the worker could read every file there that its user can. The CA roots are needed
+/// without any network: building the HTTP client fails when it finds none.
+const LINUX_READ: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
     "/lib",
     "/lib64",
+    "/etc/ld.so.cache",
+    "/etc/localtime",
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+];
+
+/// The same on macOS, where Seatbelt honours a deny inside a granted tree.
+const MACOS_READ: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
     "/etc",
     "/System",
     "/Library",
     "/private/etc",
 ];
+
+fn system_read(linux: bool) -> &'static [&'static str] {
+    if linux { LINUX_READ } else { MACOS_READ }
+}
 
 /// Denied even where a broader read would cover them.
 const DENY_READ: &[&str] = &["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains"];
@@ -47,7 +68,8 @@ pub struct ProfileSpec<'a> {
 
 /// The profile text for `spec`.
 pub fn render(spec: &ProfileSpec) -> Result<String> {
-    let system: Vec<String> = SYSTEM_READ.iter().map(|s| quote_str(s)).collect();
+    let system = system_read(cfg!(target_os = "linux"));
+    let system: Vec<String> = system.iter().map(|s| quote_str(s)).collect();
     let mut read = Vec::new();
     for p in &spec.reads {
         read.push(quote(p)?);
@@ -117,7 +139,7 @@ pub struct Check {
     pub requires: Vec<Require>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Require {
     pub access: String,
     pub path: String,
@@ -127,6 +149,36 @@ pub struct Require {
 }
 
 impl Check {
+    /// Ok when zwinger would confine and refuses every one of the `asked` accesses: the
+    /// pre-flight proof that the denied paths stay out of the worker's reach.
+    pub fn refuses_all(&self, asked: usize) -> Result<()> {
+        if self.schema != "zwinger-check/1" {
+            bail!("zwinger check: unknown schema {}", self.schema);
+        }
+        if self.result == "refused" {
+            bail!(
+                "zwinger refuses the worker profile: {}",
+                self.refusal.as_deref().unwrap_or("no reason given")
+            );
+        }
+        let allowed: Vec<String> = self
+            .requires
+            .iter()
+            .filter(|r| r.allowed)
+            .map(|r| format!("{} {}", r.access, r.path))
+            .collect();
+        if !allowed.is_empty() {
+            bail!("worker profile does not deny: {}", allowed.join("; "));
+        }
+        if self.requires.len() != asked {
+            bail!(
+                "zwinger check answered {} of {asked} denied accesses",
+                self.requires.len()
+            );
+        }
+        Ok(())
+    }
+
     /// Ok when zwinger would confine and every required access is granted.
     pub fn verdict(&self) -> Result<()> {
         if self.schema != "zwinger-check/1" {

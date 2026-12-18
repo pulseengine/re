@@ -79,7 +79,9 @@ artifacts:
     description: >
       `re exec` shall stop the turn when the number of model calls exceeds --max-steps, the
       summed tokens exceed --max-tokens, or the wall-clock time exceeds --timeout, emit the budget reason, and exit 3. Both have
-      finite defaults.
+      finite defaults. A failed model call shall not be sent again on its own: the
+      interactive retry of transport and stream failures is off in `re exec`, because each try
+      is a billed request outside the token count.
     fields:
       priority: must
       category: constraint
@@ -978,7 +980,8 @@ artifacts:
       while a request waits on the provider; after the stop it shall accept only the final
       record. It shall signal the worker's process group with a checked call, bound every
       wait after a kill, keep at most 1 MiB of the worker's stderr while draining the rest,
-      and keep a partly read line across a cut-off read.
+      and keep a partly read line across a cut-off read. A worker that breaks the model channel
+      shall not have its work committed, whether the kill reaches it or it has already exited.
     fields:
       priority: must
       category: constraint
@@ -1002,7 +1005,11 @@ artifacts:
       A worker's zwinger profile shall grant write on its worktree and its output directory
       only, and shall deny read on the token file of every configured provider, under the
       given path and, behind a link, the path it points to. No token value shall reach the
-      worker's environment or arguments.
+      worker's environment or arguments. On Linux the profile shall not grant /etc as a whole,
+      only the files a worker needs there (the loader cache, the time zone, the CA roots), so a
+      deny under /etc can be honoured. A deny makes a path unreadable and unwritable, not invisible:
+      on Linux the worker can still learn that a denied path exists and read its metadata (Landlock
+      does not restrict stat).
     fields:
       priority: must
       category: constraint
@@ -1021,7 +1028,7 @@ artifacts:
     title: A confined write stays inside the workspace through links
     status: draft
     description: >
-      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused with a message that says so, and a confined write or edit shall not follow a link as the last component. Known limit: this also refuses legitimate hard links inside the workspace (pnpm stores, worktrees made with cp -al, some build outputs).
+      A confined path shall resolve inside the workspace; a link that exists but does not resolve shall be refused (also written with a trailing slash), a file with more than one hard link shall be refused with a message that says so, and a confined write or edit shall not follow a link as the last component. A write to a path that does not exist yet shall be judged by its nearest existing ancestor, which shall resolve inside the workspace, and every missing part below it shall be a plain name (no `..`), so a confined write can create new directories inside the workspace only. Known limit: this also refuses legitimate hard links inside the workspace (pnpm stores, worktrees made with cp -al, some build outputs).
     fields:
       priority: must
       category: constraint
@@ -1057,7 +1064,7 @@ artifacts:
     title: The shell tool is an explicit choice with a scrubbed environment
     status: draft
     description: >
-      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
+      In re exec and re mcp-serve the bash tool shall be refused unless --unconfined-shell is given. A confined run's shell command shall get a closed stdin, an environment of PATH, HOME, LANG, LC_ALL, TERM and TMPDIR only, and its own process group, killed when the command ends, times out or is dropped. The group shall also be killed when re itself is killed outright (SIGKILL, no destructor runs): it is led by a watchdog holding a pipe only re can write to, which kills the group when the pipe closes. A process that leaves the group (setsid, setpgrp) is not reached; its containment is the outer sandbox's.
     fields:
       priority: must
       category: constraint
@@ -1161,7 +1168,7 @@ artifacts:
     title: Confined file operations are bound to a directory handle
     status: draft
     description: >
-      Confined file operations shall be bound to the checked location by opening each component relative to a workspace directory handle without following links (openat with O_NOFOLLOW, RESOLVE_BENEATH on Linux), so a directory swapped after the check cannot redirect them. Open: not yet implemented.
+      Confined file operations (read, write, edit and the files search reads) shall be bound to the workspace by opening each component relative to a workspace directory handle without following links (openat with O_NOFOLLOW, mkdirat for a write's missing directories), so a directory or file swapped for a link after the check cannot redirect them. The opened file shall be regular (a FIFO or device is refused without blocking) and have one name. Known limit: a directory moved out of the workspace while a walk holds it is followed; the outer sandbox must deny the moves that would need (writes outside the workspace).
     fields:
       priority: must
       category: constraint
@@ -1178,7 +1185,7 @@ artifacts:
     title: A shell command cannot read the token from re's process
     status: draft
     description: >
-      A confined run's shell command shall not be able to read the provider token from re's own process (its environment or memory), for example through a non-dumpable process on Linux or a token handed over a pipe. Open: not yet implemented; under re worker the process holds no token.
+      A confined run's shell command shall not be able to read the provider token from re's own process (its environment or memory). On Linux, re exec, re worker and re mcp-serve shall make their process non-dumpable at start, so a same-user process can read neither /proc/<pid>/environ nor /proc/<pid>/mem. A confined run's curl shall inherit only the shell's variables and the proxy and CA settings. re mcp-serve shall keep the token variables (RE_API_TOKEN and every token_env in the config) out of the environment of the re exec children it starts and send them as the first line of the child's stdin, a socket pair on unix, read after the child has turned non-dumpable. Known limits: a token file stays readable by a same-user command unless an outer sandbox denies it (the worker's zwinger profile does); macOS has no equivalent; a process is readable from its exec until the call, which still applies to the environment re exec or re mcp-serve is itself started with, and a process that may ptrace re can attach in that window; under re worker the exec process holds no token.
     fields:
       priority: must
       category: constraint
@@ -1189,3 +1196,103 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T15:00:00Z
+
+  - id: REQ-WORKER-015
+    type: requirement
+    title: Paths the task denies are proven refused before a worker starts
+    status: draft
+    description: >
+      A task file shall be able to list absolute paths in `deny`; every one shall join the
+      token files in the worker profile's deny list, whether it exists yet or not, and a
+      relative one shall stop the task. Before the worker starts, zwinger's pre-flight check shall be asked for read and
+      write on every denied path and shall refuse all of them, with an answer for each; if any
+      is allowed or unanswered, the run shall fail without starting the worker.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: CC-010
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T06:30:00Z
+
+  - id: REQ-WORKER-016
+    type: requirement
+    title: re --version names the build commit when the build sets one
+    status: draft
+    description: >
+      `re --version` shall print the crate version and, when the build set RE_BUILD_SHA to a
+      hex value, that commit in parentheses. The value shall be read at compile time, with no
+      git call during the build, so two builds of one commit with the same value can be
+      compared byte for byte.
+    fields:
+      priority: should
+      category: functional
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T06:30:00Z
+
+  - id: REQ-TLS-001
+    type: requirement
+    title: HTTPS clients negotiate the post-quantum hybrid key exchange
+    status: draft
+    description: >
+      Every HTTPS client in re shall use the aws-lc-rs rustls provider, installed for the
+      process at start, so that X25519MLKEM768 is offered first and negotiated with any server
+      that supports it. ring shall not be built into re.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: satisfies
+        target: SSC-006
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T07:00:00Z
+
+  - id: REQ-WORKER-017
+    type: requirement
+    title: A host can prove the worker's confinement without starting it
+    status: draft
+    description: >
+      `re worker --check TASK` shall run every step a run takes before the worker starts (the
+      worktree, the profile, zwinger's grant check and the deny probes), print zwinger's answer
+      for every access asked about as JSON, start no worker and ask no provider, and remove the
+      worktree, its branch and the worker's directory, so a run of the same task can follow. It
+      shall exit 0 only when the worker could start. A normal run shall log each refused probe.
+    fields:
+      priority: should
+      category: functional
+    links:
+      - type: constraint-satisfies
+        target: CC-010
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T09:00:00Z
+
+  - id: REQ-CONF-007
+    type: requirement
+    title: re reads exactly one default config file and says when there are more
+    status: draft
+    description: >
+      In the default config directory, re shall read whichever one of config.yaml, config.yml
+      and config.toml exists, and config.toml when none does. When more than one exists, every
+      command shall stop with an error that names them, so an edit to a file re does not read
+      cannot pass unnoticed; a headless run shall not fall back to defaults on that error.
+    fields:
+      priority: should
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-005
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T10:00:00Z

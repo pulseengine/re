@@ -11,6 +11,12 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::openai::{AssistantTurn, ChunkEvent, LlmClient, ReasoningEffort, SamplingParams};
 use crate::tools::Registry;
 
+mod retry;
+use retry::{
+    STREAM_MAX_ATTEMPTS, is_transient_transport_error, retry_backoff, until_cancelled,
+    wait_to_retry,
+};
+
 /// How many recent messages are kept verbatim when compacting (the split then moves
 /// forward to the next user-message boundary so no tool result is orphaned).
 pub const COMPACT_KEEP_TAIL: usize = 6;
@@ -58,6 +64,12 @@ pub enum AgentEvent {
     ContextEstimate(u64),
     /// A reasoning/thinking token — rendered de-emphasized, kept out of `content`.
     Reasoning(String),
+    /// The current model call is being retried after a mid-stream failure: the UI must drop
+    /// the partial assistant/thinking text this attempt already showed — the retry streams a
+    /// fresh answer and keeping both would duplicate it. Sent before the retry Note; during
+    /// a live stream nothing else can follow those blocks, so dropping the trailing ones is
+    /// exactly "forget what this attempt displayed".
+    StreamReset,
     ToolStart {
         name: String,
         args_preview: String,
@@ -158,6 +170,8 @@ pub struct Agent {
     max_steps: Option<u32>,
     /// Prompt + completion tokens allowed per turn, summed over its calls; `None` = unlimited.
     max_tokens: Option<u64>,
+    /// Send a failed model call again (see [`Agent::set_retry`]); on by default.
+    retry: bool,
 }
 
 impl Agent {
@@ -167,6 +181,7 @@ impl Agent {
             tools,
             max_steps: None,
             max_tokens: None,
+            retry: true,
         }
     }
 
@@ -181,6 +196,13 @@ impl Agent {
     /// [`AgentEvent::TokenLimit`].
     pub fn set_max_tokens(&mut self, max: Option<u64>) {
         self.max_tokens = max;
+    }
+
+    /// Whether a failed model call is sent again (transport errors and broken streams, at
+    /// most [`STREAM_MAX_ATTEMPTS`] tries). Headless runs turn it off: each try is a billed
+    /// request outside the token count, and a budgeted run must not repeat a call on its own.
+    pub fn set_retry(&mut self, retry: bool) {
+        self.retry = retry;
     }
 
     /// Replace the client in place (e.g. after re-resolving the Copilot connection).
@@ -243,8 +265,13 @@ impl Agent {
         let mut used: u64 = 0;
         // A call that reported no usage leaves --max-tokens uncheckable: no further call.
         let mut unmetered = false;
+        // Retries spent on the *current* model call: transient failures before anything
+        // reaches the UI are retried with backoff (see the two `continue 'step` sites).
+        // Reset after every successful call so each tool round gets a fresh budget.
+        let mut attempt = 0usize;
+        let max_attempts = if self.retry { STREAM_MAX_ATTEMPTS } else { 1 };
 
-        loop {
+        'step: loop {
             if cancel.load(Ordering::Relaxed) {
                 // Between steps every tool round is complete; they stay.
                 return Ok((history, last_usage, None));
@@ -299,9 +326,29 @@ impl Agent {
                 }
                 Some(Ok(src)) => src,
                 Some(Err(e)) => {
-                    // Every tool round so far is complete: keep it, so the turn can go on.
-                    let _ = tx.send(AgentEvent::Note(NoteKind::Error, format!("{e:#}")));
-                    return Ok((history, last_usage, None));
+                    // Transport-level failure (connect refused/timed out, TLS, send: no HTTP
+                    // answer to this request exists) may be sent again; an HTTP status is the
+                    // server's verdict on this request and fails at once. Either way every tool
+                    // round so far is complete and stays, so the turn can go on.
+                    if !is_transient_transport_error(&e) || attempt + 1 >= max_attempts {
+                        let _ = tx.send(AgentEvent::Note(NoteKind::Error, format!("{e:#}")));
+                        return Ok((history, last_usage, None));
+                    }
+                    attempt += 1;
+                    let retrying = wait_to_retry(
+                        &tx,
+                        "connection failed",
+                        &format!("{e:#}"),
+                        attempt,
+                        retry_backoff(attempt),
+                        &cancel,
+                    )
+                    .await;
+                    if !retrying {
+                        let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
+                        return Ok((history, last_usage, None));
+                    }
+                    continue 'step;
                 }
             };
 
@@ -346,6 +393,27 @@ impl Agent {
             }
 
             if let Some(err) = stream_err {
+                // A retry restarts the request from scratch; whatever this failed attempt
+                // already showed is discarded first (StreamReset), so the fresh stream never
+                // duplicates it. Tools have not run for this model call, so restarting is safe.
+                if attempt + 1 < max_attempts {
+                    let _ = tx.send(AgentEvent::StreamReset);
+                    attempt += 1;
+                    let retrying = wait_to_retry(
+                        &tx,
+                        "stream failed",
+                        &err,
+                        attempt,
+                        retry_backoff(attempt),
+                        &cancel,
+                    )
+                    .await;
+                    if !retrying {
+                        let _ = tx.send(AgentEvent::Note(NoteKind::Info, "cancelled".into()));
+                        return Ok((history, last_usage, None));
+                    }
+                    continue 'step;
+                }
                 // The partial answer is dropped; the complete tool rounds before it stay.
                 // os error 110/104: the TCP link died silently (VPN drop, sleep, Wi-Fi switch)
                 // and only the OS noticed. Say so — it is not a server or model failure.
@@ -360,6 +428,8 @@ impl Agent {
                 ));
                 return Ok((history, last_usage, None));
             }
+
+            attempt = 0; // this model call completed — the next one gets a fresh retry budget
 
             if cancel.load(Ordering::Relaxed) {
                 // Keep any partial assistant text so it is sent on the next turn and the
@@ -701,25 +771,6 @@ fn assistant_msg_with_calls(turn: &AssistantTurn) -> Value {
 }
 
 /// Most of a tool's output the UI keeps for display (the model still sees all of it).
-/// `fut`'s output, or `None` once `cancel` is set; the flag is checked every
-/// [`crate::openai::CANCEL_POLL`].
-async fn until_cancelled<T>(
-    fut: impl std::future::Future<Output = T>,
-    cancel: &AtomicBool,
-) -> Option<T> {
-    tokio::pin!(fut);
-    loop {
-        tokio::select! {
-            v = &mut fut => return Some(v),
-            () = tokio::time::sleep(crate::openai::CANCEL_POLL) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 const OUTPUT_KEEP_CHARS: usize = 8_000;
 
 /// Marker appended when [`cap_output`] actually cut something, so the UI never shows a
@@ -747,6 +798,10 @@ pub(crate) fn first_line(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn user(s: &str) -> Value {
         json!({ "role": "user", "content": s })
@@ -888,5 +943,422 @@ mod tests {
     fn truncate_chars_marks_cuts() {
         assert_eq!(truncate_chars("abc", 5), "abc");
         assert_eq!(truncate_chars("abcdef", 3), "abc…");
+    }
+
+    // ---- retry integration harness -------------------------------------------
+    //
+    // Tiny TCP servers playing a failing/flaky OpenAI-compatible endpoint on 127.0.0.1,
+    // so the whole run_turn path (connect → SSE parse → abort/recover) runs offline.
+
+    fn test_cfg() -> TurnConfig {
+        TurnConfig {
+            model: "m".into(),
+            params: SamplingParams {
+                temperature: 0.2,
+                top_p: 0.95,
+                top_k: None,
+                max_tokens: None,
+            },
+            system_prompt: "sys".into(),
+            reasoning_effort: None,
+        }
+    }
+
+    fn has_note(notes: &[(NoteKind, String)], kind: NoteKind, substr: &str) -> bool {
+        notes.iter().any(|(k, t)| *k == kind && t.contains(substr))
+    }
+
+    /// Run one turn against `url` and collect the notes the UI would have shown.
+    async fn drive(
+        url: &str,
+        tag: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> (Vec<Value>, Vec<(NoteKind, String)>) {
+        drive_with(url, tag, cancel, true).await
+    }
+
+    /// As [`drive`], with the agent's retry switch set to `retry`.
+    async fn drive_with(
+        url: &str,
+        tag: &str,
+        cancel: Arc<AtomicBool>,
+        retry: bool,
+    ) -> (Vec<Value>, Vec<(NoteKind, String)>) {
+        let root = std::env::temp_dir().join(format!("re-test-agent-retry-{tag}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = Agent::new(
+            LlmClient::new(url, ""),
+            Arc::new(Registry::new(root.clone(), &[])),
+        );
+        agent.set_retry(retry);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (history, _usage, _timing) = agent
+            .run_turn(vec![], "go", &test_cfg(), tx, cancel)
+            .await
+            .unwrap();
+        let mut notes = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Note(kind, text) = ev {
+                notes.push((kind, text));
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
+        (history, notes)
+    }
+
+    /// Read one HTTP request (headers + Content-Length body) off the socket and discard it.
+    async fn read_request(sock: &mut tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(split) = text.find("\r\n\r\n") {
+                let len = text[..split]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if text.len() >= split + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    const SSE_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    fn sse_answer(content: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    /// First `fail_first` connections are dropped without any answer (transport-level
+    /// failure); later ones reply with a canned finished SSE stream. Counts connections.
+    async fn flaky_server(fail_first: usize, answer: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                if counter.fetch_add(1, Ordering::Relaxed) < fail_first {
+                    drop(sock); // closed before any response → reqwest transport error
+                    continue;
+                }
+                tokio::spawn(async move {
+                    read_request(&mut sock).await;
+                    let _ = sock
+                        .write_all(format!("{SSE_HEAD}{}", sse_answer(answer)).as_bytes())
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (url, conns)
+    }
+
+    /// Holds each connection open for `hold`, then drops it without answering — a
+    /// cancel-settable window for the backoff test. Counts nothing by design.
+    async fn slow_drop_server(hold: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    read_request(&mut sock).await;
+                    tokio::time::sleep(hold).await;
+                    drop(sock);
+                });
+            }
+        });
+        url
+    }
+
+    /// Answers every request with `code` and a small JSON body. Counts connections.
+    async fn status_server(code: u16) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    read_request(&mut sock).await;
+                    let body = br#"{"error":"no"}"#;
+                    let head = format!(
+                        "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (url, conns)
+    }
+
+    /// First `truncate_first` connections send one complete token delta then hang up mid-body
+    /// (declared Content-Length far larger than what was written): the client parses the
+    /// token, then hits a stream error. Later connections answer with a canned finished SSE
+    /// stream. Counts connections.
+    async fn truncate_then_server(
+        truncate_first: usize,
+        answer: &'static str,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let truncate = counter.fetch_add(1, Ordering::Relaxed) < truncate_first;
+                tokio::spawn(async move {
+                    read_request(&mut sock).await;
+                    if truncate {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock
+                            .write_all(br#"data: {"choices":[{"delta":{"content":"partial"}}]}"#)
+                            .await;
+                        let _ = sock.write_all(b"\n\n").await;
+                    } else {
+                        let _ = sock
+                            .write_all(format!("{SSE_HEAD}{}", sse_answer(answer)).as_bytes())
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (url, conns)
+    }
+
+    /// Headless runs switch retry off: a failed call is reported once and never sent again,
+    /// since every try is a billed request outside the token count.
+    #[tokio::test]
+    async fn with_retry_off_a_failed_call_is_sent_once() {
+        let (url, conns) = flaky_server(1, "Hello").await;
+        let (history, notes) =
+            drive_with(&url, "no-retry", Arc::new(AtomicBool::new(false)), false).await;
+        assert_eq!(conns.load(Ordering::Relaxed), 1, "no second attempt");
+        assert_eq!(history.len(), 1, "only the user message: {history:?}");
+        assert!(!has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
+        assert!(
+            notes.iter().any(|(k, _)| *k == NoteKind::Error),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_connect_failure_is_retried_and_the_turn_recovers() {
+        let (url, conns) = flaky_server(1, "Hello").await;
+        let (history, notes) = drive(&url, "recover", Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            2,
+            "one failed attempt + one retry"
+        );
+        assert_eq!(
+            history
+                .last()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str),
+            Some("Hello")
+        );
+        assert!(has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
+        assert!(notes.iter().all(|(k, _)| *k == NoteKind::Info), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn http_rejection_is_final_and_never_retried() {
+        let (url, conns) = status_server(400).await;
+        let (history, notes) = drive(&url, "http400", Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "a 4xx verdict must not be re-sent"
+        );
+        assert!(has_note(&notes, NoteKind::Error, "HTTP 400"), "{notes:?}");
+        // the turn rolls back to just the user message — no dangling assistant entry
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].get("role").and_then(Value::as_str), Some("user"));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_failures_exhaust_the_budget_then_surface() {
+        // Every attempt shows a token then dies: still retried (StreamReset clears the shown
+        // text each time), but bounded — after the budget the failure surfaces as before.
+        let (url, conns) = truncate_then_server(usize::MAX, "never").await;
+        let (history, notes) = drive(
+            &url,
+            "midstream-exhausted",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(conns.load(Ordering::Relaxed), STREAM_MAX_ATTEMPTS);
+        assert!(
+            has_note(&notes, NoteKind::Error, "stream failed"),
+            "{notes:?}"
+        );
+        let retries: Vec<_> = notes
+            .iter()
+            .filter(|(k, t)| *k == NoteKind::Info && t.contains("retry"))
+            .collect();
+        assert_eq!(retries.len(), STREAM_MAX_ATTEMPTS - 1, "{notes:?}");
+        assert_eq!(history.len(), 1); // rolled back to the user message
+    }
+
+    #[tokio::test]
+    async fn mid_stream_failure_is_retried_and_the_answer_completes() {
+        // The disconnect happens *after* a token was shown: the retry still recovers, and
+        // history carries exactly the fresh answer — no duplicated "partial" prefix.
+        let (url, conns) = truncate_then_server(1, "Hello").await;
+        let (history, notes) =
+            drive(&url, "midstream-recover", Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(conns.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            history
+                .last()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str),
+            Some("Hello")
+        );
+        assert!(has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
+        assert!(notes.iter().all(|(k, _)| *k == NoteKind::Info), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_reset_precedes_the_retry_note() {
+        // Ordering is the whole point: the UI must clear the shown partial text *before* the
+        // retry announcement, or the retried answer would render below a stale duplicate.
+        let (url, _conns) = truncate_then_server(1, "Hello").await;
+        let root = std::env::temp_dir().join("re-test-agent-retry-order");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let agent = Agent::new(
+            LlmClient::new(&url, ""),
+            Arc::new(Registry::new(root.clone(), &[])),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_turn(
+                vec![],
+                "go",
+                &test_cfg(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+        let mut evs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            evs.push(ev);
+        }
+        std::fs::remove_dir_all(&root).ok();
+        let reset_at = evs
+            .iter()
+            .position(|e| matches!(e, AgentEvent::StreamReset));
+        let note_at = evs
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Note(NoteKind::Info, t) if t.contains("retry")));
+        let (reset_at, note_at) = (
+            reset_at.expect("a StreamReset"),
+            note_at.expect("a retry note"),
+        );
+        assert!(reset_at < note_at, "reset at {reset_at}, note at {note_at}");
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_then_the_failure_surfaces() {
+        let (url, conns) = flaky_server(usize::MAX, "never").await;
+        let (history, notes) = drive(&url, "exhausted", Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(conns.load(Ordering::Relaxed), STREAM_MAX_ATTEMPTS);
+        let retries: Vec<_> = notes
+            .iter()
+            .filter(|(k, t)| *k == NoteKind::Info && t.contains("retry"))
+            .collect();
+        assert_eq!(retries.len(), STREAM_MAX_ATTEMPTS - 1, "{notes:?}");
+        assert!(
+            has_note(&notes, NoteKind::Error, "cannot reach"),
+            "{notes:?}"
+        );
+        assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_retry_backoff_ends_the_turn_as_cancelled() {
+        // The server holds the connection 200 ms then drops it; Esc lands at 400 ms, inside the
+        // 1 s backoff before the retry (a cancel while the request is still opening ends the
+        // turn before any retry). The wait must abort as a cancellation: no retry, no error note.
+        let url = slow_drop_server(Duration::from_millis(200)).await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            setter.store(true, Ordering::Relaxed);
+        });
+        let (history, notes) = drive(&url, "cancel-backoff", cancel).await;
+        assert_eq!(history.len(), 1, "rolled back to the user message");
+        assert!(has_note(&notes, NoteKind::Info, "retry"), "{notes:?}");
+        assert!(has_note(&notes, NoteKind::Info, "cancelled"), "{notes:?}");
+        assert!(notes.iter().all(|(k, _)| *k == NoteKind::Info), "{notes:?}");
+    }
+
+    #[test]
+    fn retry_backoff_doubles_per_attempt() {
+        assert_eq!(retry_backoff(1), Duration::from_secs(1));
+        assert_eq!(retry_backoff(2), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn transport_classification_sees_reqwest_errors_only() {
+        // A real connect failure (nothing listens on port 1) carries reqwest::Error.
+        let llm = LlmClient::new("http://127.0.0.1:1", "");
+        let err = match llm
+            .chat_stream(
+                "m",
+                &[json!({"role": "user", "content": "x"})],
+                &[],
+                &test_cfg().params,
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("connecting to port 1 must fail"),
+            Err(e) => e,
+        };
+        assert!(is_transient_transport_error(&err), "{err:#}");
+        // An HTTP-status rejection is a plain message — never retried.
+        let plain = anyhow::anyhow!("chat request failed: HTTP 400: no");
+        assert!(!is_transient_transport_error(&plain));
+    }
+
+    #[tokio::test]
+    async fn sleep_cancellable_honours_the_flag() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        assert!(retry::sleep_cancellable(Duration::from_millis(120), &cancel).await);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+
+        cancel.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        assert!(!retry::sleep_cancellable(Duration::from_secs(30), &cancel).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must notice the flag promptly"
+        );
     }
 }

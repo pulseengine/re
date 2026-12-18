@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{READ_FILE_CAP_BYTES, Registry, resolve};
+use super::fsops::READ_FILE_CAP_BYTES;
+use super::{Registry, resolve};
 
 impl Registry {
     /// Registry for headless runs: only the built-ins named in `allow`, none when it is
@@ -28,8 +29,9 @@ impl Registry {
 
 /// Refuse a `path` argument that does not resolve inside `root`, or a file that is not
 /// regular or is over the size cap. A path that does not exist yet (a `write` target) is
-/// judged by its parent directory. "Not found" and "outside" share one message, so a
-/// refusal does not reveal what exists outside the workspace.
+/// judged by its nearest existing ancestor; the missing parts must be plain names. "Not
+/// found" and "outside" share one message, so a refusal does not reveal what exists outside
+/// the workspace.
 pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     let Some(p) = args.get("path").and_then(Value::as_str) else {
         return Ok(());
@@ -46,12 +48,7 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
         // It exists but does not resolve: a dangling or looping link. Judging its parent would
         // let a write follow the link anywhere.
         Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(refuse()),
-        Err(_) => {
-            let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
-                return Err(refuse());
-            };
-            parent.canonicalize().map_err(|_| refuse())?.join(name)
-        }
+        Err(_) => not_yet(&full).ok_or_else(refuse)?,
     };
     if !canon.starts_with(&root) {
         return Err(refuse());
@@ -69,22 +66,115 @@ pub(super) fn check(root: &Path, args: &Value) -> Result<(), String> {
     }
 }
 
-/// Write `bytes` to `path`, replacing it. Confined, a link as the last component is refused
-/// (O_NOFOLLOW), so a link swapped in after [`check`] cannot redirect the write.
-pub(super) fn write_file(path: &Path, bytes: &[u8], confined: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
-    o.write(true).create(true);
+/// Where a path that does not exist yet (a write target, maybe in new directories) would be:
+/// its nearest existing ancestor, resolved, with the missing names appended. Each missing part
+/// must be a plain name; a `..` ends the walk with `None`, and so does an ancestor that exists
+/// but does not resolve (a dangling link).
+fn not_yet(full: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = full;
+    loop {
+        missing.push(at.file_name()?);
+        let parent = at.parent()?;
+        if std::fs::symlink_metadata(parent).is_ok() {
+            let mut c = parent.canonicalize().ok()?;
+            c.extend(missing.iter().rev());
+            return Some(c);
+        }
+        at = parent;
+    }
+}
+
+/// What a confined tool opens a file for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Want {
+    Read,
+    /// Write, creating the file and any missing directory on the way.
+    Write,
+}
+
+/// Open `path` for a confined tool. Its place inside `root` is worked out again (a path that
+/// does not exist yet by its nearest existing ancestor); then, on unix, every component is
+/// opened from the workspace handle without following links. A link swapped in at any point
+/// after [`check`] stops the open instead of leading outside.
+pub(super) fn open_in(root: &Path, path: &Path, want: Want) -> std::io::Result<std::fs::File> {
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not inside the workspace",
+        )
+    };
+    let root = root.canonicalize()?;
+    let full: PathBuf = path.components().collect();
+    let canon = match full.canonicalize() {
+        Ok(c) => c,
+        Err(e) if want == Want::Read => return Err(e),
+        Err(_) if std::fs::symlink_metadata(&full).is_ok() => return Err(outside()),
+        Err(_) => not_yet(&full).ok_or_else(outside)?,
+    };
+    let rel = canon.strip_prefix(&root).map_err(|_| outside())?;
     #[cfg(unix)]
-    if confined {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+    {
+        super::beneath::open(&root, rel, want)
     }
     #[cfg(not(unix))]
-    let _ = confined;
-    let mut f = o.open(path)?;
-    if confined && links(&f.metadata()?) > 1 {
+    {
+        let _ = rel;
+        let mut o = std::fs::OpenOptions::new();
+        if want == Want::Write {
+            if let Some(p) = canon.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            o.write(true).create(true);
+        } else {
+            o.read(true);
+        }
+        o.open(&canon)
+    }
+}
+
+/// Read `path` as text. Confined (`Some(root)`), it is opened with [`open_in`], must have one
+/// name, and is read up to the size cap.
+pub(super) fn read_text(path: &Path, confined: Option<&Path>) -> std::io::Result<String> {
+    use std::io::Read;
+    let Some(root) = confined else {
+        return std::fs::read_to_string(path);
+    };
+    let f = open_in(root, path, Want::Read)?;
+    if links(&f.metadata()?) > 1 {
+        return Err(std::io::Error::other(
+            "hard link refused: the file has more than one name",
+        ));
+    }
+    let mut s = String::new();
+    f.take(READ_FILE_CAP_BYTES + 1).read_to_string(&mut s)?;
+    if s.len() as u64 > READ_FILE_CAP_BYTES {
+        return Err(std::io::Error::other(format!(
+            "file is larger than {READ_FILE_CAP_BYTES} bytes"
+        )));
+    }
+    Ok(s)
+}
+
+/// Write `bytes` to `path`, replacing it. Confined (`Some(root)`), the file and any missing
+/// directory are opened with [`open_in`], so nothing swapped in after [`check`] can redirect
+/// the write.
+pub(super) fn write_file(
+    path: &Path,
+    bytes: &[u8],
+    confined: Option<&Path>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    // Truncated only after the open file is checked, so a hard link cannot carry the write out.
+    let mut f = match confined {
+        Some(root) => open_in(root, path, Want::Write)?,
+        None => std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?,
+    };
+    if confined.is_some() && links(&f.metadata()?) > 1 {
         return Err(std::io::Error::other(
             "hard link refused: the file has more than one name",
         ));
@@ -241,6 +331,42 @@ mod tests {
         assert!(!target.exists(), "the write followed the link outside");
     }
 
+    /// A confined write may create new directories inside the workspace; a `..` among the
+    /// missing parts, or a dangling link on the way, is refused and creates nothing outside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_write_creates_new_directories_only_inside() {
+        let d = dirs("newdirs");
+        let reg = Registry::confined(d.root.clone(), &["write".into()]);
+        let o = reg
+            .run(
+                "write",
+                &json!({ "path": "new/deeper/f.txt", "content": "ok" }),
+            )
+            .await;
+        assert!(o.ok, "{}", o.output);
+        let made = std::fs::read_to_string(d.root.join("new/deeper/f.txt")).unwrap();
+        assert_eq!(made, "ok");
+        std::os::unix::fs::symlink(d.outside.join("gone"), d.root.join("dl")).unwrap();
+        for p in [
+            "nope/../../outside/x.txt",
+            "sub/../../outside/y.txt",
+            "dl/z/w.txt",
+        ] {
+            assert!(check(&d.root, &at(p)).is_err(), "{p}");
+            let o = reg
+                .run("write", &json!({ "path": p, "content": "PWNED" }))
+                .await;
+            assert!(!o.ok, "{p}: {}", o.output);
+        }
+        let out: Vec<_> = std::fs::read_dir(&d.outside).unwrap().flatten().collect();
+        assert_eq!(out.len(), 1, "only the planted secret is outside: {out:?}");
+        assert!(
+            !d.root.join("nope").exists(),
+            "a refused write made a directory"
+        );
+    }
+
     /// A hard link to an outside file resolves inside the workspace: read, write and edit
     /// refuse it, and the outside file is unchanged. A dangling link with a trailing `/` or
     /// `/.` is refused like the bare link.
@@ -281,7 +407,7 @@ mod tests {
             "search read the hard link: {}",
             o.output
         );
-        assert!(write_file(&d.root.join("hl"), b"PWNED", true).is_err());
+        assert!(write_file(&d.root.join("hl"), b"PWNED", Some(&d.root)).is_err());
         let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
         assert_eq!(kept, "secret\n");
         std::os::unix::fs::symlink(d.outside.join("none"), d.root.join("dangle")).unwrap();
@@ -297,10 +423,10 @@ mod tests {
         let d = dirs("nofollow");
         let link = d.root.join("swapped");
         std::os::unix::fs::symlink(d.outside.join("secret.txt"), &link).unwrap();
-        assert!(write_file(&link, b"PWNED", true).is_err());
+        assert!(write_file(&link, b"PWNED", Some(&d.root)).is_err());
         let kept = std::fs::read_to_string(d.outside.join("secret.txt")).unwrap();
         assert_eq!(kept, "secret\n");
-        write_file(&d.root.join("plain.txt"), b"ok", true).unwrap();
+        write_file(&d.root.join("plain.txt"), b"ok", Some(&d.root)).unwrap();
         assert_eq!(
             std::fs::read_to_string(d.root.join("plain.txt")).unwrap(),
             "ok"
@@ -391,6 +517,43 @@ mod tests {
         assert!(
             o.output.contains("CARGO"),
             "interactive runs keep the environment"
+        );
+    }
+
+    /// A confined run's curl gets only the shell's variables and the proxy and CA settings: a
+    /// planted token and cargo's variables do not reach the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confined_curl_gets_only_the_shell_and_proxy_variables() {
+        use crate::tools::bash::{CURL_ENV, SHELL_ENV, keep_only};
+        let d = dirs("curlenv");
+        let curl = Registry::confined(d.root.clone(), &["web_fetch".into()]).curl();
+        let set: Vec<String> = curl
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(set.iter().any(|k| k == "PATH"), "{set:?}");
+        for k in &set {
+            assert!(
+                SHELL_ENV.contains(&k.as_str()) || CURL_ENV.contains(&k.as_str()),
+                "{k}"
+            );
+        }
+        let mut env = tokio::process::Command::new("/usr/bin/env");
+        env.env("RE_API_TOKEN", "planted-0451");
+        keep_only(&mut env, &[SHELL_ENV, CURL_ENV]);
+        let out = String::from_utf8(env.output().await.unwrap().stdout).unwrap();
+        assert!(
+            !out.contains("planted-0451") && !out.contains("CARGO"),
+            "{out}"
+        );
+        assert!(out.contains("PATH="), "{out}");
+        let open = Registry::new(d.root.clone(), &["web_fetch".into()]).curl();
+        assert_eq!(
+            open.as_std().get_envs().count(),
+            0,
+            "interactive: inherited as before"
         );
     }
 

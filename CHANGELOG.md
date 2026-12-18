@@ -14,8 +14,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the full tool set (minus `task` — no recursive spawning) and edit files/run commands.
   Each subagent starts from a clean slate (its `task` text + `AGENTS.md` only, never the
   parent's conversation) and returns a single capped final answer, keeping token cost down
-  on both ends. Bounded by `[agent].max_parallel` (default 2, hard cap 8) and a 5-minute
-  per-subagent timeout; cancelled along with the rest of the turn on Esc. New config:
+  on both ends. Bounded by `[agent].max_parallel` (default 2, hard cap 8) and a 15-minute
+  per-subagent timeout whose expiry fails only that subagent; cancelled along with the rest
+  of the turn on Esc. New config:
   `[agent].subagents`, `[agent].max_parallel`, `[agent].scout_model` — `max_parallel` is
   also editable from the in-app Settings page (ctrl+s), validated against the hard cap.
 - **`re init --upgrade`**: migrates an existing config in place instead of refusing — renamed
@@ -24,6 +25,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   appended to `[agent].allow_tools`. Every change is printed; everything else in the file is
   preserved. Running it on a current config reports "already up to date" and writes nothing.
 - **Java language server**: `.java` files map to `jdtls` (Eclipse JDT LS) in the built-in table; it needs a JDK 17+ on `$PATH`. The README gains an "Installing language servers without sudo" section covering rust-analyzer, pyright/pylsp, gopls, jdtls and the npm-based TypeScript/CSS/HTML servers, all installed into user-owned directories.
+- **Automatic retry for transient stream failures**: long sessions no longer lose a whole
+  turn to a momentary blip. When a model call fails at the transport level (server restart,
+  VPN/Wi-Fi switch, connection dropped during prefill, thinking or mid-answer), `re` retries
+  it — up to 2 retries with 1 s/2 s backoff, each announced as an info line and interruptible
+  with Esc. If tokens were already on screen when the link died, a `StreamReset` event clears
+  the partial answer first so the retry's fresh text never duplicates it; nothing reaches
+  history until a stream completes, so restarting is always safe. HTTP status verdicts on the
+  request are never re-sent.
+- **`[server] stream_idle_secs`** (default 300): how long a streaming response may stay
+  silent between chunks before the turn treats it as stalled and fails (then retries) it.
+  Raise it for servers that buffer long thinking instead of streaming reasoning deltas —
+  they can be quiet for minutes mid-generation without being stuck.
 
 ### Changed
 
@@ -37,6 +50,32 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`web_fetch` results are trustworthy again**: search no longer scrapes Bing's HTML SERP first —
+  it reads Bing's *structured* endpoints (`search?format=rss`, then `format=json`), which carry the
+  real destination URL, so hits can no longer come back as undecoded `bing.com/ck/a…` redirects that
+  are useless for a follow-up fetch. HTML parsing (Bing and DuckDuckGo) remains only as a last
+  resort, and a search every provider blocked now names each failure instead of reporting "no
+  results". Page fetching got the same treatment: every redirect hop is resolved and checked for
+  public addresses before curl is pinned to it (`--resolve`, so DNS cannot change between check and
+  use), bodies are capped at 5 MB, and non-document responses (images, PDFs) are refused instead of
+  dumped as mojibake.
+- **Fetched pages no longer come back empty or full of chrome**: the HTML → text reader desynced on
+  a `<` inside `<script>`/`<style>` code (`if (a < b)`), which silently discarded every line after
+  it; comments were skipped to the *wrong* terminator and could swallow the `<title>` plus all markup
+  between two comments; void elements (`<meta>`, `<input>`, `<path/>`) stayed on the element stack, so
+  a dropped ancestor like `<form>` or `<svg>` never closed and ate the rest of the page. All three are
+  fixed (with tests built from a real mdBook page), and the reader now prefers a page's
+  `<main>`/`<article>` region over the surrounding header/sidebar/footer chrome, falling back to the
+  whole document when that region holds too little text.
+- **Real pages were misreported as bot challenges**: the challenge detector matched the bare word
+  "captcha", which appears in the markup of ordinary large pages (Wikipedia, GitHub), so fetching them
+  failed with "answered with a bot challenge" despite an HTTP 200 and full content. Only unambiguous
+  interstitial markers count now, and only inside a small body — challenges are tiny, articles are not.
+- **A timed-out subagent no longer cancels the whole turn**: the `task` tool's per-subagent
+  wall-clock cap used to flip the parent turn's *shared* cancel flag, so one slow subagent
+  aborted every sibling and the user's entire turn (Esc semantics) — the design doc always
+  promised "siblings are unaffected"; now expiry drops only that subagent's request. The cap
+  itself grew from 5 to 15 minutes, since a single bash call can burn five by design.
 - Language-server refresh after `bash` edits now covers every built-in extension: `.go`, `.java`, `.css`, `.scss`, `.less`, `.html`, `.htm`, `.mjs`, `.cjs` were missing from the mtime watch list, so servers never saw files changed via `sed`/code generators.
 - A dropped network connection (VPN disconnect, laptop sleep, Wi-Fi switch) could take the OS up to ~15 minutes to notice (`os error 110`, ETIMEDOUT) before the stream errored. The HTTP client now sets a 15 s TCP keepalive, and the error note explains the cause instead of looking like a server failure.
 
