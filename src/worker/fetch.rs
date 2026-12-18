@@ -9,7 +9,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,7 @@ pub async fn fetch(source: &Source, repo: &str, run_id: u64) -> Result<Fetched> 
     hub.require_public(repo).await?;
     let mut counts = Counts::default();
     let mut clean = |text: &str| {
-        let (out, n) = scrub(text);
+        let (out, n) = scrub(&plain(text));
         counts.add(&n);
         out
     };
@@ -124,7 +124,7 @@ pub async fn fetch(source: &Source, repo: &str, run_id: u64) -> Result<Fetched> 
         out.push(JobLog {
             name: clean(&job.name),
             failing_steps: steps.map(|s| clean(&s.name)).collect(),
-            log: clean(&plain(&String::from_utf8_lossy(&raw))),
+            log: clean(&String::from_utf8_lossy(&raw)),
         });
     }
     Ok(Fetched {
@@ -137,15 +137,58 @@ pub async fn fetch(source: &Source, repo: &str, run_id: u64) -> Result<Fetched> 
     })
 }
 
-/// A log as plain text: no colour codes, no other control characters, and no timestamp at the
-/// start of a line. This comes before the scrubber, so a code inside a token cannot hide it.
-fn plain(log: &str) -> String {
-    static CODE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("a fixed pattern"));
+/// A merged pull request, scrubbed: what the eval's judge sees of the fix.
+#[derive(Debug, Clone)]
+pub struct FixPr {
+    pub title: String,
+    pub body: String,
+    pub diff: String,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    title: String,
+    body: Option<String>,
+    merged: bool,
+}
+
+/// Fetch pull request `number` of `repo`; refused unless it was merged.
+pub async fn fix_pr(source: &Source, repo: &str, number: u64) -> Result<FixPr> {
+    let hub = Hub::new(source)?;
+    hub.require_public(repo).await?;
+    let path = format!("/repos/{repo}/pulls/{number}");
+    let pull: Pull = hub.json(&path).await?;
+    if !pull.merged {
+        bail!("pull request {number} is not merged");
+    }
+    let diff = hub.get_as(&path, "application/vnd.github.diff").await?;
+    let diff = whole(diff, source.max_log_bytes).await?;
+    let clean = |text: &str| scrub(&plain(text)).0;
+    Ok(FixPr {
+        title: clean(&pull.title),
+        body: clean(&pull.body.unwrap_or_default()),
+        diff: clean(&String::from_utf8_lossy(&diff)),
+    })
+}
+
+/// Outside text as plain text: no terminal codes (ECMA-48: control sequences, operating system
+/// commands, short escapes), no other control characters, and no timestamp at the start of a
+/// line. A bare carriage return ends a line, as it does on a terminal. This comes before the
+/// scrubber, so nothing inside or right before a token can hide it.
+fn plain(text: &str) -> String {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\x1b\[[0-?]*[ -/]*[@-~]",
+            r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?",
+            r"|\x1b[ -/]*[0-~]"
+        ))
+        .expect("a fixed pattern")
+    });
     static STAMP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ?").expect("a fixed pattern")
     });
-    let text = CODE.replace_all(log, "");
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = CODE.replace_all(&text, "");
     let text: String = text
         .chars()
         .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || *c == '\u{feff}'))
@@ -234,20 +277,13 @@ impl<'a> Hub<'a> {
 
     /// A job's raw log, at most `max` bytes.
     async fn log(&self, repo: &str, job: u64, max: usize) -> Result<Vec<u8>> {
-        let mut r = self
-            .get(&format!("/repos/{repo}/actions/jobs/{job}/logs"))
-            .await?;
-        if !r.status().is_success() {
-            bail!("the log of job {job}: HTTP {}", r.status().as_u16());
-        }
-        let mut out = Vec::new();
-        while let Some(chunk) = r.chunk().await.map_err(hidden)? {
-            if out.len() + chunk.len() > max {
-                bail!("the logs of this run are larger than the limit");
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        whole(
+            self.get(&format!("/repos/{repo}/actions/jobs/{job}/logs"))
+                .await?,
+            max,
+        )
+        .await
+        .with_context(|| format!("the log of job {job}"))
     }
 
     async fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -255,15 +291,34 @@ impl<'a> Hub<'a> {
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
+        self.get_as(path, "application/vnd.github+json").await
+    }
+
+    async fn get_as(&self, path: &str, accept: &str) -> Result<reqwest::Response> {
         let mut req = self
             .http
             .get(format!("{}{path}", self.source.api))
-            .header("Accept", "application/vnd.github+json");
+            .header("Accept", accept);
         if !self.source.token.is_empty() {
             req = req.bearer_auth(&self.source.token);
         }
         req.send().await.map_err(hidden)
     }
+}
+
+/// A successful answer's whole body; refused when it is over `max` bytes.
+async fn whole(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    if !r.status().is_success() {
+        bail!("GitHub answered HTTP {}", r.status().as_u16());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(hidden)? {
+        if out.len() + chunk.len() > max {
+            bail!("the text is larger than the limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn body<T: serde::de::DeserializeOwned>(r: reqwest::Response) -> Result<T> {

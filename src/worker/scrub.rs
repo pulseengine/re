@@ -68,25 +68,37 @@ static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
 /// To the end of the line: a header's value can hold quotes of its own.
 static AUTH: LazyLock<Regex> =
     LazyLock::new(|| re(r#"(?i)(authorization\\*["']?\s*[:=]\s*)[^\r\n]+"#));
-/// With a colon, up to the last `@`: a password can hold `@` and `/`.
-static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\s@:"'<>]*:[^\s"'<>]*|[^/\s@"'<>]+)@"#)
-});
-/// A value named as a secret, whatever it looks like. It does not start with a colon: that is
-/// a Rust path (`signature::keyless`).
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    re(concat!(
-        r#"(?i)((?:passw(?:or)?d|passphrase)[\w-]*\\*["']?\s*[:=]\s*\\*["']?)[^\s"'`,;&<>\\:=][^\s"'`,;&<>\\]*"#,
-        r#"|((?:(?:secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signature)"#,
-        r#"[\w-]*\\*["']?\s*[:=]|\b(?:key|sig)=)\s*\\*["']?)[^\s"'`,;&<>\\:=][^\s"'`,;&<>\\]{7,}"#
-    ))
+/// With a colon, up to the last `@` before a space: a password can hold `@`, `/` and quotes.
+static URL_PASSWORD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\s@:]*:\S*|[^/\s@]+)@"));
+const PASSWORD: &str = r"(?:passw(?:or)?d|passphrase)[\w-]*";
+const SECRET: &str = concat!(
+    r"(?:secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signature)",
+    r"[\w-]*"
+);
+/// Values named as a secret, whatever they look like. A quoted value goes up to its quote, and
+/// one after `=` up to the next space. After a colon, a secret that is not a password needs
+/// eight characters, so `unexpected token: x` stays; a second colon makes it a Rust path
+/// (`signature::keyless`).
+static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let name = format!(r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?\s*"#);
+    vec![
+        re(&format!(r#"{name}[:=]\s*\\*")[^"\r\n]+"#)),
+        re(&format!(r#"{name}[:=]\s*\\*')[^'\r\n]+"#)),
+        re(&format!(r#"{name}=\s*)[^\s"'<=]\S*"#)),
+        re(&format!(r#"(?i)({PASSWORD}\\*["']?\s*:\s*)[^\s"'`<:]\S*"#)),
+        re(&format!(
+            r#"(?i)({SECRET}\\*["']?\s*:\s*)[^\s"'`<:]\S{{7,}}"#
+        )),
+        re(r#"(?i)(\b(?:key|sig)=)[^\s"'<=]\S{7,}"#),
+    ]
 });
 static UUID: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"));
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}",
-        r"|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}",
+        r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}",
+        r"|\bsk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}",
         r"|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)"
     ))
 });
@@ -125,10 +137,11 @@ pub fn scrub(log: &str) -> (String, Counts) {
             Some("<credential>".into())
         });
     }
-    s = replace(&NAMED, &s, &mut n.credentials, |c| {
-        let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
-        Some(format!("{name}<credential>"))
-    });
+    for named in NAMED.iter() {
+        s = replace(named, &s, &mut n.credentials, |c| {
+            Some(format!("{}<credential>", &c[1]))
+        });
+    }
     s = replace(&EMAIL, &s, &mut n.emails, |_| Some("<email>".into()));
     s = replace(&HOME, &s, &mut n.home_paths, |c| {
         Some(format!("{}<user>", &c[1]))
@@ -195,41 +208,51 @@ fn is_public(host: &str) -> bool {
 }
 
 /// `run` with its random-looking parts masked; `None` when it has none. Base64 can hold `/`, so
-/// the run is judged whole first, then each part between slashes.
+/// every stretch of [`MIN_RANDOM`] characters is judged across slashes, and each part between
+/// slashes that such a stretch touches goes. A path before a key cannot hide it that way.
 fn mask_random(run: &str) -> Option<String> {
-    let mask = || "<credential>".to_string();
-    if run.contains('/') && changes_like_base64(run) {
-        return Some(mask());
-    }
-    let parts: Vec<String> = run
-        .split('/')
-        .map(|p| {
-            if p.len() >= MIN_RANDOM && looks_random(p) {
-                mask()
-            } else {
-                p.to_string()
+    let mut random = vec![false; run.len()];
+    if run.contains('/') {
+        for (at, w) in run.as_bytes().windows(MIN_RANDOM).enumerate() {
+            if changes_like_base64(w) {
+                random[at..at + MIN_RANDOM].fill(true);
             }
-        })
-        .collect();
-    let out = parts.join("/");
-    (out != run).then_some(out)
+        }
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let (mut at, mut masked) = (0, false);
+    for part in run.split('/') {
+        let touched = random[at..at + part.len()].contains(&true);
+        at += part.len() + 1;
+        if !(touched || part.len() >= MIN_RANDOM && looks_random(part)) {
+            out.push(part);
+        } else {
+            masked = true;
+            if out.last() != Some(&MASK) {
+                out.push(MASK);
+            }
+        }
+    }
+    masked.then(|| out.join("/"))
 }
+
+const MASK: &str = "<credential>";
 
 /// The shortest string judged by its look.
 const MIN_RANDOM: usize = 32;
 
-/// Letters of both cases and digits that change class at three of ten steps or more. Random
-/// base64 changes at six of ten; a path, even with capitals and digits, at one or two.
-fn changes_like_base64(s: &str) -> bool {
-    let class = |c: char| match c {
-        'a'..='z' => 1,
-        'A'..='Z' => 2,
-        '0'..='9' => 3,
+/// Letters of both cases and digits that change class at four of ten steps or more. Random
+/// base64 changes at six of ten; a path with capitals and digits, at three at most.
+fn changes_like_base64(s: &[u8]) -> bool {
+    let class = |c: &u8| match c {
+        b'a'..=b'z' => 1,
+        b'A'..=b'Z' => 2,
+        b'0'..=b'9' => 3,
         _ => 0,
     };
-    let classes: Vec<u8> = s.chars().map(class).filter(|&c| c != 0).collect();
+    let classes: Vec<u8> = s.iter().map(class).filter(|&c| c != 0).collect();
     let changes = classes.windows(2).filter(|w| w[0] != w[1]).count();
-    (1..=3).all(|c| classes.contains(&c)) && changes * 10 >= classes.len() * 3
+    (1..=3).all(|c| classes.contains(&c)) && changes * 10 >= classes.len() * 4
 }
 
 /// Whether a string of [`MIN_RANDOM`] or more characters looks like a key and not like a name:

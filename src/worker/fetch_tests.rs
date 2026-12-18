@@ -157,7 +157,7 @@ async fn logs_over_the_limit_are_refused_and_at_the_limit_pass() {
         "12345"
     );
     w.source.max_log_bytes = 4;
-    let e = fetch(&w.source, "o/r", 7).await.unwrap_err().to_string();
+    let e = format!("{:#}", fetch(&w.source, "o/r", 7).await.unwrap_err());
     assert!(e.contains("larger than the limit"), "{e}");
 }
 
@@ -168,4 +168,20 @@ async fn a_redirect_elsewhere_is_not_followed_and_its_url_is_not_told() {
     let e = format!("{:#}", fetch(&w.source, "o/r", 7).await.unwrap_err());
     assert!(!e.contains("SIGNED"), "{e}");
     assert!(w.storage.lock().unwrap().is_empty());
+}
+
+#[test]
+fn terminal_codes_cannot_hide_or_split_a_token() {
+    let id = format!("{}{}", "AKIA", "ABCDEFGH12345678");
+    let (a, b) = id.split_at(9);
+    for text in [
+        format!("x\r{id}"),
+        format!("\x1b(B{id}"),
+        format!("{a}\x1b[1;31m{b}"),
+        format!("{a}\x1b[>4;2m{b}"),
+        format!("{a}\x1b]0;title\x07{b}"),
+    ] {
+        let out = scrub(&plain(&text)).0;
+        assert!(out.ends_with("<credential>"), "{text:?} gave {out:?}");
+    }
 }

@@ -163,3 +163,36 @@ fn a_url_password_goes_with_its_host() {
     let package = "https://registry.npmjs.org/@scope/name";
     assert_eq!(one(package), package);
 }
+
+#[test]
+fn a_named_secret_goes_whole() {
+    for log in [
+        "password=\"two words; a&b, rest\"",
+        "token='two words rest'",
+        "DB_PASSWORD=a&b;c,rest",
+        "api_key=rest",
+        "token=:rest",
+    ] {
+        gone(log, "rest");
+    }
+}
+
+#[test]
+fn a_url_password_with_quotes_or_brackets_goes() {
+    for pw in ["p'w", "p\"w", "p<w>"] {
+        let url = format!("https://me:{pw}@github.com/x");
+        assert_eq!(one(&url), "https://<credential>@github.com/x");
+    }
+}
+
+#[test]
+fn a_path_before_a_key_does_not_hide_it() {
+    let key = ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/");
+    let path = "a/long/path/that/holds/only/plain/lower/case/words/in/it";
+    gone(&format!("{path}/{key}"), "K7MDENG");
+}
+
+#[test]
+fn a_token_right_after_a_word_goes() {
+    gone(&format!("x{}{}", "AKIA", "ABCDEFGH12345678"), "ABCDEFGH");
+}
