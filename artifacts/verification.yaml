@@ -133,6 +133,24 @@ artifacts:
       - type: verifies
         target: REQ-EXEC-009
 
+  - id: VER-WORKER-001
+    type: verification
+    title: Only a listed, public repository is read, checked again before the logs
+    status: draft
+    description: >
+      Against local stand-ins for GitHub's API and its log storage: a private, a missing, an
+      unlisted and a malformed repository get one refusal; a repository that turns private
+      before the download is refused; the token stays with the API host; a redirect to
+      another host is not followed and its signed URL is not in the error; logs over the
+      size limit are refused. Not covered: the fetcher in its own zwinger profile.
+    fields:
+      method: automated-test
+      test-name: private_missing_and_unlisted_repositories_get_one_refusal, a_repository_gone_private_before_the_download_is_refused, the_token_goes_to_the_api_and_never_to_the_storage_host, a_redirect_elsewhere_is_not_followed_and_its_url_is_not_told, logs_over_the_limit_are_refused_and_at_the_limit_pass
+      test-location: src/worker/fetch_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-001
+
   - id: VER-WORKER-002
     type: verification
     title: Logs are scrubbed by class, and what a diagnosis needs stays
@@ -140,13 +158,13 @@ artifacts:
     description: >
       Partial: credentials, home paths, runner, machine and host names, IP addresses and
       e-mail addresses are replaced and counted per class; test names, source positions,
-      package versions and marked sha256 digests stay. Not covered: that no log reaches the
-      workspace except through the scrubber, and the counts in the worker's result; both
-      need the fetcher.
+      package versions and marked sha256 digests stay. The fetcher returns logs, job names and step names only
+      scrubbed. Not covered: a one-word host name outside a URL and a short unnamed secret,
+      which the scrubber cannot tell from text; the counts in the worker's result.
     fields:
       method: automated-test
-      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay
-      test-location: src/worker/scrub_tests.rs
+      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
+      test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs
     links:
       - type: verifies
         target: REQ-WORKER-002
