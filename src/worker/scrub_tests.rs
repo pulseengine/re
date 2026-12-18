@@ -1,0 +1,96 @@
+//! Tests for the log scrubber. Secrets are built at run time, so no scanner finds one here.
+
+use super::*;
+
+fn one(log: &str) -> String {
+    scrub(log).0
+}
+
+#[test]
+fn every_class_is_replaced_and_counted() {
+    let token = format!("ghp_{}", "aB3".repeat(12));
+    let log = format!(
+        "token {token}\nmkdir '/home/alice/x'\nfetch https://build.example.lan/a\n\
+         from 192.0.2.7\nby bob@example.org\n"
+    );
+    let (out, n) = scrub(&log);
+    for gone in [token.as_str(), "alice", "example.lan", "192.0.2.7", "bob@"] {
+        assert!(!out.contains(gone), "{gone} is left in:\n{out}");
+    }
+    let want = Counts {
+        credentials: 1,
+        home_paths: 1,
+        hosts: 1,
+        ips: 1,
+        emails: 1,
+    };
+    assert_eq!(n, want);
+}
+
+#[test]
+fn credentials_go_in_every_shape() {
+    let hex = "0123456789abcdef".repeat(2);
+    let mixed = "Zk3vQ9xT7bLm2RpW8sYc4HnD6fGjA1eU";
+    let key = format!(
+        "-----BEGIN {0}-----\nMIIabc\n-----END {0}-----",
+        "PRIVATE KEY"
+    );
+    for (log, secret) in [
+        ("Authorization: Bearer short-one".to_string(), "short-one"),
+        ("git clone https://me:pw@github.com/a/b".to_string(), "pw@"),
+        (format!("key={hex}"), hex.as_str()),
+        (format!("key={mixed}"), mixed),
+        (key, "MIIabc"),
+    ] {
+        let (out, n) = scrub(&log);
+        assert!(!out.contains(secret), "{secret} is left in: {out}");
+        assert_eq!(n.credentials, 1, "{out}");
+    }
+}
+
+#[test]
+fn an_unfinished_key_block_goes_to_the_end_of_the_log() {
+    let log = format!("a\n-----BEGIN {}-----\nMIIabc\nMIIdef", "PRIVATE KEY");
+    assert_eq!(one(&log), "a\n<credential>");
+}
+
+#[test]
+fn runner_and_machine_names_go() {
+    let (out, n) = scrub("Runner name: 'box-7'\nMachine name: 'box'\n");
+    assert_eq!(out, "Runner name: <host>\nMachine name: <host>\n");
+    assert_eq!(n.hosts, 2);
+}
+
+#[test]
+fn what_a_diagnosis_needs_stays() {
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let log = format!(
+        "test a_stop_reaches_re_through_zwinger_and_the_final_record_comes_back ... FAILED\n\
+         panicked at src/worker/run_tests.rs:338:5:\n\
+         error[E0277]: the type `[u8]` cannot be indexed by `std::ops::Range<u64>`\n\
+         wasmtime@49.0.1 requires rustc 1.96.0\n\
+         warning: wasmtime 49.0.1 needs rustc 1.96.0, Process exit code 101\n\
+         at 12:34:56 get https://static.crates.io/crates/a\n{digest}\n"
+    );
+    assert_eq!(scrub(&log), (log.clone(), Counts::default()));
+}
+
+#[test]
+fn a_lookalike_of_a_public_host_goes() {
+    assert_eq!(one("https://evilgithub.com/x"), "https://<host>/x");
+    assert_eq!(one("https://github.com.evil.net/x"), "https://<host>/x");
+}
+
+#[test]
+fn scrubbing_twice_changes_nothing_more() {
+    let (once, _) = scrub("https://me:pw@git.example.lan/ 2001:db8::1 /Users/alice/re");
+    assert_eq!(one(&once), once);
+}
+
+#[test]
+fn addresses_go_and_rust_paths_stay() {
+    assert_eq!(one("from 2001:db8::1: refused"), "from <ip>: refused");
+    assert_eq!(one("ip:2001:db8::1"), "ip:<ip>");
+    assert_eq!(one("[::1]:80 fe80::"), "[<ip>]:80 <ip>");
+    assert_eq!(one("std::ops::Range and a::b"), "std::ops::Range and a::b");
+}

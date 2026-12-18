@@ -7,5 +7,6 @@ pub mod meter;
 pub mod preflight;
 pub mod profile;
 pub mod run;
+pub mod scrub;
 pub mod shape;
 pub mod worktree;

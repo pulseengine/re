@@ -133,6 +133,24 @@ artifacts:
       - type: verifies
         target: REQ-EXEC-009
 
+  - id: VER-WORKER-002
+    type: verification
+    title: Logs are scrubbed by class, and what a diagnosis needs stays
+    status: draft
+    description: >
+      Partial: credentials, home paths, runner, machine and host names, IP addresses and
+      e-mail addresses are replaced and counted per class; test names, source positions,
+      package versions and marked sha256 digests stay. Not covered: that no log reaches the
+      workspace except through the scrubber, and the counts in the worker's result; both
+      need the fetcher.
+    fields:
+      method: automated-test
+      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay
+      test-location: src/worker/scrub_tests.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-002
+
   - id: VER-WORKER-003
     type: verification
     title: Quoted evidence is checked verbatim against the log
