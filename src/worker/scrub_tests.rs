@@ -94,3 +94,72 @@ fn addresses_go_and_rust_paths_stay() {
     assert_eq!(one("[::1]:80 fe80::"), "[<ip>]:80 <ip>");
     assert_eq!(one("std::ops::Range and a::b"), "std::ops::Range and a::b");
 }
+
+/// `secret` in `log` is gone after the scrub.
+fn gone(log: &str, secret: &str) {
+    let (out, n) = scrub(log);
+    assert!(!out.contains(secret), "{secret} is left in: {out}");
+    assert!(n.credentials > 0, "{out}");
+}
+
+#[test]
+fn a_key_with_slashes_goes_and_a_path_stays() {
+    let aws = ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/");
+    gone(&format!("found {aws} here"), "K7MDENG");
+    let path = "target/debug/build/LibFoo2/src/generated/Parser10/mod.rs";
+    assert_eq!(one(path), path);
+}
+
+#[test]
+fn a_named_secret_goes_whatever_it_looks_like() {
+    for log in [
+        "password=hunter2",
+        "DB_PASSWORD: \"hunter2\"",
+        "API_TOKEN=hunter2-hunter2",
+        "{\\\"client_secret\\\": \\\"hunter2hunter2\\\"}",
+        "/blob?sv=1&sig=hunter2%2Bhunter2",
+    ] {
+        gone(log, "hunter2");
+    }
+    let path = "test signature::keyless::pinning::rejects_a_bad_leaf ... FAILED";
+    assert_eq!(one(path), path);
+    let diagnostic = "error: unexpected token: `}` in a list";
+    assert_eq!(one(diagnostic), diagnostic);
+}
+
+#[test]
+fn a_header_value_goes_to_the_end_of_its_line() {
+    gone("Authorization: Token token=\"abc\", id=\"xyz\"", "xyz");
+    gone("{\\\"Authorization\\\": \\\"Bearer abc\\\"}", "abc");
+    assert!(one("Authorization: Bearer abc\nnext line").ends_with("\nnext line"));
+}
+
+#[test]
+fn an_armored_key_block_goes() {
+    let b = "PGP PRIVATE KEY BLOCK";
+    gone(
+        &format!("-----BEGIN {b}-----\nlQOYabc\n-----END {b}-----"),
+        "lQOYabc",
+    );
+}
+
+#[test]
+fn separated_secrets_go() {
+    let hex = "0123456789abcdef".repeat(2);
+    gone(&format!("prefix_{hex}"), &hex);
+    gone("id 01234567-89ab-cdef-0123-456789abcdef", "89ab-cdef");
+    gone("k 8f3a-91c2_77be-04d5_6a1f-e920_3b7c-58d4", "91c2_77be");
+}
+
+#[test]
+fn a_url_password_goes_with_its_host() {
+    for url in [
+        "https://me:p@ss/w0rd@buildbox/x",
+        "https://tok@buildbox/x",
+        "https://:pw@git.corp.example/x",
+    ] {
+        assert_eq!(one(url), "https://<credential>@<host>/x");
+    }
+    let package = "https://registry.npmjs.org/@scope/name";
+    assert_eq!(one(package), package);
+}

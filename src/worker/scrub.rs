@@ -6,6 +6,8 @@
 //! - the user's name in home paths, and the runner and machine names the runner prints;
 //! - e-mail addresses, IP addresses, and host names outside [`PUBLIC_HOSTS`].
 //!
+//! Not found: a host name of one word outside a URL, and a short secret that nothing names.
+//!
 //! Digests marked `sha256:` stay: a checksum mismatch cannot be diagnosed without them.
 //! Every other long hex string goes, commit ids included, because a secret can be hex too.
 
@@ -42,17 +44,45 @@ pub struct Counts {
     pub emails: usize,
 }
 
+impl Counts {
+    /// Add the counts of another text.
+    pub fn add(&mut self, other: &Counts) {
+        self.credentials += other.credentials;
+        self.home_paths += other.home_paths;
+        self.hosts += other.hosts;
+        self.ips += other.ips;
+        self.emails += other.emails;
+    }
+}
+
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a fixed pattern compiles")
 }
 
 static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)")
+    re(concat!(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?",
+        r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)"
+    ))
 });
+/// To the end of the line: a header's value can hold quotes of its own.
 static AUTH: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?i)(authorization["']?\s*[:=]\s*["']?)[^\r\n"']+"#));
-static URL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| re(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@"));
+    LazyLock::new(|| re(r#"(?i)(authorization\\*["']?\s*[:=]\s*)[^\r\n]+"#));
+/// With a colon, up to the last `@`: a password can hold `@` and `/`.
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\s@:"'<>]*:[^\s"'<>]*|[^/\s@"'<>]+)@"#)
+});
+/// A value named as a secret, whatever it looks like. It does not start with a colon: that is
+/// a Rust path (`signature::keyless`).
+static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r#"(?i)((?:passw(?:or)?d|passphrase)[\w-]*\\*["']?\s*[:=]\s*\\*["']?)[^\s"'`,;&<>\\:=][^\s"'`,;&<>\\]*"#,
+        r#"|((?:(?:secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signature)"#,
+        r#"[\w-]*\\*["']?\s*[:=]|\b(?:key|sig)=)\s*\\*["']?)[^\s"'`,;&<>\\:=][^\s"'`,;&<>\\]{7,}"#
+    ))
+});
+static UUID: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"));
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}",
@@ -60,7 +90,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         r"|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)"
     ))
 });
-static LONG: LazyLock<Regex> = LazyLock::new(|| re(r"(sha256:)?([A-Za-z0-9+_-]{32,}={0,2})"));
+static LONG: LazyLock<Regex> = LazyLock::new(|| re(r"(sha256:)?([A-Za-z0-9+/%_-]{32,}={0,2})"));
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b"));
 static HOME: LazyLock<Regex> =
@@ -70,7 +100,7 @@ static IPV4: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{1,3}(?:\.\d{1,3}){3}\b
 /// A whole word with two or more colons, so no part of a Rust path (`std::ops`) is taken alone.
 static IPV6: LazyLock<Regex> = LazyLock::new(|| re(r"\w*(?:(?:::?\w+)+(?:::)?|::)"));
 static URL_HOST: LazyLock<Regex> =
-    LazyLock::new(|| re(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([A-Za-z0-9.-]+)"));
+    LazyLock::new(|| re(r"([a-zA-Z][a-zA-Z0-9+.-]*://(?:<credential>@)?)([A-Za-z0-9.-]+)"));
 static BARE_HOST: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)\b(?:[a-z0-9-]+\.)+",
@@ -90,8 +120,14 @@ pub fn scrub(log: &str) -> (String, Counts) {
             Some(format!("{}<credential>{at}", &c[1]))
         });
     }
-    s = replace(&TOKEN, &s, &mut n.credentials, |_| {
-        Some("<credential>".into())
+    for whole in [&TOKEN, &UUID] {
+        s = replace(whole, &s, &mut n.credentials, |_| {
+            Some("<credential>".into())
+        });
+    }
+    s = replace(&NAMED, &s, &mut n.credentials, |c| {
+        let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+        Some(format!("{name}<credential>"))
     });
     s = replace(&EMAIL, &s, &mut n.emails, |_| Some("<email>".into()));
     s = replace(&HOME, &s, &mut n.home_paths, |c| {
@@ -101,7 +137,10 @@ pub fn scrub(log: &str) -> (String, Counts) {
         Some(format!("{}<host>", &c[1]))
     });
     s = replace(&LONG, &s, &mut n.credentials, |c| {
-        (c.get(1).is_none() && looks_random(&c[2])).then(|| "<credential>".into())
+        if c.get(1).is_some() {
+            return None;
+        }
+        mask_random(&c[2])
     });
     s = replace(&IPV4, &s, &mut n.ips, |c| {
         c[0].parse::<IpAddr>().is_ok().then(|| "<ip>".into())
@@ -155,21 +194,61 @@ fn is_public(host: &str) -> bool {
     })
 }
 
-/// Whether a string of 32 or more characters looks like a key and not like a name: all hex;
-/// or letters of both cases with digits; or letters and at least four digits with no
-/// separator. The last two also need at least 3.5 bits of entropy per character. Test and
-/// crate names (`a_stop_reaches_re_through_zwinger`) are none of these.
+/// `run` with its random-looking parts masked; `None` when it has none. Base64 can hold `/`, so
+/// the run is judged whole first, then each part between slashes.
+fn mask_random(run: &str) -> Option<String> {
+    let mask = || "<credential>".to_string();
+    if run.contains('/') && changes_like_base64(run) {
+        return Some(mask());
+    }
+    let parts: Vec<String> = run
+        .split('/')
+        .map(|p| {
+            if p.len() >= MIN_RANDOM && looks_random(p) {
+                mask()
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
+    let out = parts.join("/");
+    (out != run).then_some(out)
+}
+
+/// The shortest string judged by its look.
+const MIN_RANDOM: usize = 32;
+
+/// Letters of both cases and digits that change class at three of ten steps or more. Random
+/// base64 changes at six of ten; a path, even with capitals and digits, at one or two.
+fn changes_like_base64(s: &str) -> bool {
+    let class = |c: char| match c {
+        'a'..='z' => 1,
+        'A'..='Z' => 2,
+        '0'..='9' => 3,
+        _ => 0,
+    };
+    let classes: Vec<u8> = s.chars().map(class).filter(|&c| c != 0).collect();
+    let changes = classes.windows(2).filter(|w| w[0] != w[1]).count();
+    (1..=3).all(|c| classes.contains(&c)) && changes * 10 >= classes.len() * 3
+}
+
+/// Whether a string of [`MIN_RANDOM`] or more characters looks like a key and not like a name:
+/// a part between `_` and `-` that long and all hex; or, with at least 3.5 bits of entropy per
+/// character, letters of both cases with digits, or at least four digits and no separator, or
+/// three digits in ten characters. Test and crate names are none of these.
 fn looks_random(s: &str) -> bool {
     let body = s.trim_end_matches('=');
-    if body.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = |p: &str| p.len() >= MIN_RANDOM && p.chars().all(|c| c.is_ascii_hexdigit());
+    if body.split(['_', '-']).any(hex) {
         return true;
     }
     let digits = body.chars().filter(char::is_ascii_digit).count();
     let lower = body.chars().any(|c| c.is_ascii_lowercase());
     let upper = body.chars().any(|c| c.is_ascii_uppercase());
-    let unbroken = !body.contains(['_', '-']);
     let mixed = lower && upper && digits > 0;
-    (mixed || (unbroken && digits >= 4)) && entropy(body) >= 3.5
+    let unbroken = !body.contains(['_', '-']) && digits >= 4;
+    let dense = digits * 10 >= body.len() * 3;
+    (mixed || unbroken || dense) && entropy(body) >= 3.5
 }
 
 /// Shannon entropy in bits per character.
