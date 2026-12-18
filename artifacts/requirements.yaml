@@ -1296,3 +1296,27 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T10:00:00Z
+
+  - id: REQ-SEAM-ZWINGER-CLI
+    type: requirement
+    title: re worker binds to zwinger's CLI contract
+    status: draft
+    description: >
+      re worker shall reach zwinger only through its CLI: it writes a profile with the keys
+      read_if_present, read, write, deny_read, session_tmp and network mode none; runs
+      `zwinger check PROFILE --format json --require ...` and accepts only a zwinger-check/1
+      record; runs `zwinger run PROFILE -- re exec ...`; and treats exit 78 as a refusal and
+      exit 75 or an end by signal as a session that may still be running, so the worktree is
+      untrusted. The provider's block lives in zwinger's rivet as seam zwinger-re/cli
+      (owner decision zw-lb-1218, 2026-12-18).
+    fields:
+      priority: must
+      category: interface
+      upstream-ref: "seam:zwinger-re/cli"
+    links:
+      - type: satisfies
+        target: SSC-001
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T12:00:00Z
