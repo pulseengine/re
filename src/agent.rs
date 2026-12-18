@@ -12,10 +12,8 @@ use crate::openai::{AssistantTurn, ChunkEvent, LlmClient, ReasoningEffort, Sampl
 use crate::tools::Registry;
 
 mod retry;
-use retry::{
-    STREAM_MAX_ATTEMPTS, is_transient_transport_error, retry_backoff, until_cancelled,
-    wait_to_retry,
-};
+pub(crate) use retry::until_cancelled;
+use retry::{STREAM_MAX_ATTEMPTS, is_transient_transport_error, retry_backoff, wait_to_retry};
 
 /// How many recent messages are kept verbatim when compacting (the split then moves
 /// forward to the next user-message boundary so no tool result is orphaned).

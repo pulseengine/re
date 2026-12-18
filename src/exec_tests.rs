@@ -422,6 +422,39 @@ async fn a_stop_request_ends_the_turn_with_a_final_record() {
     );
 }
 
+/// A stop while a shell command runs ends the command and the turn at once. A worker's parent
+/// kills it after a grace period, and then nothing it did is committed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_during_a_shell_command_ends_it_with_a_final_record() {
+    let w = ws("stop-bash");
+    let s = stub(vec![tool_call(
+        "bash",
+        json!({"command": "touch started; sleep 30"}),
+        (5, 5),
+    )])
+    .await;
+    let mut a = args(&w, &s.url);
+    a.tools = vec!["bash".into()];
+    a.unconfined_shell = true;
+    let started = w.root.join("started");
+    let mut stopped_at = None;
+    let stop = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stopped_at = Some(Instant::now());
+    };
+    let mut buf = Vec::new();
+    let code = run_until(a, Some(w.config.clone()), &mut buf, stop).await;
+    let took = stopped_at.expect("the command ran").elapsed();
+    let text = String::from_utf8(buf).unwrap();
+    let fin: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!((code, fin["type"].as_str()), (EXIT_BUDGET, Some("final")));
+    assert_eq!(fin["budget"], "stopped");
+    assert!(took < Duration::from_secs(2), "{took:?} after the stop");
+}
+
 #[tokio::test]
 async fn a_server_error_exits_one_with_the_reason() {
     let w = ws("error");

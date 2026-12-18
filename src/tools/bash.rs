@@ -16,8 +16,22 @@ const BASH_STREAM_CAP_CHARS: usize = 8_000; // per-stream cap, before the global
 impl Registry {
     /// The bash tool: run the command, then refresh language servers for files it edited
     /// (sed/tee/etc.). Bounded and best-effort; awaited so tests observe it deterministically.
-    pub(super) async fn bash_tool(&self, args: &Value) -> ToolOutcome {
-        let out = self.run_bash(args).await;
+    ///
+    /// Confined, `cancel` ends the command at once: a worker's parent kills the worker when a
+    /// stop takes longer than a grace period. Dropping the run kills its process group.
+    pub(super) async fn bash_tool(
+        &self,
+        args: &Value,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> ToolOutcome {
+        let run = self.run_bash(args);
+        let out = if self.confined {
+            crate::agent::until_cancelled(run, cancel)
+                .await
+                .unwrap_or_else(|| ToolOutcome::err("cancelled"))
+        } else {
+            run.await
+        };
         if let Some(before) = out.lsp_before.as_ref() {
             self.notify_lsp_bash_edits(before).await;
         }
