@@ -187,7 +187,7 @@ pub fn spec(
     }
     let meter = meter_for(&task, dir, p, &model)?;
     let upstream = Upstream {
-        url: format!("{}{}", p.url.trim_end_matches('/'), p.chat_path),
+        url: p.chat_url()?,
         token: p.token()?,
         model,
         max_requests: task.max_requests,

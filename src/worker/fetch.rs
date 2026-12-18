@@ -21,6 +21,9 @@ pub const LOG_HOSTS: &[&str] = &["blob.core.windows.net", "actions.githubusercon
 /// Pages of 100 jobs read at most; a run with more is refused.
 const MAX_PAGES: u64 = 10;
 
+/// The most bytes of a fix's text and diff together: a model reads all of it.
+pub const MAX_FIX_BYTES: usize = 64 * 1024;
+
 /// GitHub, and what may be read from it.
 pub struct Source {
     /// `https://api.github.com`, without a trailing slash.
@@ -162,11 +165,15 @@ pub async fn fix_pr(source: &Source, repo: &str, number: u64) -> Result<FixPr> {
         bail!("pull request {number} is not merged");
     }
     let diff = hub.get_as(&path, "application/vnd.github.diff").await?;
-    let diff = whole(diff, source.max_log_bytes).await?;
+    let diff = whole(diff, MAX_FIX_BYTES).await?;
+    let body = pull.body.unwrap_or_default();
+    if body.len() + diff.len() > MAX_FIX_BYTES {
+        bail!("pull request {number} is too long for the judge");
+    }
     let clean = |text: &str| scrub(&plain(text)).0;
     Ok(FixPr {
         title: clean(&pull.title),
-        body: clean(&pull.body.unwrap_or_default()),
+        body: clean(&body),
         diff: clean(&String::from_utf8_lossy(&diff)),
     })
 }
@@ -178,8 +185,9 @@ pub async fn fix_pr(source: &Source, repo: &str, number: u64) -> Result<FixPr> {
 fn plain(text: &str) -> String {
     static CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"\x1b\[[0-?]*[ -/]*[@-~]",
-            r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?",
+            r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]",
+            r"|(?:\x1b[\]PX^_]|[\x{9d}\x{90}\x{98}\x{9e}\x{9f}])",
+            r"[^\x07\x1b\x{9c}\n]*(?:\x07|\x1b\\|\x{9c})?",
             r"|\x1b[ -/]*[0-~]"
         ))
         .expect("a fixed pattern")
@@ -188,12 +196,26 @@ fn plain(text: &str) -> String {
         Regex::new(r"(?m)^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ?").expect("a fixed pattern")
     });
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // What shows nothing goes first, so it cannot break up a code either.
+    let text: String = text
+        .chars()
+        .filter(|c| {
+            matches!(c, '\n' | '\t' | '\x07' | '\x1b' | '\u{80}'..='\u{9f}') || !hidden_char(*c)
+        })
+        .collect();
     let text = CODE.replace_all(&text, "");
     let text: String = text
         .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || *c == '\u{feff}'))
+        .filter(|c| matches!(c, '\n' | '\t') || !hidden_char(*c))
         .collect();
     STAMP.replace_all(&text, "").into_owned()
+}
+
+/// A character that shows nothing: a control or a Unicode format character.
+fn hidden_char(c: char) -> bool {
+    static FORMAT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\p{Cf}$").expect("a fixed pattern"));
+    c.is_control() || (!c.is_ascii() && FORMAT.is_match(c.encode_utf8(&mut [0; 4])))
 }
 
 /// `owner/name` in GitHub's characters, so a name cannot change the request's path.

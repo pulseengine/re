@@ -144,7 +144,7 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
     provider::validate(&config.providers)?;
     for m in [&plan.worker, &plan.judge] {
         let p = provider::find(&config.providers, &m.provider)?;
-        if !is_local(&p.url) && (plan.max_cost.is_none() || approved.is_none()) {
+        if !is_local(&p.chat_url()?) && (plan.max_cost.is_none() || approved.is_none()) {
             bail!(
                 "provider {} is not on this machine: the eval needs max_cost and --approved",
                 p.name
@@ -319,7 +319,7 @@ impl Ready {
     }
 
     fn judge(&self, used: &Used) -> Result<Judge> {
-        let (_, _, max_cost) = self.left(used)?;
+        let (_, max_tokens, max_cost) = self.left(used)?;
         let m = &self.plan.judge;
         let p: &ProviderConfig = provider::find(&self.config.providers, &m.provider)?;
         let meter = match (max_cost, self.prices_path()?) {
@@ -331,10 +331,11 @@ impl Ready {
             }
         };
         Ok(Judge {
-            url: format!("{}{}", p.url.trim_end_matches('/'), p.chat_path),
+            url: p.chat_url()?,
             token: p.token()?,
             model: m.model.clone(),
             timeout: Duration::from_secs(120),
+            max_tokens,
             meter,
         })
     }

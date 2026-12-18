@@ -182,7 +182,7 @@ artifacts:
       (re worker), whose answer is neither cut nor marked.
     fields:
       method: automated-test
-      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail, a_quoted_diagnosis_is_supported_and_bound_to_its_run, a_made_up_or_missing_quote_is_unsupported, a_long_answer_is_cut_and_unsupported, a_worker_that_did_not_finish_is_failed
+      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail, a_quoted_diagnosis_is_supported_and_bound_to_its_run, a_made_up_or_missing_quote_is_unsupported, a_long_answer_is_cut_and_unsupported, nothing_a_model_wrote_gets_past_the_length_limits, a_worker_that_did_not_finish_is_failed
       test-location: src/eval/gate_tests.rs, src/worker/diagnose_tests.rs
     links:
       - type: verifies
@@ -233,7 +233,7 @@ artifacts:
       anything but agree or disagree with a reason is an error.
     fields:
       method: automated-test
-      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, a_verdict_is_read_with_and_without_a_fence, anything_but_a_verdict_is_an_error
+      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, a_verdict_is_read_with_and_without_a_fence, anything_but_a_verdict_is_an_error, a_request_that_could_pass_the_limits_is_not_sent
       test-location: tests/eval_run.rs, src/eval/judge_tests.rs
     links:
       - type: verifies
@@ -283,7 +283,7 @@ artifacts:
       named approval. Partial: it cannot check that the approval was given.
     fields:
       method: automated-test
-      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, only_a_loopback_provider_is_free_to_run
+      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, a_chat_path_that_leaves_this_machine_is_refused, only_a_loopback_provider_is_free_to_run
       test-location: src/worker/meter_tests.rs, src/worker/cli_tests.rs, src/worker/host_tests.rs, src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies

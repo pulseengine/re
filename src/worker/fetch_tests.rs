@@ -180,6 +180,11 @@ fn terminal_codes_cannot_hide_or_split_a_token() {
         format!("{a}\x1b[1;31m{b}"),
         format!("{a}\x1b[>4;2m{b}"),
         format!("{a}\x1b]0;title\x07{b}"),
+        format!("{a}\u{9b}1;31m{b}"),
+        format!("{a}\u{9d}0;title\u{9c}{b}"),
+        format!("{a}\x1bPdata\x1b\\{b}"),
+        format!("{a}\u{200b}{b}"),
+        format!("{a}\x1b\0[1\u{ad}m{b}"),
     ] {
         let out = scrub(&plain(&text)).0;
         assert!(out.ends_with("<credential>"), "{text:?} gave {out:?}");

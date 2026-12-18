@@ -163,6 +163,13 @@ impl Meter {
             .then(|| (left / self.price.output_per_mtok).floor() as u64)
     }
 
+    /// Whether the rest of the cap pays for `input` and `output` tokens.
+    pub fn affords(&self, input: u64, output: u64) -> bool {
+        let micro =
+            input as f64 * self.price.input_per_mtok + output as f64 * self.price.output_per_mtok;
+        self.open() && self.spent_micro as f64 + micro <= self.cap_micro as f64
+    }
+
     /// Count one answer's body. Without usage in it, the cap counts as spent.
     pub fn charge(&mut self, body: &str) {
         let Some((input, output)) = usage_of(body) else {

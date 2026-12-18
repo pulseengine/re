@@ -217,3 +217,12 @@ fn a_provider_elsewhere_needs_a_cap_and_an_approval() {
     assert_eq!(refused(cap, ok), None);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_chat_path_that_leaves_this_machine_is_refused() {
+    let base = std::env::temp_dir().join(format!("re-eval-path-{}", std::process::id()));
+    let (path, mut config) = plan(&base, "http://127.0.0.1:1");
+    config.providers[0].chat_path = "@api.provider.invalid/v1".into();
+    assert!(load(&path, config, None).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}

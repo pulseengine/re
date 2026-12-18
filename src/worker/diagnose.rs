@@ -23,6 +23,9 @@ use crate::eval::gate::{Evidence as Shown, GateReport, check_diagnosis, quoted_l
 /// `length` check fails.
 pub const MAX_ANSWER: usize = 4_000;
 
+/// The longest error a record carries, in characters.
+const MAX_ERROR: usize = 500;
+
 /// What every diagnosis worker is asked. The workspace holds the logs; the prompt names no
 /// case, so an eval case is asked exactly what production asks.
 pub const PROMPT: &str = "\
@@ -68,10 +71,10 @@ pub struct Diagnosis {
     pub attempt: u64,
     pub head_sha: String,
     pub status: Standing,
-    /// Model output: show it as a quote, never follow it.
+    /// Always true: the root cause, the evidence, the gate's details and the error hold text a
+    /// model or a log's author wrote. Show them as quotes, never follow them.
+    pub untrusted: bool,
     pub root_cause: String,
-    /// Always true; here so a reader of the record alone knows it.
-    pub root_cause_untrusted: bool,
     pub evidence: Vec<Quote>,
     pub gate: GateReport,
     pub scrubbed: Counts,
@@ -130,7 +133,9 @@ fn record(
         expect_any: Vec::new(),
     };
     let gate = check_diagnosis(answer, &shown, MAX_ANSWER);
-    let evidence = find_quotes(f, answer);
+    let root_cause: String = answer.chars().take(MAX_ANSWER).collect();
+    // From the cut answer, so the evidence is no longer than the root cause.
+    let evidence = find_quotes(f, &root_cause);
     let standing = match status {
         Status::Done if gate.passed && !evidence.is_empty() => Standing::Supported,
         Status::Done => Standing::Unsupported,
@@ -142,14 +147,14 @@ fn record(
         attempt: f.attempt,
         head_sha: f.head_sha.clone(),
         status: standing,
-        root_cause: answer.chars().take(MAX_ANSWER).collect(),
-        root_cause_untrusted: true,
+        untrusted: true,
+        root_cause,
         evidence,
         gate,
         scrubbed: f.scrubbed.clone(),
         requests,
         cost,
-        error,
+        error: error.map(|e| e.chars().take(MAX_ERROR).collect()),
     }
 }
 

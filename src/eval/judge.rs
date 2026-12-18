@@ -50,28 +50,36 @@ pub struct Judge {
     pub token: String,
     pub model: String,
     pub timeout: Duration,
+    /// The tokens the eval has left, prompt and answer together.
+    pub max_tokens: u64,
     pub meter: Option<Meter>,
 }
 
 impl Judge {
     /// Ask once. Any failure, a quota answer included, is an error and is not tried again.
     pub async fn ask(&mut self, diagnosis: &str, fix: &FixPr) -> Result<Verdict> {
-        if self.meter.as_ref().is_some_and(|m| !m.open()) {
-            bail!("judge: the cost cap is reached");
-        }
-        let room = self.meter.as_ref().and_then(Meter::output_room);
         let shown = json!({
             "diagnosis": diagnosis,
             "fix": {"title": fix.title, "body": fix.body, "diff": fix.diff},
         });
+        let shown = shown.to_string();
+        // Two bytes a token is more tokens than real text has, so this errs to refusing.
+        let input = (RUBRIC.len() + shown.len()) as u64 / 2;
+        let unpaid = self
+            .meter
+            .as_ref()
+            .is_some_and(|m| !m.affords(input, MAX_OUTPUT));
+        if unpaid || input + MAX_OUTPUT > self.max_tokens {
+            bail!("judge: the request could pass what the eval has left");
+        }
         let body = json!({
             "model": self.model,
             "stream": false,
             "temperature": 0,
-            "max_tokens": room.unwrap_or(MAX_OUTPUT).clamp(1, MAX_OUTPUT),
+            "max_tokens": MAX_OUTPUT,
             "messages": [
                 {"role": "system", "content": RUBRIC},
-                {"role": "user", "content": shown.to_string()},
+                {"role": "user", "content": shown},
             ],
         });
         let answer = self.post(&body).await;

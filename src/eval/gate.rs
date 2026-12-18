@@ -61,11 +61,14 @@ impl GateReport {
     }
 }
 
+/// The most characters of a check's detail: it can hold a line the model wrote.
+const MAX_DETAIL: usize = 200;
+
 fn result(name: &str, passed: bool, detail: impl Into<String>) -> CheckResult {
     CheckResult {
         name: name.into(),
         passed,
-        detail: detail.into(),
+        detail: detail.into().chars().take(MAX_DETAIL).collect(),
     }
 }
 

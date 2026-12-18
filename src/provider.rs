@@ -123,6 +123,17 @@ impl ProviderConfig {
         token_from_env(&self.name, &self.token_env, crate::handover::var)
     }
 
+    /// The full chat URL, on the host that `url` names; a `chat_path` that would move it is an
+    /// error.
+    pub fn chat_url(&self) -> Result<String> {
+        check_chat_path(&self.name, &self.url, &self.chat_path)?;
+        Ok(format!(
+            "{}{}",
+            self.url.trim_end_matches('/'),
+            self.chat_path
+        ))
+    }
+
     /// A client for this provider; `url` overrides the configured base URL.
     pub fn client(&self, url: Option<&str>) -> Result<LlmClient> {
         let base = url.unwrap_or(&self.url);

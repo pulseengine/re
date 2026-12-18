@@ -31,7 +31,7 @@ fn a_quoted_diagnosis_is_supported_and_bound_to_its_run() {
         text: "error: boom".into(),
     };
     assert_eq!(d.evidence, [quote]);
-    assert!(d.root_cause_untrusted);
+    assert!(d.untrusted);
 }
 
 #[test]
@@ -53,4 +53,13 @@ fn a_long_answer_is_cut_and_unsupported() {
 fn a_worker_that_did_not_finish_is_failed() {
     let d = of(Status::Incomplete, "Run tests\n> error: boom");
     assert_eq!(d.status, Standing::Failed);
+}
+
+#[test]
+fn nothing_a_model_wrote_gets_past_the_length_limits() {
+    let long = "x".repeat(50_000);
+    let answer = format!("Run tests\n> {long}\n{}", "> error: boom\n".repeat(5_000));
+    let d = record(&fetched(), (Status::Done, &answer, Some(long)), (1, None));
+    let size = serde_json::to_string(&d).unwrap().len();
+    assert!(size < 4 * MAX_ANSWER, "{size}");
 }
