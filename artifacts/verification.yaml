@@ -376,3 +376,22 @@ artifacts:
     links:
       - type: verifies
         target: REQ-CONF-007
+
+  - id: VER-SEAM-ZWINGER-CLI
+    type: verification
+    title: The worker's profile, check and run hold against a real zwinger
+    status: draft
+    description: >
+      Against a real zwinger (RE_TEST_ZWINGER): zwinger check accepts the generated profile and
+      grants only the worktree; a confined worker edits its worktree and nothing else; a stop
+      reaches re through zwinger and the final record comes back. With
+      RE_TEST_ZWINGER_REQUIRED set, a zwinger that cannot start or a missing RE_TEST_ZWINGER
+      fails the test instead of skipping it. A unit test covers exit 75 as an
+      untrusted worktree: after exit 75 the parent runs no git on it.
+    fields:
+      method: automated-test
+      test-name: zwinger_accepts_the_profile_and_grants_only_the_worktree, a_confined_worker_edits_its_worktree_and_nothing_else, a_stop_reaches_re_through_zwinger_and_the_final_record_comes_back, after_zwinger_exit_75_the_parent_runs_no_git_on_the_worktree
+      test-location: src/worker/profile_tests.rs, tests/worker_zwinger.rs, src/worker/run_tests.rs
+    links:
+      - type: verifies
+        target: REQ-SEAM-ZWINGER-CLI
