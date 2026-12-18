@@ -264,12 +264,13 @@ artifacts:
       deadline, a request after the stop is a violation, a deaf worker is killed after the
       grace, the stderr log keeps its cap and drains the rest, and a cut-off line is continued.
       A worker that breaks the channel and exits before the kill fails for the violation and
-      leaves its worktree uncommitted.
+      leaves its worktree uncommitted. A stop during `sleep 30` ends re exec with its final
+      record within 2 s; before the command was cancellable it took 10 s.
       Not covered: a failing killpg (only logged) and a zwinger that survives SIGKILL.
     fields:
       method: automated-test
-      test-name: a_busy_worker_is_stopped_at_its_time_limit, the_deadline_ends_a_pending_request, a_request_after_the_stop_is_a_violation, a_worker_that_ignores_the_stop_is_killed_after_the_grace, a_log_keeps_at_most_its_cap_and_drains_the_rest, a_line_cut_off_by_a_timeout_is_continued_not_dropped, a_line_reader_keeps_what_it_read_across_a_cancel, a_violator_that_exits_before_the_kill_still_fails_for_the_violation
-      test-location: src/worker/run_tests.rs, src/worker/host_tests.rs, src/channel_tests.rs
+      test-name: a_busy_worker_is_stopped_at_its_time_limit, the_deadline_ends_a_pending_request, a_request_after_the_stop_is_a_violation, a_worker_that_ignores_the_stop_is_killed_after_the_grace, a_log_keeps_at_most_its_cap_and_drains_the_rest, a_line_cut_off_by_a_timeout_is_continued_not_dropped, a_line_reader_keeps_what_it_read_across_a_cancel, a_violator_that_exits_before_the_kill_still_fails_for_the_violation, a_stop_during_a_shell_command_ends_it_with_a_final_record, a_stop_reaches_re_through_zwinger_and_the_final_record_comes_back
+      test-location: src/worker/run_tests.rs, src/worker/host_tests.rs, src/channel_tests.rs, src/exec_tests.rs, tests/worker_zwinger.rs
     links:
       - type: verifies
         target: REQ-WORKER-013

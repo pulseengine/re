@@ -218,7 +218,7 @@ impl Registry {
                     .await;
                 self.with_lsp_errors(out, &lsp_args).await
             }
-            "bash" => self.bash_tool(&args).await,
+            "bash" => self.bash_tool(&args, &cancel).await,
             "web_fetch" => self.run_web_fetch(&args).await,
             "task" => match &self.subagents {
                 Some(runner) => runner.run(&args, cancel).await,
