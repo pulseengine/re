@@ -512,7 +512,7 @@ async fn denied_paths_are_proven_refused_before_the_worker_starts() {
         .unwrap();
     assert!(deny.contains(&format!("\"{}\"", lock.display())), "{deny}");
 
-    let mut spec = setup("leak", "answer please");
+    let mut spec = setup("deny-proof", "answer please");
     let leaky = spec.workers_dir.parent().unwrap().join("leaky-lock");
     std::fs::create_dir_all(&leaky).unwrap();
     spec.secrets = vec![leaky];
