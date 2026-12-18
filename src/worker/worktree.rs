@@ -142,7 +142,7 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// git with no user or system config (only the repository's own), the hardening above, and
 /// [`GIT_TIMEOUT`]; killed when it runs over.
-async fn run_git(dir: &Path, pre: &[&str], args: &[&str]) -> Result<String> {
+pub(super) async fn run_git(dir: &Path, pre: &[&str], args: &[&str]) -> Result<String> {
     let run = Command::new("git")
         .arg("-C")
         .arg(dir)

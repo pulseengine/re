@@ -65,6 +65,15 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Score worker diagnoses of failed CI runs against the pull requests that fixed them; the
+    /// report is JSON. Exit 0 whole run, 1 error, 2 bad plan or config, 3 stopped early
+    Eval {
+        /// The eval plan (YAML)
+        plan: std::path::PathBuf,
+        /// Where the paid run was approved; needed for a provider not on this machine
+        #[arg(long, value_name = "REF")]
+        approved: Option<String>,
+    },
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
     McpServe(re::mcp_serve::McpServeArgs),
@@ -100,7 +109,9 @@ async fn main() {
     re::tls::install_provider();
     let headless = matches!(
         cli.command,
-        Some(Command::Exec(_) | Command::Worker { .. } | Command::McpServe(_))
+        Some(
+            Command::Exec(_) | Command::Worker { .. } | Command::Eval { .. } | Command::McpServe(_)
+        )
     );
     if headless {
         // A shell the model runs must not read the token from this process (Linux).
@@ -126,6 +137,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Some(Command::Worker { task, check }) => {
             let code = re::worker::cli::run_cli(&task, cli.config, check).await;
+            std::process::exit(code);
+        }
+        Some(Command::Eval { plan, approved }) => {
+            let code = re::eval::run::run_cli(&plan, cli.config, approved).await;
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,

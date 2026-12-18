@@ -2,6 +2,7 @@
 //! model only through the parent over its stdin and stdout (`host`).
 
 pub mod cli;
+pub mod diagnose;
 pub mod fetch;
 pub mod host;
 pub mod meter;

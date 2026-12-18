@@ -1,0 +1,395 @@
+//! `re eval PLAN.yaml`: run the corpus through the worker and score it against the fixes.
+//!
+//! ```yaml
+//! cases: cases.yaml              # {repo, run_id, fix_pr}, relative to the plan
+//! work_dir: /srv/eval-1          # absolute, new: one directory per case goes in it
+//! zwinger: /usr/local/bin/zwinger
+//! worker: {provider: mistral, model: mistral-small-latest}
+//! judge: {provider: mistral, model: mistral-large-latest}
+//! max_requests: 60               # for the whole run, workers and judge
+//! max_tokens: 200000             # for the whole run; counted when max_cost is set
+//! prices_file: prices.yaml       # with max_cost; see `crate::worker::meter`
+//! max_cost: 0.50                 # for the whole run
+//! github_token_env: GITHUB_TOKEN # the variable that holds a public-read token
+//! ```
+//!
+//! A provider that is not on this machine may cost money: the run then needs `max_cost` and
+//! `--approved REF`, which names the approval and is kept in the report (REQ-EVAL-004). The
+//! first worker or judge that fails ends the run, and nothing is tried again. Only a whole run
+//! has a score; under half agreement the worker is retired for this job (REQ-EVAL-001).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::judge::{Agreement, Judge, Verdict};
+use crate::config::Config;
+use crate::provider::{self, ProviderConfig};
+use crate::worker::cli::Task;
+use crate::worker::diagnose::{Diagnosis, Standing, diagnose};
+use crate::worker::fetch::{self, LOG_HOSTS, Source};
+use crate::worker::meter::{Meter, PriceTable};
+
+/// The most bytes of logs one case may have.
+const MAX_LOG_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub repo: String,
+    pub run_id: u64,
+    pub fix_pr: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cases {
+    cases: Vec<Case>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub cases: PathBuf,
+    pub work_dir: PathBuf,
+    pub zwinger: PathBuf,
+    pub worker: Model,
+    pub judge: Model,
+    pub max_requests: u64,
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub prices_file: Option<PathBuf>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
+    #[serde(default = "token_env")]
+    pub github_token_env: String,
+}
+
+fn token_env() -> String {
+    "GITHUB_TOKEN".into()
+}
+
+/// One case that ran.
+#[derive(Debug, Serialize)]
+pub struct Scored {
+    pub case: Case,
+    pub diagnosis: Diagnosis,
+    /// `None` when the worker gave no answer to judge; that counts as a disagreement.
+    pub verdict: Option<Verdict>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Score {
+    pub agreed: usize,
+    pub total: usize,
+    /// Under half agreement: the worker is retired for this job.
+    pub retire: bool,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct Used {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micro: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub worker: Model,
+    pub judge: Model,
+    pub approved: Option<String>,
+    pub results: Vec<Scored>,
+    pub used: Used,
+    /// Why the run ended before its last case.
+    pub stopped: Option<String>,
+    /// Only for a whole run.
+    pub score: Option<Score>,
+}
+
+/// A plan made ready: everything that can be refused without a request was checked.
+pub struct Ready {
+    plan: Plan,
+    dir: PathBuf,
+    cases: Vec<Case>,
+    config: Config,
+    source: Source,
+    approved: Option<String>,
+}
+
+pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Ready> {
+    let read = |p: &Path| {
+        std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))
+    };
+    let plan: Plan = rivet_yaml::from_str(&read(path)?).context("the eval plan")?;
+    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let cases: Cases =
+        rivet_yaml::from_str(&read(&dir.join(&plan.cases))?).context("the eval cases")?;
+    let mut seen = std::collections::HashSet::new();
+    if cases.cases.is_empty() || !cases.cases.iter().all(|c| seen.insert(c.run_id)) {
+        bail!("the eval cases: at least one, and each run once");
+    }
+    if !plan.work_dir.is_absolute() || !plan.zwinger.is_absolute() {
+        bail!("the eval plan: work_dir and zwinger must be absolute paths");
+    }
+    provider::validate(&config.providers)?;
+    for m in [&plan.worker, &plan.judge] {
+        let p = provider::find(&config.providers, &m.provider)?;
+        if !is_local(&p.url) && (plan.max_cost.is_none() || approved.is_none()) {
+            bail!(
+                "provider {} is not on this machine: the eval needs max_cost and --approved",
+                p.name
+            );
+        }
+    }
+    let source = Source {
+        api: "https://api.github.com".into(),
+        token: std::env::var(&plan.github_token_env).unwrap_or_default(),
+        allow: cases.cases.iter().map(|c| c.repo.clone()).collect(),
+        log_hosts: LOG_HOSTS.iter().map(|h| h.to_string()).collect(),
+        max_log_bytes: MAX_LOG_BYTES,
+        timeout: Duration::from_secs(120),
+    };
+    Ok(Ready {
+        plan,
+        dir,
+        cases: cases.cases,
+        config,
+        source,
+        approved,
+    })
+}
+
+fn is_local(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl Ready {
+    /// Read GitHub at `api` and take logs from `log_host` instead (a test's stand-in).
+    pub fn with_github(mut self, api: &str, log_host: &str) -> Self {
+        self.source.api = api.into();
+        self.source.log_hosts = vec![log_host.into()];
+        self
+    }
+
+    /// Run every case in order, until one fails.
+    pub async fn run(&self, re_bin: &Path) -> Result<Report> {
+        std::fs::create_dir(&self.plan.work_dir).with_context(|| {
+            format!(
+                "work_dir {} must be new and its parent must exist",
+                self.plan.work_dir.display()
+            )
+        })?;
+        let mut report = Report {
+            worker: self.plan.worker.clone(),
+            judge: self.plan.judge.clone(),
+            approved: self.approved.clone(),
+            results: Vec::new(),
+            used: Used::default(),
+            stopped: None,
+            score: None,
+        };
+        for case in &self.cases {
+            if let Err(e) = self.one(case, re_bin, &mut report).await {
+                report.stopped = Some(format!("{} run {}: {e:#}", case.repo, case.run_id));
+                return Ok(report);
+            }
+        }
+        report.score = Some(score(&report.results));
+        Ok(report)
+    }
+
+    async fn one(&self, case: &Case, re_bin: &Path, report: &mut Report) -> Result<()> {
+        // The fix first: a case without one costs no model call.
+        let fix = fetch::fix_pr(&self.source, &case.repo, case.fix_pr).await?;
+        let task = self.task(&report.used)?;
+        let diagnosis = diagnose(
+            &self.source,
+            &self.config,
+            re_bin.to_path_buf(),
+            task,
+            (&case.repo, case.run_id),
+            &self.plan.work_dir,
+        )
+        .await?;
+        report.used.requests += diagnosis.requests;
+        if let Some(c) = &diagnosis.cost {
+            report
+                .used
+                .add(c.input_tokens, c.output_tokens, c.spent_micro);
+        }
+        let failed = diagnosis.status == Standing::Failed;
+        let why = diagnosis.error.clone().unwrap_or_default();
+        let answer = diagnosis.root_cause.clone();
+        report.results.push(Scored {
+            case: case.clone(),
+            diagnosis,
+            verdict: None,
+        });
+        if failed {
+            bail!("the worker did not finish: {why}");
+        }
+        if answer.trim().is_empty() {
+            return Ok(());
+        }
+        let mut judge = self.judge(&report.used)?;
+        report.used.requests += 1;
+        let verdict = judge.ask(&answer, &fix).await;
+        if let Some(c) = judge.meter.as_ref().map(Meter::cost) {
+            report
+                .used
+                .add(c.input_tokens, c.output_tokens, c.spent_micro);
+        }
+        report.results.last_mut().expect("just pushed").verdict = Some(verdict?);
+        Ok(())
+    }
+
+    /// What is left of the run's requests, tokens and money; an error when one is used up.
+    fn left(&self, used: &Used) -> Result<(u64, u64, Option<f64>)> {
+        let requests = self.plan.max_requests.saturating_sub(used.requests);
+        let tokens = used.input_tokens + used.output_tokens;
+        let tokens = self.plan.max_tokens.saturating_sub(tokens);
+        let cost = self
+            .plan
+            .max_cost
+            .map(|c| c - used.cost_micro as f64 / 1e6)
+            .filter(|c| *c > 0.0);
+        if requests == 0 || tokens == 0 || (self.plan.max_cost.is_some() && cost.is_none()) {
+            bail!("the eval's limit is used up");
+        }
+        Ok((requests, tokens, cost))
+    }
+
+    /// The worker's limits: one request of what is left stays for the judge.
+    fn task(&self, used: &Used) -> Result<Task> {
+        let (requests, tokens, max_cost) = self.left(used)?;
+        if requests < 2 {
+            bail!("the eval's limit leaves no request for the judge");
+        }
+        Ok(Task {
+            name: String::new(),
+            repo: PathBuf::new(),
+            base: String::new(),
+            workers_dir: PathBuf::new(),
+            prompt_file: PathBuf::new(),
+            provider: self.plan.worker.provider.clone(),
+            model: Some(self.plan.worker.model.clone()),
+            zwinger: self.plan.zwinger.clone(),
+            tools: Vec::new(),
+            max_steps: 20,
+            max_tokens: Some(tokens),
+            max_requests: (requests - 1).min(20),
+            timeout_secs: 600,
+            no_progress_secs: 120,
+            grace_secs: 15,
+            request_timeout_secs: 120,
+            prices_file: max_cost.and(self.prices_path()?),
+            max_cost,
+            deny: Vec::new(),
+        })
+    }
+
+    fn prices_path(&self) -> Result<Option<PathBuf>> {
+        let Some(file) = &self.plan.prices_file else {
+            return Ok(None);
+        };
+        Ok(Some(std::path::absolute(self.dir.join(file))?))
+    }
+
+    fn judge(&self, used: &Used) -> Result<Judge> {
+        let (_, _, max_cost) = self.left(used)?;
+        let m = &self.plan.judge;
+        let p: &ProviderConfig = provider::find(&self.config.providers, &m.provider)?;
+        let meter = match (max_cost, self.prices_path()?) {
+            (None, _) => None,
+            (Some(_), None) => bail!("the eval plan: max_cost needs prices_file"),
+            (Some(cap), Some(file)) => {
+                let price = PriceTable::load(&file)?.price(&p.name, &m.model)?;
+                Some(Meter::new(price, cap)?)
+            }
+        };
+        Ok(Judge {
+            url: format!("{}{}", p.url.trim_end_matches('/'), p.chat_path),
+            token: p.token()?,
+            model: m.model.clone(),
+            timeout: Duration::from_secs(120),
+            meter,
+        })
+    }
+}
+
+impl Used {
+    fn add(&mut self, input: u64, output: u64, micro: u64) {
+        self.input_tokens += input;
+        self.output_tokens += output;
+        self.cost_micro += micro;
+    }
+}
+
+fn score(results: &[Scored]) -> Score {
+    let agree = |s: &&Scored| {
+        s.verdict
+            .as_ref()
+            .is_some_and(|v| v.verdict == Agreement::Agree)
+    };
+    let agreed = results.iter().filter(agree).count();
+    Score::of(agreed, results.len())
+}
+
+impl Score {
+    fn of(agreed: usize, total: usize) -> Self {
+        Self {
+            agreed,
+            total,
+            retire: agreed * 2 < total,
+        }
+    }
+}
+
+/// The report as JSON on stdout. Exit 0 for a whole run, 3 when it stopped early, 2 for a plan
+/// that cannot be used, 1 for an error.
+pub async fn run_cli(plan: &Path, config: Option<PathBuf>, approved: Option<String>) -> i32 {
+    let ready = crate::exec::load_config(config.as_deref())
+        .and_then(|config| load(plan, config, approved))
+        .and_then(|r| Ok((r, std::env::current_exe()?)));
+    let (ready, re_bin) = match ready {
+        Ok(ready) => ready,
+        Err(e) => {
+            eprintln!("re eval: {e:#}");
+            return 2;
+        }
+    };
+    match ready.run(&re_bin).await {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("a report serializes")
+            );
+            if report.score.is_some() { 0 } else { 3 }
+        }
+        Err(e) => {
+            eprintln!("re eval: {e:#}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

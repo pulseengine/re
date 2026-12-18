@@ -163,7 +163,7 @@ artifacts:
       which the scrubber cannot tell from text; the counts in the worker's result.
     fields:
       method: automated-test
-      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
+      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_named_secret_goes_whole, a_url_password_with_quotes_or_brackets_goes, a_path_before_a_key_does_not_hide_it, a_token_right_after_a_word_goes, terminal_codes_cannot_hide_or_split_a_token, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
       test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs
     links:
       - type: verifies
@@ -175,13 +175,15 @@ artifacts:
     status: draft
     description: >
       Partial: the gate fails an answer whose quoted lines are not whole lines of the scrubbed
-      log (made up or cut to a fragment), and fails an empty or over-long answer. Not covered:
-      the typed record fields (repo, run_id, attempt, head_sha, usage, cost), the evidence
-      list shape, the unsupported status on mismatch, and the untrusted marking.
+      log (made up or cut to a fragment), and fails an empty or over-long answer. The
+      record carries repo, run_id, attempt, head_sha, usage and cost, the quotes with job and
+      line, an unsupported status when a check fails or nothing is quoted, and a root cause cut
+      to a fixed length and marked untrusted. Not covered: the general worker report
+      (re worker), whose answer is neither cut nor marked.
     fields:
       method: automated-test
-      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail
-      test-location: src/eval/gate_tests.rs
+      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail, a_quoted_diagnosis_is_supported_and_bound_to_its_run, a_made_up_or_missing_quote_is_unsupported, a_long_answer_is_cut_and_unsupported, a_worker_that_did_not_finish_is_failed
+      test-location: src/eval/gate_tests.rs, src/worker/diagnose_tests.rs
     links:
       - type: verifies
         target: REQ-WORKER-003
@@ -205,19 +207,83 @@ artifacts:
       - type: verifies
         target: REQ-WORKER-005
 
+  - id: VER-EVAL-001
+    type: verification
+    title: Only a whole run has a score, and under half agreement retires the worker
+    status: draft
+    description: >
+      The score counts agreed cases over all cases; under half sets retire, exactly half does
+      not. A run that stopped early has no score. Partial: no scored run on the real corpus
+      has been made.
+    fields:
+      method: automated-test
+      test-name: under_half_agreement_retires_the_worker_and_half_does_not, disagreement_on_every_case_retires_the_worker, a_quota_answer_ends_the_run_without_a_retry_or_a_score
+      test-location: src/eval/run_tests.rs, tests/eval_run.rs
+    links:
+      - type: verifies
+        target: REQ-EVAL-001
+
+  - id: VER-EVAL-002
+    type: verification
+    title: The judge sees the diagnosis and the fix only, and its model is recorded
+    status: draft
+    description: >
+      The judge's request holds the diagnosis and the fix PR's title, body and diff, and
+      neither the worker's prompt nor its log. Each verdict carries the judge's model id;
+      anything but agree or disagree with a reason is an error.
+    fields:
+      method: automated-test
+      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, a_verdict_is_read_with_and_without_a_fence, anything_but_a_verdict_is_an_error
+      test-location: tests/eval_run.rs, src/eval/judge_tests.rs
+    links:
+      - type: verifies
+        target: REQ-EVAL-002
+
+  - id: VER-EVAL-003
+    type: verification
+    title: The corpus is a committed file of failed runs with their merged fixes
+    status: draft
+    description: >
+      eval/cases.yaml parses and holds five to ten cases; the eval reads a case's log with the
+      worker's fetcher and refuses a fix PR that was not merged. Partial: that each PR fixes
+      its run's failure was checked by hand on 2026-12-18.
+    fields:
+      method: automated-test
+      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-location: src/eval/run_tests.rs, tests/eval_run.rs
+    links:
+      - type: verifies
+        target: REQ-EVAL-003
+
+  - id: VER-EVAL-005
+    type: verification
+    title: The eval calls the worker's own diagnose function
+    status: draft
+    description: >
+      re eval runs each case through worker::diagnose, which fetches, scrubs, prompts and
+      starts re exec under zwinger. The end-to-end test uses a stand-in zwinger. Partial: no
+      CI job for diagnosis calls that function yet, so the eval is its only caller.
+    fields:
+      method: automated-test
+      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-location: tests/eval_run.rs
+    links:
+      - type: verifies
+        target: REQ-EVAL-005
+
   - id: VER-EVAL-004
     type: verification
     title: Tokens and money are counted per run
     status: draft
     description: >
-      Partial: the worker's meter counts input and output tokens and the money spent per run
-      from the provider's usage, using a price table. Not covered: the eval harness recording
-      them per task for each provider, and starting a paid run only after the coordinator's
-      approval.
+      The worker's meter counts input and output tokens and the money spent per run from the
+      provider's usage, using a price table; re eval records them for the whole run and per
+      diagnosis, and refuses a provider that is not on this machine without a cost cap and a
+      named approval. Partial: it cannot check that the approval was given.
     fields:
       method: automated-test
-      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself
-      test-location: src/worker/meter_tests.rs, src/worker/cli_tests.rs, src/worker/host_tests.rs
+      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, only_a_loopback_provider_is_free_to_run
+      test-location: src/worker/meter_tests.rs, src/worker/cli_tests.rs, src/worker/host_tests.rs, src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
         target: REQ-EVAL-004
