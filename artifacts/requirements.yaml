@@ -982,6 +982,8 @@ artifacts:
       wait after a kill, keep at most 1 MiB of the worker's stderr while draining the rest,
       and keep a partly read line across a cut-off read. A worker that breaks the model channel
       shall not have its work committed, whether the kill reaches it or it has already exited.
+      A stop shall end a shell command that re exec is running, so that the final record comes
+      back within the grace period.
     fields:
       priority: must
       category: constraint

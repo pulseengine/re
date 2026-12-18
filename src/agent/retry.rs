@@ -67,7 +67,7 @@ pub(super) async fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> b
 
 /// `fut`'s output, or `None` once `cancel` is set; the flag is checked every
 /// [`crate::openai::CANCEL_POLL`].
-pub(super) async fn until_cancelled<T>(
+pub(crate) async fn until_cancelled<T>(
     fut: impl std::future::Future<Output = T>,
     cancel: &AtomicBool,
 ) -> Option<T> {

@@ -1,5 +1,6 @@
 {"baseline": {"result": "success", "outputs": {}},
  "classify": {"result": "success", "outputs": {"run_all": "false", "build": "true"}},
  "ci": {"result": "failure", "outputs": {}},
+ "zwinger": {"result": "success", "outputs": {}},
  "rivet": {"result": "success", "outputs": {}},
  "controls": {"result": "success", "outputs": {}}}
