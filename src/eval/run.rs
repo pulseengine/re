@@ -151,14 +151,8 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
             );
         }
     }
-    let source = Source {
-        api: "https://api.github.com".into(),
-        token: std::env::var(&plan.github_token_env).unwrap_or_default(),
-        allow: cases.cases.iter().map(|c| c.repo.clone()).collect(),
-        log_hosts: LOG_HOSTS.iter().map(|h| h.to_string()).collect(),
-        max_log_bytes: MAX_LOG_BYTES,
-        timeout: Duration::from_secs(120),
-    };
+    let token = std::env::var(&plan.github_token_env).unwrap_or_default();
+    let source = github(&cases.cases, token);
     Ok(Ready {
         plan,
         dir,
@@ -167,6 +161,18 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
         source,
         approved,
     })
+}
+
+/// GitHub, limited to the repositories of `cases`.
+fn github(cases: &[Case], token: String) -> Source {
+    Source {
+        api: "https://api.github.com".into(),
+        token,
+        allow: cases.iter().map(|c| c.repo.clone()).collect(),
+        log_hosts: LOG_HOSTS.iter().map(|h| h.to_string()).collect(),
+        max_log_bytes: MAX_LOG_BYTES,
+        timeout: Duration::from_secs(120),
+    }
 }
 
 fn is_local(url: &str) -> bool {

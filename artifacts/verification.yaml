@@ -244,12 +244,13 @@ artifacts:
     title: The corpus is a committed file of failed runs with their merged fixes
     status: draft
     description: >
-      eval/cases.yaml parses and holds five to ten cases; the eval reads a case's log with the
+      eval/cases.yaml parses and holds five to ten cases; a live test, run by hand, fetches every
+      case's logs and fix from GitHub (all six on 2026-12-18); the eval reads a case's log with the
       worker's fetcher and refuses a fix PR that was not merged. Partial: that each PR fixes
       its run's failure was checked by hand on 2026-12-18.
     fields:
       method: automated-test
-      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, live_every_case_of_the_corpus_can_be_fetched, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
       test-location: src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
