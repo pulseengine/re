@@ -155,7 +155,7 @@ async fn a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix() {
     let report = w.ready.run(re_bin()).await.unwrap();
     assert_eq!(report.stopped, None);
     let score = report.score.unwrap();
-    assert_eq!((score.agreed, score.total, score.retire), (2, 2, false));
+    assert_eq!((score.agreed, score.total, score.under_half), (2, 2, false));
     for r in &report.results {
         assert_eq!(r.diagnosis.status, Standing::Supported, "{r:?}");
         assert_eq!(r.verdict.as_ref().unwrap().model, "large");
@@ -179,11 +179,14 @@ async fn a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix() {
 }
 
 #[tokio::test]
-async fn disagreement_on_every_case_retires_the_worker() {
+async fn disagreement_on_a_small_set_is_under_half_but_does_not_retire() {
     let (url, _) = models("disagree");
     let w = world("retire", &url);
     let score = w.ready.run(re_bin()).await.unwrap().score.unwrap();
-    assert_eq!((score.agreed, score.retire), (0, true));
+    assert_eq!(
+        (score.agreed, score.under_half, score.retire),
+        (0, true, false)
+    );
 }
 
 #[tokio::test]

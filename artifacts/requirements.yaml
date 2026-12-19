@@ -393,7 +393,10 @@ artifacts:
     status: draft
     description: >
       If the worker's diagnoses agree with the known causes on fewer than 50% of the eval
-      set, the worker is retired for this job. Registered before the first scored run.
+      set, the worker must not be used for this job, and its failures are examined. A set of
+      at least 30 cases is needed to retire or adopt the worker; under 50% on such a set
+      retires it. Registered 2026-12-11, and the 30-case minimum added 2026-12-19, both
+      before the first scored run.
     fields:
       priority: must
       category: non-functional

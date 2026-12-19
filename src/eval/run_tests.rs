@@ -1,10 +1,16 @@
 use super::*;
 
 #[test]
-fn under_half_agreement_retires_the_worker_and_half_does_not() {
-    assert!(Score::of(2, 5).retire);
-    assert!(Score::of(0, 1).retire);
-    assert!(!Score::of(3, 6).retire);
+fn only_a_large_set_under_half_agreement_retires_the_worker() {
+    let of = |agreed, total| {
+        let s = Score::of(agreed, total);
+        (s.under_half, s.decisive, s.retire)
+    };
+    assert_eq!(of(0, 6), (true, false, false));
+    assert_eq!(of(3, 6), (false, false, false));
+    assert_eq!(of(0, 29), (true, false, false));
+    assert_eq!(of(14, 30), (true, true, true));
+    assert_eq!(of(15, 30), (false, true, false));
 }
 
 #[test]

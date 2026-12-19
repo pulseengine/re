@@ -209,15 +209,15 @@ artifacts:
 
   - id: VER-EVAL-001
     type: verification
-    title: Only a whole run has a score, and under half agreement retires the worker
+    title: Only a whole run has a score, and only a large set can retire the worker
     status: draft
     description: >
-      The score counts agreed cases over all cases; under half sets retire, exactly half does
-      not. A run that stopped early has no score. Partial: no scored run on the real corpus
+      The score counts agreed cases over all cases; under half sets under_half, exactly half
+      does not, and retire also needs at least 30 cases. A run that stopped early has no score. Partial: no scored run on the real corpus
       has been made.
     fields:
       method: automated-test
-      test-name: under_half_agreement_retires_the_worker_and_half_does_not, disagreement_on_every_case_retires_the_worker, a_quota_answer_ends_the_run_without_a_retry_or_a_score
+      test-name: only_a_large_set_under_half_agreement_retires_the_worker, disagreement_on_a_small_set_is_under_half_but_does_not_retire, a_quota_answer_ends_the_run_without_a_retry_or_a_score
       test-location: src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies

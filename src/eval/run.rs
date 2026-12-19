@@ -16,7 +16,8 @@
 //! A provider that is not on this machine may cost money: the run then needs `max_cost` and
 //! `--approved REF`, which names the approval and is kept in the report (REQ-EVAL-004). The
 //! first worker or judge that fails ends the run, and nothing is tried again. Only a whole run
-//! has a score; under half agreement the worker is retired for this job (REQ-EVAL-001).
+//! has a score. Under half agreement the worker is not used for this job; only a set of
+//! `DECIDING_CASES` or more can retire it (REQ-EVAL-001).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -87,11 +88,18 @@ pub struct Scored {
     pub verdict: Option<Verdict>,
 }
 
+/// The fewest cases that can retire or adopt the worker: the 95% margin is then about 18 points.
+const DECIDING_CASES: usize = 30;
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Score {
     pub agreed: usize,
     pub total: usize,
-    /// Under half agreement: the worker is retired for this job.
+    /// Under half agreement: the worker is not used for this job yet.
+    pub under_half: bool,
+    /// The set is large enough to retire or adopt the worker.
+    pub decisive: bool,
+    /// Under half agreement on a decisive set: the worker is retired for this job.
     pub retire: bool,
 }
 
@@ -361,10 +369,14 @@ fn score(results: &[Scored]) -> Score {
 
 impl Score {
     fn of(agreed: usize, total: usize) -> Self {
+        let under_half = agreed * 2 < total;
+        let decisive = total >= DECIDING_CASES;
         Self {
             agreed,
             total,
-            retire: agreed * 2 < total,
+            under_half,
+            decisive,
+            retire: under_half && decisive,
         }
     }
 }
