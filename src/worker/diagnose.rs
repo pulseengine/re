@@ -89,15 +89,27 @@ pub async fn diagnose(
     source: &Source,
     config: &Config,
     re_bin: PathBuf,
-    mut task: Task,
+    task: Task,
     (repo, run_id): (&str, u64),
     work: &Path,
 ) -> Result<Diagnosis> {
     let fetched = fetch::fetch(source, repo, run_id).await?;
+    diagnose_fetched(&fetched, config, re_bin, task, work).await
+}
+
+/// [`diagnose`] for a run whose logs [`fetch::fetch`] already read.
+pub async fn diagnose_fetched(
+    fetched: &Fetched,
+    config: &Config,
+    re_bin: PathBuf,
+    mut task: Task,
+    work: &Path,
+) -> Result<Diagnosis> {
+    let run_id = fetched.run_id;
     let dir = work.join(format!("run-{run_id}"));
     std::fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let logs = dir.join("logs");
-    write_workspace(&fetched, &logs).await?;
+    write_workspace(fetched, &logs).await?;
     let prompt = dir.join("prompt.md");
     std::fs::write(&prompt, PROMPT)?;
     let workers = dir.join("workers");
@@ -111,7 +123,7 @@ pub async fn diagnose(
     let report = run(&spec(task, &dir, config, re_bin)?).await?;
     let answer = report.answer.unwrap_or_default();
     Ok(record(
-        &fetched,
+        fetched,
         (report.status, &answer, report.error),
         (report.forwarded, report.cost),
     ))

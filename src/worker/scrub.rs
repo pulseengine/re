@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Hosts that may stay in a log, with their subdomains.
 pub const PUBLIC_HOSTS: &[&str] = &[
@@ -35,7 +35,7 @@ pub const PUBLIC_HOSTS: &[&str] = &[
 ];
 
 /// How many values of each class were replaced.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub credentials: usize,
     pub home_paths: usize,

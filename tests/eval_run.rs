@@ -10,13 +10,23 @@ use re::config::Config;
 use re::eval::run::{Ready, load};
 use re::worker::diagnose::{PROMPT, Standing};
 
-const FAKE_ZWINGER: &str = "#!/bin/sh\n\
-if [ \"$1\" = check ]; then\n\
-  echo '{\"schema\":\"zwinger-check/1\",\"result\":\"ok\",\"refusal\":null,\"requires\":[{\"access\":\"write\",\"path\":\"w\",\"allowed\":true}]}'\n\
-  exit 0\n\
-fi\n\
-shift 3\n\
-exec \"$@\"\n";
+/// `check` grants every `--require` except one on a path the profile lists under deny_read.
+const FAKE_ZWINGER: &str = r#"#!/bin/sh
+if [ "$1" = check ]; then
+  prof=$2; shift 4
+  reqs=""; all=ok
+  while [ $# -gt 0 ]; do
+    r=$2; shift 2
+    acc=${r%%:*}; p=${r#*:}; ok=true
+    if grep '^deny_read:' "$prof" | grep -qF "\"$p\""; then ok=false; all=unmet; fi
+    reqs="$reqs${reqs:+,}{\"access\":\"$acc\",\"path\":\"$p\",\"allowed\":$ok}"
+  done
+  echo "{\"schema\":\"zwinger-check/1\",\"result\":\"$all\",\"refusal\":null,\"requires\":[$reqs]}"
+  exit 0
+fi
+shift 3
+exec "$@"
+"#;
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -62,6 +72,10 @@ fn http(status: &str, body: &str) -> String {
 }
 
 fn github() -> String {
+    github_seen().0
+}
+
+fn github_seen() -> (String, Seen) {
     serve(|path, request| {
         let body = match path {
             "/repos/o/r" => r#"{"private":false,"visibility":"public"}"#,
@@ -78,7 +92,6 @@ fn github() -> String {
         };
         http("200 OK", body)
     })
-    .0
 }
 
 /// One model server for both: the worker streams, the judge does not.
@@ -228,4 +241,75 @@ fn a_chat_path_that_leaves_this_machine_is_refused() {
     config.providers[0].chat_path = "@api.provider.invalid/v1".into();
     assert!(load(&path, config, None).is_err());
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `world` with `extra` added to its plan; also what GitHub was asked.
+fn world_with(tag: &str, url: &str, extra: &str) -> (World, Seen) {
+    let base = std::env::temp_dir().join(format!("re-eval-{tag}-{}", std::process::id()));
+    let (path, config) = plan(&base, url);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}{extra}")).unwrap();
+    let (hub, asked) = github_seen();
+    let ready = load(&path, config, None)
+        .unwrap()
+        .with_github(&hub, "127.0.0.1");
+    (World { base, ready }, asked)
+}
+
+#[tokio::test]
+async fn saved_cases_are_scored_without_fetching_logs_or_fixes_again() {
+    let (url, seen) = models("agree");
+    let (w, asked) = world_with("saved", &url, "saved: saved\n");
+    assert_eq!(w.ready.fetch().await.unwrap().len(), 2);
+    assert!(seen.lock().unwrap().is_empty(), "a fetch asks no model");
+    assert!(w.ready.fetch().await.is_err(), "saved cases are kept");
+    asked.lock().unwrap().clear();
+
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.score.unwrap().agreed, 2);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "the visibility, once a case");
+    assert!(asked.iter().all(|r| r.starts_with("GET /repos/o/r HTTP")));
+}
+
+#[tokio::test]
+async fn a_saved_file_for_another_case_stops_the_run_before_any_model() {
+    let (url, seen) = models("agree");
+    let (w, _) = world_with("swapped", &url, "saved: saved\n");
+    w.ready.fetch().await.unwrap();
+    let dir = w.base.join("saved");
+    std::fs::copy(dir.join("run-2.json"), dir.join("run-1.json")).unwrap();
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert!(report.stopped.unwrap().contains("not the plan's case"));
+    assert_eq!(report.score, None);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_plans_deny_list_reaches_the_workers_profile() {
+    let (url, _) = models("agree");
+    let (w, _) = world_with("deny", &url, "deny: [/srv/re-test-secrets]\n");
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert_eq!(report.stopped, None);
+    let profiles = profiles(&w.base.join("work"));
+    assert_eq!(profiles.len(), 2);
+    for p in profiles {
+        let text = std::fs::read_to_string(p).unwrap();
+        let deny = text.lines().find(|l| l.starts_with("deny_read:")).unwrap();
+        assert!(deny.contains("\"/srv/re-test-secrets\""), "{deny}");
+    }
+}
+
+fn profiles(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = e.path();
+        if e.file_type().unwrap().is_dir() {
+            out.extend(profiles(&path));
+        } else if path.ends_with("profile.yaml") {
+            out.push(path);
+        }
+    }
+    out
 }

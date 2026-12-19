@@ -73,6 +73,9 @@ enum Command {
         /// Where the paid run was approved; needed for a provider not on this machine
         #[arg(long, value_name = "REF")]
         approved: Option<String>,
+        /// Only fetch the cases into the plan's `saved` directory; no model is asked
+        #[arg(long, conflicts_with = "approved")]
+        fetch: bool,
     },
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
@@ -139,8 +142,16 @@ async fn run(cli: Cli) -> Result<()> {
             let code = re::worker::cli::run_cli(&task, cli.config, check).await;
             std::process::exit(code);
         }
-        Some(Command::Eval { plan, approved }) => {
-            let code = re::eval::run::run_cli(&plan, cli.config, approved).await;
+        Some(Command::Eval {
+            plan,
+            approved,
+            fetch,
+        }) => {
+            let code = if fetch {
+                re::eval::run::fetch_cli(&plan, cli.config).await
+            } else {
+                re::eval::run::run_cli(&plan, cli.config, approved).await
+            };
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,

@@ -11,7 +11,12 @@
 //! prices_file: prices.yaml       # with max_cost; see `crate::worker::meter`
 //! max_cost: 0.50                 # for the whole run
 //! github_token_env: GITHUB_TOKEN # the variable that holds a public-read token
+//! saved: saved                   # optional: read the cases from here, see below
+//! deny: [/srv/secrets]           # optional: more absolute paths no worker may read or write
 //! ```
+//!
+//! With `saved`, `re eval PLAN.yaml --fetch` fills that directory first and asks no model; the
+//! run then needs no GitHub token (`super::saved`).
 //!
 //! A provider that is not on this machine may cost money: the run then needs `max_cost` and
 //! `--approved REF`, which names the approval and is kept in the report (REQ-EVAL-004). The
@@ -26,17 +31,18 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::judge::{Agreement, Judge, Verdict};
+use super::saved::{self, Saved};
 use crate::config::Config;
 use crate::provider::{self, ProviderConfig};
 use crate::worker::cli::Task;
-use crate::worker::diagnose::{Diagnosis, Standing, diagnose};
+use crate::worker::diagnose::{Diagnosis, Standing, diagnose_fetched};
 use crate::worker::fetch::{self, LOG_HOSTS, Source};
 use crate::worker::meter::{Meter, PriceTable};
 
 /// The most bytes of logs one case may have.
 const MAX_LOG_BYTES: usize = 20 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub repo: String,
@@ -73,6 +79,10 @@ pub struct Plan {
     pub max_cost: Option<f64>,
     #[serde(default = "token_env")]
     pub github_token_env: String,
+    #[serde(default)]
+    pub saved: Option<PathBuf>,
+    #[serde(default)]
+    pub deny: Vec<PathBuf>,
 }
 
 fn token_env() -> String {
@@ -135,6 +145,22 @@ pub struct Ready {
 }
 
 pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Ready> {
+    let ready = read_plan(path, config, approved)?;
+    for m in [&ready.plan.worker, &ready.plan.judge] {
+        let p = provider::find(&ready.config.providers, &m.provider)?;
+        let capped = ready.plan.max_cost.is_some() && ready.approved.is_some();
+        if !is_local(&p.chat_url()?) && !capped {
+            bail!(
+                "provider {} is not on this machine: the eval needs max_cost and --approved",
+                p.name
+            );
+        }
+    }
+    Ok(ready)
+}
+
+/// The plan and its cases, checked, but not yet whether its models may be asked.
+fn read_plan(path: &Path, config: Config, approved: Option<String>) -> Result<Ready> {
     let read = |p: &Path| {
         std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))
     };
@@ -150,15 +176,6 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
         bail!("the eval plan: work_dir and zwinger must be absolute paths");
     }
     provider::validate(&config.providers)?;
-    for m in [&plan.worker, &plan.judge] {
-        let p = provider::find(&config.providers, &m.provider)?;
-        if !is_local(&p.chat_url()?) && (plan.max_cost.is_none() || approved.is_none()) {
-            bail!(
-                "provider {} is not on this machine: the eval needs max_cost and --approved",
-                p.name
-            );
-        }
-    }
     let token = std::env::var(&plan.github_token_env).unwrap_or_default();
     let source = github(&cases.cases, token);
     Ok(Ready {
@@ -202,6 +219,36 @@ impl Ready {
         self
     }
 
+    fn saved_dir(&self) -> Option<PathBuf> {
+        Some(self.dir.join(self.plan.saved.as_ref()?))
+    }
+
+    /// Fetch every case into the plan's `saved` directory, which must be new. No model is asked.
+    pub async fn fetch(&self) -> Result<Vec<PathBuf>> {
+        let dir = self
+            .saved_dir()
+            .context("the eval plan: --fetch needs saved")?;
+        std::fs::create_dir(&dir)
+            .with_context(|| format!("saved {} must be new", dir.display()))?;
+        let mut out = Vec::new();
+        for case in &self.cases {
+            let got = saved::fetch_case(&self.source, case)
+                .await
+                .with_context(|| format!("{} run {}", case.repo, case.run_id))?;
+            out.push(saved::write(&dir, &got)?);
+        }
+        Ok(out)
+    }
+
+    /// The case's logs and fix: from `saved` when the plan has it, else from GitHub.
+    async fn inputs(&self, case: &Case) -> Result<Saved> {
+        let Some(dir) = self.saved_dir() else {
+            return saved::fetch_case(&self.source, case).await;
+        };
+        fetch::require_public(&self.source, &case.repo).await?;
+        saved::read(&dir, case)
+    }
+
     /// Run every case in order, until one fails.
     pub async fn run(&self, re_bin: &Path) -> Result<Report> {
         std::fs::create_dir(&self.plan.work_dir).with_context(|| {
@@ -230,15 +277,13 @@ impl Ready {
     }
 
     async fn one(&self, case: &Case, re_bin: &Path, report: &mut Report) -> Result<()> {
-        // The fix first: a case without one costs no model call.
-        let fix = fetch::fix_pr(&self.source, &case.repo, case.fix_pr).await?;
+        let Saved { fix, run, .. } = self.inputs(case).await?;
         let task = self.task(&report.used)?;
-        let diagnosis = diagnose(
-            &self.source,
+        let diagnosis = diagnose_fetched(
+            &run,
             &self.config,
             re_bin.to_path_buf(),
             task,
-            (&case.repo, case.run_id),
             &self.plan.work_dir,
         )
         .await?;
@@ -315,7 +360,7 @@ impl Ready {
             request_timeout_secs: 120,
             prices_file: max_cost.and(self.prices_path()?),
             max_cost,
-            deny: Vec::new(),
+            deny: self.plan.deny.clone(),
         })
     }
 
@@ -407,6 +452,27 @@ pub async fn run_cli(plan: &Path, config: Option<PathBuf>, approved: Option<Stri
             1
         }
     }
+}
+
+/// `--fetch`: the files written, one path a line. Exit 0 when every case was saved, 1 when not,
+/// 2 for a plan that cannot be used.
+pub async fn fetch_cli(plan: &Path, config: Option<PathBuf>) -> i32 {
+    let ready = crate::exec::load_config(config.as_deref())
+        .and_then(|config| read_plan(plan, config, None));
+    let (code, e) = match ready {
+        Err(e) => (2, e),
+        Ok(ready) => match ready.fetch().await {
+            Ok(files) => {
+                for f in files {
+                    println!("{}", f.display());
+                }
+                return 0;
+            }
+            Err(e) => (1, e),
+        },
+    };
+    eprintln!("re eval: {e:#}");
+    code
 }
 
 #[cfg(test)]

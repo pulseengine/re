@@ -40,7 +40,7 @@ pub struct Source {
 }
 
 /// One failed run, scrubbed.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fetched {
     pub repo: String,
     pub run_id: u64,
@@ -51,7 +51,7 @@ pub struct Fetched {
 }
 
 /// One failed job.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobLog {
     pub name: String,
     pub failing_steps: Vec<String>,
@@ -95,6 +95,11 @@ struct Step {
 
 fn failed(conclusion: &Option<String>) -> bool {
     matches!(conclusion.as_deref(), Some("failure" | "timed_out"))
+}
+
+/// Refuse `repo` unless it is on the allow list and public now.
+pub async fn require_public(source: &Source, repo: &str) -> Result<()> {
+    Hub::new(source)?.require_public(repo).await
 }
 
 /// Fetch run `run_id` of `repo`: its failed jobs with their scrubbed logs.
@@ -141,7 +146,7 @@ pub async fn fetch(source: &Source, repo: &str, run_id: u64) -> Result<Fetched> 
 }
 
 /// A merged pull request, scrubbed: what the eval's judge sees of the fix.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixPr {
     pub title: String,
     pub body: String,

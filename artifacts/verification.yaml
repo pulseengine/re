@@ -246,11 +246,13 @@ artifacts:
     description: >
       eval/cases.yaml parses and holds five to ten cases; a live test, run by hand, fetches every
       case's logs and fix from GitHub (all six on 2026-12-18); the eval reads a case's log with the
-      worker's fetcher and refuses a fix PR that was not merged. Partial: that each PR fixes
+      worker's fetcher and refuses a fix PR that was not merged. Cases saved by --fetch are
+      scored with one visibility question each and no other GitHub request, and a file saved
+      for another case stops the run before any model is asked. Partial: that each PR fixes
       its run's failure was checked by hand on 2026-12-18.
     fields:
       method: automated-test
-      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, live_every_case_of_the_corpus_can_be_fetched, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, live_every_case_of_the_corpus_can_be_fetched, saved_cases_are_scored_without_fetching_logs_or_fixes_again, a_saved_file_for_another_case_stops_the_run_before_any_model, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
       test-location: src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
@@ -261,12 +263,13 @@ artifacts:
     title: The eval calls the worker's own diagnose function
     status: draft
     description: >
-      re eval runs each case through worker::diagnose, which fetches, scrubs, prompts and
-      starts re exec under zwinger. The end-to-end test uses a stand-in zwinger. Partial: no
+      re eval fetches and scrubs each case with the worker's fetch and runs it through
+      worker::diagnose_fetched, the half of diagnose that prompts and starts re exec under
+      zwinger; the plan's deny list reaches each worker's profile. The end-to-end test uses a stand-in zwinger. Partial: no
       CI job for diagnosis calls that function yet, so the eval is its only caller.
     fields:
       method: automated-test
-      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, the_plans_deny_list_reaches_the_workers_profile
       test-location: tests/eval_run.rs
     links:
       - type: verifies
