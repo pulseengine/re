@@ -168,6 +168,7 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
         p.token()?;
         ready.meter(m, ready.plan.max_cost)?;
     }
+    ready.usable()?;
     Ok(ready)
 }
 
@@ -229,6 +230,28 @@ impl Ready {
         self.source.api = api.into();
         self.source.log_hosts = vec![log_host.into()];
         self
+    }
+
+    /// Refuse a plan whose first worker could not start.
+    fn usable(&self) -> Result<()> {
+        self.task(&Used::default())?;
+        let p = provider::find(&self.config.providers, &self.plan.worker.provider)?;
+        if !p.tools || (self.plan.max_cost.is_some() && !p.stream_usage) {
+            bail!(
+                "provider {} needs tools, and stream_usage for max_cost",
+                p.name
+            );
+        }
+        if let Some(path) = self.plan.deny.iter().find(|d| !d.is_absolute()) {
+            bail!("the eval plan: deny {} is not absolute", path.display());
+        }
+        if !self.plan.zwinger.is_file() {
+            bail!(
+                "the eval plan: no zwinger at {}",
+                self.plan.zwinger.display()
+            );
+        }
+        Ok(())
     }
 
     fn saved_dir(&self) -> Option<PathBuf> {
@@ -322,7 +345,12 @@ impl Ready {
         let status = diagnosis.status;
         let why = diagnosis.error.clone().unwrap_or_default();
         // Without the quotes: they are log text, which anyone can write to sway the judge.
-        let answer = without_quotes(&diagnosis.root_cause);
+        let log: String = run
+            .jobs
+            .iter()
+            .flat_map(|j| [j.log.as_str(), "\n"])
+            .collect();
+        let answer = without_quotes(&diagnosis.root_cause, &log);
         report.results.push(Scored {
             case: case.clone(),
             diagnosis,

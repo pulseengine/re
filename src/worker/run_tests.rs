@@ -459,6 +459,7 @@ fn report(status: Status, spent: Option<&str>, left: bool) -> Report {
         stopped: None,
         forwarded: 0,
         refused: 0,
+        budget: None,
         left_worktree: left.then(|| PathBuf::from("/w")),
         cost: Some(super::super::meter::Cost {
             input_tokens: 0,

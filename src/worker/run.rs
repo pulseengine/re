@@ -78,6 +78,8 @@ pub struct Report {
     pub exit_code: Option<i32>,
     /// Why the parent stopped the worker, if it did.
     pub stopped: Option<String>,
+    /// Which of its own limits stopped it: `max_steps`, `max_tokens`, `timeout` or `stopped`.
+    pub budget: Option<String>,
     /// Model requests the parent forwarded, and protocol violations it refused.
     pub forwarded: u64,
     pub refused: u64,
@@ -113,7 +115,7 @@ pub fn worker_env(home: &Path) -> Vec<(String, String)> {
 pub async fn run(spec: &Spec) -> Result<Report> {
     let mut host = Host::new(spec.upstream.clone())?;
     let wt = Worktree::create(&spec.repo, &spec.workers_dir, &spec.name, &spec.base).await?;
-    host.hide(&wt.path);
+    host.hide(&[&wt.path, &spec.workers_dir, &spec.repo]);
     let dir = spec.workers_dir.join(format!("{}.d", spec.name));
     std::fs::create_dir(&dir).context("worker: cannot create its directory")?;
     let dir = dir.canonicalize()?;
@@ -491,6 +493,7 @@ async fn finish(spec: &Spec, wt: &Worktree, o: Outcome) -> Result<Report> {
         error: o.error.or_else(|| field("error")),
         exit_code: o.exit_code,
         stopped: o.stopped,
+        budget: field("budget"),
         forwarded: 0,
         refused: 0,
         left_worktree: None,
@@ -518,6 +521,7 @@ fn left_as_is(spec: &Spec, wt: &Worktree, o: &Outcome, why: &str) -> Report {
         error: Some(error),
         exit_code: o.exit_code,
         stopped: o.stopped.clone(),
+        budget: None,
         forwarded: 0,
         refused: 0,
         left_worktree: Some(wt.path.clone()),

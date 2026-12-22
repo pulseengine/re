@@ -643,7 +643,7 @@ async fn each_metered_request_is_cut_to_the_output_the_cap_still_pays_for() {
 
 /// The provider may have billed a request whose answer nobody waited for.
 #[tokio::test]
-async fn an_abandoned_request_spends_the_cap() {
+async fn an_abandoned_request_costs_the_most_it_can() {
     let (url, _) = upstream_with(Duration::from_secs(5), SSE_USAGE).await;
     for last in [
         "",
@@ -657,7 +657,12 @@ async fn an_abandoned_request_spends_the_cap() {
         let by = Some(Instant::now() + Duration::from_millis(300));
         let end = host.serve(&mut r, &mut Vec::new(), GAP, by).await;
         assert!(end.is_ok(), "{end:?}");
-        assert!(!host.meter.unwrap().open(), "{last}");
+        // 16 384 tokens out at 2, and the request's bytes as tokens in at 1.
+        let m = host.meter.unwrap();
+        assert_eq!(m.output_tokens, 16_384, "{last}");
+        assert!((50..2_000).contains(&m.input_tokens), "{last}");
+        assert_eq!(m.spent_micro, m.input_tokens + 2 * 16_384);
+        assert!(m.open(), "the run can go on");
     }
 }
 

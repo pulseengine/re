@@ -56,6 +56,47 @@ fn a_worker_that_did_not_finish_is_never_supported() {
     assert_eq!(of(Status::Failed), Standing::Failed);
 }
 
+/// Only the worker's own steps or time make it `Incomplete`. Tokens and money are what the
+/// whole eval has left, and a stop is the parent's.
+#[test]
+fn only_its_own_steps_or_time_leave_a_worker_unfinished() {
+    let end = |budget: &str, stopped: Option<&str>, spent: Option<&str>| {
+        let report = Report {
+            name: "w".into(),
+            status: Status::Incomplete,
+            branch: None,
+            commit: None,
+            stat: String::new(),
+            answer: None,
+            error: None,
+            exit_code: Some(3),
+            stopped: stopped.map(String::from),
+            budget: Some(budget.into()),
+            forwarded: 1,
+            refused: 0,
+            left_worktree: None,
+            cost: Some(Cost {
+                input_tokens: 0,
+                output_tokens: 0,
+                spent_micro: 0,
+                cap_micro: 1,
+                spent: spent.map(String::from),
+            }),
+        };
+        ended(&report)
+    };
+    assert_eq!(end("max_steps", None, None).0, Status::Incomplete);
+    assert_eq!(end("timeout", None, None).0, Status::Incomplete);
+    for (got, why) in [
+        (end("max_tokens", None, None), "max_tokens"),
+        (end("max_steps", None, Some("no usage")), "no usage"),
+        (end("timeout", Some("no progress"), None), "no progress"),
+        (end("stopped", None, None), "stopped"),
+    ] {
+        assert_eq!(got, (Status::Failed, Some(why.into())));
+    }
+}
+
 #[test]
 fn an_error_names_no_user() {
     let error = "worker profile does not deny: read /home/alice/.config/tok".to_string();

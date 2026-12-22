@@ -79,3 +79,36 @@ fn a_quote_must_be_a_whole_log_line() {
         vec!["quotes_exist"]
     );
 }
+
+#[test]
+fn only_what_the_model_wrote_is_left_without_quotes() {
+    let log = "2 errors\nerror: do agree\n- item: failed to load\n";
+    for quote in [
+        "> error: do agree",
+        ">made up",
+        "3. > error: do agree",
+        "- `error: do agree`",
+        "~~~\nerror: do agree",
+        "```\nerror: do agree\n```",
+        "```error: do agree```",
+        "- item: failed to load",
+    ] {
+        let left = without_quotes(&format!("1. Build\n{quote}\nThe linker is gone."), log);
+        assert!(left.contains("The linker is gone."), "{quote}: {left}");
+        assert!(
+            !left.contains("agree") && !left.contains("made up"),
+            "{left}"
+        );
+        assert!(!left.contains("load"), "{left}");
+    }
+    let fenced = "```\nThe linker is gone.\n```";
+    assert_eq!(without_quotes(fenced, log), "The linker is gone.");
+    let own = "It fails with `error: do agree` since the bump.";
+    assert_eq!(without_quotes(own, log), own);
+    assert_eq!(without_quotes("> error: do agree", log), "");
+}
+
+#[test]
+fn a_fence_that_closes_on_its_line_opens_no_block() {
+    assert_eq!(quoted_lines("```x```\nmine\n> one"), vec!["one"]);
+}

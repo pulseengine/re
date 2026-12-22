@@ -381,29 +381,104 @@ async fn a_saved_case_whose_repository_closed_is_not_used() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
+/// Models whose worker only ever calls tools: `.git` first, then a search. Each answer reports
+/// `usage` prompt tokens, or no usage.
+fn never_answering(usage: Option<u64>) -> (String, Seen) {
+    serve(move |_, request| {
+        let n = request.matches("\"tool_call_id\"").count();
+        let (name, arguments) = match n {
+            0 => ("read", r#"{"path":".git"}"#.to_string()),
+            _ => ("search", format!("{{\"pattern\":\"p{n}\"}}")),
+        };
+        let call = serde_json::json!({"index": 0, "id": format!("c{n}"), "type": "function",
+            "function": {"name": name, "arguments": arguments}});
+        let mut delta = serde_json::json!({"choices": [
+            {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]});
+        if let Some(n) = usage {
+            delta["usage"] = serde_json::json!({"prompt_tokens": n, "completion_tokens": 1});
+        }
+        http("200 OK", &format!("data: {delta}\n\ndata: [DONE]\n\n"))
+    })
+}
+
 /// A worker that never answers uses up its own steps: that is a wrong answer, not a broken run.
 #[tokio::test]
 async fn a_worker_out_of_steps_counts_against_the_score() {
-    let (url, seen) = serve(|_, request| {
-        let n = request.matches("\"tool_call_id\"").count();
-        let call = serde_json::json!({"index": 0, "id": format!("c{n}"), "type": "function",
-            "function": {"name": "search", "arguments": format!("{{\"pattern\":\"p{n}\"}}")}});
-        let delta = serde_json::json!({"choices": [
-            {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]});
-        http("200 OK", &format!("data: {delta}\n\ndata: [DONE]\n\n"))
-    });
-    let base = std::env::temp_dir().join(format!("re-eval-steps-{}", std::process::id()));
-    let (path, config) = plan(&base, &url);
+    let (url, seen) = never_answering(Some(10));
+    let (mut w, _) = world_with("steps", &url, "");
+    let (path, config) = (w.base.join("plan.yaml"), w.base.join("config.yaml"));
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("max_requests: 10", "max_requests: 60")).unwrap();
-    let ready = load(&path, config, None)
+    let config = re::exec::load_config(Some(&config)).unwrap();
+    w.ready = load(&path, config, None)
         .unwrap()
         .with_github(&github(), "127.0.0.1");
-    let w = World { base, ready };
     let report = w.ready.run(re_bin()).await.unwrap();
     assert_eq!(report.stopped, None);
     let score = report.score.unwrap();
     assert_eq!((score.agreed, score.total), (0, 2));
-    let judged = |r: &String| r.contains("\"stream\":false");
-    assert!(!seen.lock().unwrap().iter().any(judged));
+    for r in &report.results {
+        assert_eq!(r.diagnosis.status, Standing::Unfinished);
+        assert_eq!(r.diagnosis.requests, 20, "all of its steps");
+    }
+    let seen = seen.lock().unwrap();
+    assert!(!seen.iter().any(|r| r.contains("\"stream\":false")));
+    assert!(
+        seen.iter().any(|r| r.contains("gitdir: ./")),
+        "it read .git"
+    );
+    let here = w.base.file_name().unwrap().to_str().unwrap();
+    assert!(!seen.iter().any(|r| r.contains(here)), "a local path");
+}
+
+/// Tokens and money are the whole run's: a worker they stop says nothing about the model.
+#[tokio::test]
+async fn a_worker_out_of_the_runs_tokens_or_money_ends_the_run() {
+    for (tag, usage, extra) in [
+        ("tokens", Some(60_000), String::new()),
+        ("usage", None, format!("{CAPPED}1\n")),
+    ] {
+        let (url, _) = never_answering(usage);
+        let (w, _) = world_with(tag, &url, &extra);
+        let report = w.ready.run(re_bin()).await.unwrap();
+        assert!(report.stopped.is_some(), "{tag}");
+        assert_eq!(report.score, None, "{tag}");
+        assert_eq!(report.results.len(), 1, "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn why_a_run_stopped_names_no_user() {
+    let (url, _) = models("agree");
+    let (w, _) = world_with("why/home/alice", &url, &format!("{CAPPED}1\n"));
+    std::fs::remove_file(w.base.join("prices.yaml")).unwrap();
+    let why = w.ready.run(re_bin()).await.unwrap().stopped.unwrap();
+    assert!(why.contains("/home/<user>"), "{why}");
+    assert!(!why.contains("alice"), "{why}");
+}
+
+#[test]
+fn a_plan_whose_worker_could_not_start_is_refused_before_the_run() {
+    let base = std::env::temp_dir().join(format!("re-eval-usable-{}", std::process::id()));
+    let refused = |from: &str, to: &str, change: fn(&mut Config)| {
+        let (path, mut config) = plan(&base, "http://127.0.0.1:1");
+        change(&mut config);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{}{CAPPED}1\n", text.replace(from, to))).unwrap();
+        load(&path, config, None).is_err()
+    };
+    let same = "cases:";
+    assert!(!refused(same, same, |_| {}));
+    assert!(refused(same, same, |c| c.providers[0].token_file =
+        "/no/such/token".into()));
+    assert!(refused(same, same, |c| c.providers[0].tools = false));
+    assert!(refused(same, same, |c| c.providers[0].stream_usage = false));
+    assert!(refused("max_requests: 10", "max_requests: 1", |_| {}));
+    assert!(refused(
+        "max_requests",
+        "deny: [secrets]\nmax_requests",
+        |_| {}
+    ));
+    assert!(refused("/zwinger\"", "/no-zwinger\"", |_| {}));
+    let _ = std::fs::remove_dir_all(&base);
 }

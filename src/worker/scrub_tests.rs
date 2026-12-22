@@ -268,3 +268,47 @@ fn windows_homes_and_joined_addresses_go() {
     );
     assert_eq!(one("1.2.3 and 300.1.1.1"), "1.2.3 and 300.1.1.1");
 }
+
+#[test]
+fn quoted_bearers_and_odd_flag_values_go() {
+    for log in [
+        "Bearer \"abcDEF123hunter2abc\"",
+        "bearer: abcDEF123hunter2abc",
+        "x --password $hunter2",
+        "x --password -hunter2x",
+        r#"x --password "a\"hunter2""#,
+    ] {
+        gone(log, "hunter2");
+    }
+}
+
+#[test]
+fn code_words_and_base64_digests_stay() {
+    for text in [
+        "Token => TokenKind::Ident,",
+        "match token => {",
+        "error: --token requires a value",
+        "self.items.at(3)",
+        "got: sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+    ] {
+        assert_eq!(one(text), text);
+    }
+}
+
+#[test]
+fn a_user_on_another_volume_goes() {
+    assert_eq!(
+        one("run /Volumes/Data/alice/x"),
+        "run /Volumes/Data/<user>/x"
+    );
+    assert_eq!(one("run /mnt/c/Users/alice/x"), "run /mnt/c/Users/<user>/x");
+}
+
+/// Anyone can write a log: a long word of colons must not take quadratic time.
+#[test]
+fn a_long_word_of_colons_is_quick() {
+    let log = "::a".repeat(100_000);
+    let start = std::time::Instant::now();
+    scrub(&log);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

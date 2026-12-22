@@ -119,12 +119,16 @@ impl Host {
         })
     }
 
-    /// Show the provider `.` in place of `dir`: its path can hold a user's name.
-    pub fn hide(&mut self, dir: &Path) {
-        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        self.hidden = vec![real.display().to_string(), dir.display().to_string()];
+    /// Show the provider `.` in place of each of `dirs`: a path can hold a user's name.
+    pub fn hide(&mut self, dirs: &[&Path]) {
+        for dir in dirs {
+            let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            self.hidden.push(real.display().to_string());
+            self.hidden.push(dir.display().to_string());
+        }
         // The longer first: `/private/var/x` holds `/var/x`.
         self.hidden.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        self.hidden.dedup();
     }
 
     /// The worker was told to stop: any further request is a violation.
@@ -270,6 +274,12 @@ impl Host {
             self.capped += 1;
             return Ok((402, "relay: cost cap reached".to_string()));
         }
+        // A token is at least one byte, so this is the most the request can cost.
+        let most = self.meter.as_ref().map(|_| {
+            let output = body.get("max_tokens").and_then(Value::as_u64);
+            let input = body.to_string().len() as u64;
+            (input, output.unwrap_or(MAX_OUTPUT_TOKENS))
+        });
         // Biased: a line already waiting is a second line while this request is pending,
         // even when the answer is ready at the same moment.
         let answer = tokio::select! {
@@ -282,8 +292,8 @@ impl Host {
             Ok(answer) => answer,
             Err(ended) => {
                 // The provider may bill the request even though nobody waits for its answer.
-                if let Some(m) = self.meter.as_mut() {
-                    m.account(0, "", false);
+                if let (Some(m), Some((input, output))) = (self.meter.as_mut(), most) {
+                    m.abandon(input, output);
                 }
                 return Err(match ended {
                     Some(extra) => self.while_pending(extra),

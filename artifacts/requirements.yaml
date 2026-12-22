@@ -417,7 +417,8 @@ artifacts:
       cold judge sees only the diagnosis and the fix PR (title, body, diff), answers agree or
       disagree with one reason, and its model id is recorded with every verdict. Log lines the
       diagnosis quotes must not reach the judge. A worker that uses up its own steps or time
-      counts as a disagreement. Fixed before any scored run.
+      counts as a disagreement; one stopped by the run's tokens or money ends the run without
+      a score. Fixed before any scored run.
     fields:
       priority: must
       category: non-functional

@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::cli::{Task, spec};
 use super::fetch::{self, Fetched, Source};
 use super::meter::Cost;
-use super::run::{Status, run};
+use super::run::{Report, Status, run};
 use super::scrub::{Counts, scrub};
 use super::worktree::run_git;
 use crate::config::Config;
@@ -51,9 +51,10 @@ pub enum Standing {
     Supported,
     /// The worker answered, but a check failed.
     Unsupported,
-    /// The worker used up its own steps, tokens or time before it answered.
+    /// The worker used up its own steps or time before it answered.
     Unfinished,
-    /// Something broke, or the parent stopped the worker: this says nothing about the model.
+    /// Something broke, the parent stopped the worker, or it used up the tokens or money it
+    /// was given: this says nothing about the model.
     Failed,
 }
 
@@ -123,16 +124,28 @@ pub async fn diagnose_fetched(
     task.prompt_file = prompt;
     task.tools = vec!["read".into(), "search".into()];
     let report = run(&spec(task, &dir, config, re_bin)?).await?;
+    let (status, error) = ended(&report);
     let answer = report.answer.unwrap_or_default();
-    let status = match report.status {
-        Status::Incomplete if report.stopped.is_some() => Status::Failed,
-        status => status,
-    };
     Ok(record(
         fetched,
-        (status, &answer, report.error),
+        (status, &answer, error),
         (report.forwarded, report.cost),
     ))
+}
+
+/// How the worker ended, and why if it gave no answer. It is `Incomplete` only when its own
+/// steps or time ran out; every other early end is `Failed`, because the model did not cause it.
+fn ended(r: &Report) -> (Status, Option<String>) {
+    if r.status != Status::Incomplete {
+        return (r.status, r.error.clone());
+    }
+    let spent = r.cost.as_ref().and_then(|c| c.spent.clone());
+    let own = matches!(r.budget.as_deref(), Some("max_steps" | "timeout"));
+    if own && r.stopped.is_none() && spent.is_none() {
+        return (Status::Incomplete, r.error.clone());
+    }
+    let why = r.error.clone().or(spent).or(r.stopped.clone());
+    (Status::Failed, why.or(r.budget.clone()))
 }
 
 /// The record for a worker that ended with `(status, answer, error)` after `(requests, cost)`.

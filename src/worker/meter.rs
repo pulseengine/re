@@ -16,7 +16,8 @@
 //!
 //! The parent meters each answer it forwards, from the `usage` the provider reports (the last
 //! one in a streamed body). An answer without usage, or one the relay could not read whole,
-//! spends the whole cap, so nothing more is forwarded. The check comes before each request,
+//! spends the whole cap, so nothing more is forwarded. A request the worker gave up while it
+//! was pending is charged the most it can cost. The check comes before each request,
 //! and each request's `max_tokens` is cut to what the rest of the cap pays for, so a run can
 //! pass its cap only by the prompt tokens of its last request.
 
@@ -151,6 +152,12 @@ impl Meter {
         }
     }
 
+    /// Count a request given up while pending, at the most it can be billed: its answer never
+    /// came, so the provider's own count is unknown.
+    pub fn abandon(&mut self, most_input: u64, most_output: u64) {
+        self.add(most_input, most_output);
+    }
+
     fn spend_all(&mut self, why: &str) {
         self.spent_micro = self.spent_micro.max(self.cap_micro);
         self.spent = Some(why.into());
@@ -176,6 +183,10 @@ impl Meter {
             self.spend_all("an answer without token usage");
             return;
         };
+        self.add(input, output);
+    }
+
+    fn add(&mut self, input: u64, output: u64) {
         self.input_tokens += input;
         self.output_tokens += output;
         let micro =

@@ -109,7 +109,7 @@ pub fn quoted_lines(answer: &str) -> Vec<&str> {
     let mut fenced = false;
     let mut out = Vec::new();
     for line in answer.lines() {
-        if line.trim_start().starts_with("```") {
+        if is_fence(line) {
             fenced = !fenced;
             continue;
         }
@@ -125,16 +125,35 @@ pub fn quoted_lines(answer: &str) -> Vec<&str> {
     out
 }
 
-/// `answer` without the lines it quotes: what the model wrote itself.
-pub fn without_quotes(answer: &str) -> String {
-    let mut fenced = false;
+/// A line that opens or closes a block, and does not do both.
+fn is_fence(line: &str) -> bool {
+    let rest = line.trim_start().strip_prefix("```");
+    rest.is_some_and(|r| !r.contains("```"))
+}
+
+/// `line` without list, quote and code marks around it, and whether a quote mark was one.
+fn unmarked(line: &str) -> (&str, bool) {
+    let list = |c: char| c.is_whitespace() || matches!(c, '-' | '*');
+    let mut rest = line.trim_start_matches(list);
+    let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if number.len() < rest.len() && number.starts_with(['.', ')']) {
+        rest = number[1..].trim_start_matches(list);
+    }
+    let quoted = rest.starts_with('>');
+    let marks = |c: char| c.is_whitespace() || matches!(c, '>' | '`');
+    (rest.trim_matches(marks), quoted)
+}
+
+/// `answer` without the lines it quotes: those after a `>`, and those that are a whole line of
+/// `log` however they are marked. A log line inside a sentence of the model's own stays.
+pub fn without_quotes(answer: &str, log: &str) -> String {
+    let log: std::collections::HashSet<&str> = log.lines().map(|l| unmarked(l).0).collect();
     let own = answer.lines().filter(|line| {
-        let line = line.trim_start();
-        let fence = line.starts_with("```");
-        fenced ^= fence;
-        !(fence || fenced || line.starts_with('>'))
+        let (text, quoted) = unmarked(line);
+        text.is_empty() || !(quoted || log.contains(text))
     });
-    own.collect::<Vec<_>>().join("\n").trim().to_string()
+    let own: Vec<&str> = own.filter(|l| !is_fence(l)).collect();
+    own.join("\n").trim().to_string()
 }
 
 fn quotes_exist(answer: &str, log: &str) -> CheckResult {
