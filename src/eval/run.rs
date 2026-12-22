@@ -348,7 +348,11 @@ impl Ready {
         let log: String = run
             .jobs
             .iter()
-            .flat_map(|j| [j.log.as_str(), "\n"])
+            .flat_map(|j| {
+                let names = j.failing_steps.iter().map(String::as_str);
+                let texts = [j.log.as_str(), j.name.as_str()].into_iter().chain(names);
+                texts.flat_map(|t| [t, "\n"])
+            })
             .collect();
         let answer = without_quotes(&diagnosis.root_cause, &log);
         report.results.push(Scored {

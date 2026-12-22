@@ -79,8 +79,7 @@ const SECRET: &str = concat!(
 /// What may stand between a name and its value.
 const IS: &str = r"(?:=>|:=|[:=])\s*";
 /// Values named as a secret, whatever they look like. A quoted value goes up to its quote, also
-/// inside a wrapper (`Some("x")`), and one after `=` up to the next space; after `=>` only a
-/// password's, because `Token => Kind::Ident` is code. After a colon, a secret that is not a
+/// inside a wrapper (`Some("x")`), and one after `=` up to the next space. After a colon, a secret that is not a
 /// password needs eight characters, so `unexpected token: x` stays; a second colon makes it a
 /// Rust path (`signature::keyless`).
 static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -89,9 +88,6 @@ static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(&format!(r#"{name}{IS}(?:[\w:]+\(\s*)*\\*")[^"\r\n]+"#)),
         re(&format!(r#"{name}{IS}(?:[\w:]+\(\s*)*\\*')[^'\r\n]+"#)),
         re(&format!(r#"{name}:?=\s*)[^\s"'<=>]\S*"#)),
-        re(&format!(
-            r#"(?i)({PASSWORD}\\*["']?\s*=>\s*)[^\s"'<=>{{]\S*"#
-        )),
         re(&format!(r#"(?i)({PASSWORD}\\*["']?\s*:\s*)[^\s"'`<:]\S*"#)),
         re(&format!(
             r#"(?i)({SECRET}\\*["']?\s*:\s*)[^\s"'`<:]\S{{7,}}"#
@@ -99,8 +95,15 @@ static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(r#"(?i)(\b(?:key|sig)=)[^\s"'<=]\S{7,}"#),
     ]
 });
+/// `token => x`, without quotes. Unless the name is a password's, a path, a call or a value
+/// under eight characters is code (`Token => Kind::Ident`).
+static ARROW: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?\s*=>\s*)([^\s"'<=>{{]\S*)"#
+    ))
+});
 /// `--token x`, on one line. The name of a variable (`"$TOKEN"`) is no secret and stays, and
-/// so does a bare word after a flag that is not a password's (`--token requires a value`).
+/// so does a short plain word after a flag that is not a password's (`--token requires a value`).
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
         r#"(?i)(--(?:[\w-]*-)?(?:{PASSWORD}|{SECRET})[ \t]+)("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s"'<-]\S*|-[^\s-]\S{{3,}})"#
@@ -126,7 +129,7 @@ static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b"));
 static HOME: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(/home/|/Users/|/Volumes/[^/\s]+/|/mnt/[a-z]/(?i:users)/|[A-Za-z]:\\+(?i:users)\\+)[^/\\\s:'"`,;)<>]+"#,
+        r#"(/home/|/Users/|/Volumes/[^/\s]+/(?:(?i:users|home)/)?|/mnt/[a-z]/(?i:users)/|[A-Za-z]:\\+(?i:users)\\+)[^/\\\s:'"`,;)<>]+"#,
     )
 });
 static MACHINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)((?:Runner|Machine) name: )[^\r\n]+"));
@@ -197,10 +200,13 @@ pub fn scrub(log: &str) -> (String, Counts) {
         (!is_public(&c[2])).then(|| format!("{}<host>", &c[1]))
     });
     s = replace(&BARE_HOST, &s, &mut n.hosts, |c| {
-        // A country's ending counts from three labels on, and not before a parenthesis:
+        // A country's ending counts from three labels on, and not as a method's name:
         // `foo.it` and `self.items.at(3)` are code.
         let host = c[0].trim_end_matches('(');
-        let code = c.get(1).is_some() && (host.matches('.').count() < 2 || !c[2].is_empty());
+        let code = c.get(1).is_some_and(|end| {
+            let method = matches!(end.as_str(), "at" | "be" | "is" | "it" | "no");
+            host.matches('.').count() < 2 || method && !c[2].is_empty()
+        });
         (!code && !is_public(host)).then(|| format!("<host>{}", &c[2]))
     });
     (s, n)
@@ -212,14 +218,22 @@ fn named_secrets(mut s: String, count: &mut usize) -> String {
         s = replace(named, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
     }
     s = replace(&FLAG, &s, count, |c| {
-        let bare = !c[2].starts_with(['"', '\'']) && !c[1].to_ascii_lowercase().contains("pass");
-        let word = bare && !c[2].contains(|c: char| c.is_ascii_digit());
-        (!word && !VARIABLE.is_match(&c[2])).then(|| format!("{}{MASK}", &c[1]))
+        let word = c[2].len() <= 10 && c[2].chars().all(|c| c.is_ascii_lowercase());
+        let stays = word && !is_password(&c[1]) || VARIABLE.is_match(&c[2]);
+        (!stays).then(|| format!("{}{MASK}", &c[1]))
+    });
+    s = replace(&ARROW, &s, count, |c| {
+        let code = c[2].len() < 8 || c[2].contains("::") || c[2].contains('(');
+        (is_password(&c[1]) || !code).then(|| format!("{}{MASK}", &c[1]))
     });
     replace(&BEARER, &s, count, |c| {
         c[2].contains(|c: char| c.is_ascii_digit())
             .then(|| format!("{}{MASK}", &c[1]))
     })
+}
+
+fn is_password(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("pass")
 }
 
 /// Replace each match `with` gives a text for, and count those.

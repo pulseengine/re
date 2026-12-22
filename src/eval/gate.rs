@@ -131,28 +131,72 @@ fn is_fence(line: &str) -> bool {
     rest.is_some_and(|r| !r.contains("```"))
 }
 
-/// `line` without list, quote and code marks around it, and whether a quote mark was one.
-fn unmarked(line: &str) -> (&str, bool) {
-    let list = |c: char| c.is_whitespace() || matches!(c, '-' | '*');
-    let mut rest = line.trim_start_matches(list);
-    let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    if number.len() < rest.len() && number.starts_with(['.', ')']) {
-        rest = number[1..].trim_start_matches(list);
+/// `text` after a list mark (`- `, `* `, `• `, `3. `, `3) `), or as it is.
+fn after_list_mark(text: &str) -> &str {
+    let text = text.trim_start();
+    let number = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marks: &[char] = if number.len() < text.len() {
+        &['.', ')']
+    } else {
+        &['-', '*', '•']
+    };
+    match number.strip_prefix(marks) {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => text,
     }
+}
+
+/// `text` after what the worker's tools put before a log line: `     2  ` (read) or
+/// `job-1.log:2:` (search).
+fn after_tool_mark(text: &str) -> &str {
+    let numbered = |t: &'_ str| t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let n = numbered(text);
+    if n > 0 && text[n..].starts_with("  ") {
+        return text[n..].trim_start();
+    }
+    if let Some((file, rest)) = text.split_once(':') {
+        let n = numbered(rest);
+        if n > 0 && !file.contains(char::is_whitespace) && rest[n..].starts_with(':') {
+            return &rest[n + 1..];
+        }
+    }
+    text
+}
+
+/// `line` without list, tool, quote and code marks around it, and whether a quote mark was one.
+fn unmarked(line: &str) -> (&str, bool) {
+    let rest = after_list_mark(line);
     let quoted = rest.starts_with('>');
-    let marks = |c: char| c.is_whitespace() || matches!(c, '>' | '`');
+    let marks = |c: char| c.is_whitespace() || matches!(c, '>' | '`' | '"' | '\'' | '*' | '…');
+    let rest = after_tool_mark(rest.trim_matches(marks));
     (rest.trim_matches(marks), quoted)
 }
 
+/// The shortest piece of a log line that counts as copied from it: in a fenced block, and
+/// elsewhere, where a sentence of the model's own may share some words with the log.
+const MIN_COPIED: (usize, usize) = (12, 40);
+
 /// `answer` without the lines it quotes: those after a `>`, and those that are a whole line of
-/// `log` however they are marked. A log line inside a sentence of the model's own stays.
+/// `log`, or a long piece of one, however they are marked. A log line inside a sentence of the
+/// model's own stays.
 pub fn without_quotes(answer: &str, log: &str) -> String {
-    let log: std::collections::HashSet<&str> = log.lines().map(|l| unmarked(l).0).collect();
-    let own = answer.lines().filter(|line| {
+    let lines: std::collections::HashSet<&str> = log.lines().map(|l| unmarked(l).0).collect();
+    let mut fenced = false;
+    let mut own = Vec::new();
+    for line in answer.lines() {
+        if is_fence(line) {
+            fenced = !fenced;
+            continue;
+        }
         let (text, quoted) = unmarked(line);
-        text.is_empty() || !(quoted || log.contains(text))
-    });
-    let own: Vec<&str> = own.filter(|l| !is_fence(l)).collect();
+        let least = if fenced { MIN_COPIED.0 } else { MIN_COPIED.1 };
+        let copied = |t: &str| lines.contains(t) || t.len() >= least && log.contains(t);
+        // `Evidence: > line`
+        let labelled = line.split_once(": > ").map(|(_, t)| unmarked(t).0);
+        if text.is_empty() || !(quoted || copied(text) || labelled.is_some_and(copied)) {
+            own.push(line);
+        }
+    }
     own.join("\n").trim().to_string()
 }
 

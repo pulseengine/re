@@ -91,6 +91,13 @@ fn only_what_the_model_wrote_is_left_without_quotes() {
         "~~~\nerror: do agree",
         "```\nerror: do agree\n```",
         "```error: do agree```",
+        "```\nrror: do agree\n```",
+        "```\n     2  error: do agree\n```",
+        "```\njob-1.log:2:error: do agree\n```",
+        "- **error: do agree**",
+        "- \"error: do agree\"",
+        "• error: do agree",
+        "3. Evidence: > error: do agree",
         "- item: failed to load",
     ] {
         let left = without_quotes(&format!("1. Build\n{quote}\nThe linker is gone."), log);
@@ -103,6 +110,11 @@ fn only_what_the_model_wrote_is_left_without_quotes() {
     }
     let fenced = "```\nThe linker is gone.\n```";
     assert_eq!(without_quotes(fenced, log), "The linker is gone.");
+    let arrow = "-> The linker is gone.";
+    assert_eq!(without_quotes(arrow, log), arrow);
+    let long = format!("error: agree {}", "x".repeat(600));
+    let cut = format!("job-1.log:1:{}…", &long[..300]);
+    assert_eq!(without_quotes(&cut, &long), "");
     let own = "It fails with `error: do agree` since the bump.";
     assert_eq!(without_quotes(own, log), own);
     assert_eq!(without_quotes("> error: do agree", log), "");

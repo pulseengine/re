@@ -169,8 +169,8 @@ artifacts:
       which the scrubber cannot tell from text; the counts in the worker's result.
     fields:
       method: automated-test
-      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_named_secret_goes_whole, a_url_password_with_quotes_or_brackets_goes, a_path_before_a_key_does_not_hide_it, a_token_right_after_a_word_goes, private_host_names_with_other_endings_go, a_secret_after_a_flag_an_arrow_or_a_wrapper_goes, a_letters_only_provider_token_goes, only_a_real_digest_stays_after_its_mark, windows_homes_and_joined_addresses_go, quoted_bearers_and_odd_flag_values_go, code_words_and_base64_digests_stay, a_user_on_another_volume_goes, a_long_word_of_colons_is_quick, why_a_run_stopped_names_no_user, a_worker_out_of_steps_counts_against_the_score, a_fix_comes_back_scrubbed_and_only_when_it_was_merged, an_error_names_no_user, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, terminal_codes_cannot_hide_or_split_a_token, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
-      test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs, src/worker/diagnose_tests.rs, tests/eval_run.rs
+      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_named_secret_goes_whole, a_url_password_with_quotes_or_brackets_goes, a_path_before_a_key_does_not_hide_it, a_token_right_after_a_word_goes, private_host_names_with_other_endings_go, a_secret_after_a_flag_an_arrow_or_a_wrapper_goes, a_letters_only_provider_token_goes, only_a_real_digest_stays_after_its_mark, windows_homes_and_joined_addresses_go, quoted_bearers_and_odd_flag_values_go, code_words_and_base64_digests_stay, a_secret_without_a_digit_goes_after_a_flag_or_an_arrow, a_host_before_a_parenthesis_goes, a_hidden_path_ends_at_a_name, a_user_on_another_volume_goes, a_long_word_of_colons_is_quick, why_a_run_stopped_names_no_user, a_worker_out_of_steps_counts_against_the_score, a_fix_comes_back_scrubbed_and_only_when_it_was_merged, an_error_names_no_user, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, terminal_codes_cannot_hide_or_split_a_token, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
+      test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs, src/worker/diagnose_tests.rs, src/worker/host_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
         target: REQ-WORKER-002
@@ -235,8 +235,10 @@ artifacts:
     status: draft
     description: >
       The judge's request holds the diagnosis and the fix PR's title, body and diff, and
-      neither the worker's prompt nor a log line the diagnosis quotes after a mark or on a line
-      of its own. Partial: a worker can still repeat log text within a sentence. A worker out of
+      neither the worker's prompt nor a log line the diagnosis quotes with one of the marks the
+      test lists or on a line of its own. Partial: a worker can still repeat log text within a
+      sentence, and a root cause that is only a log line is not shown to the judge and counts
+      as a disagreement. A worker out of
       its own steps is not judged and counts as a disagreement; one stopped by the run's tokens
       or money ends the run without a score. That a worker out of time counts the same way is
       shown for the mapping only, not in a whole run. Each verdict carries the judge's model id;
@@ -301,7 +303,7 @@ artifacts:
       that a server on this machine is free.
     fields:
       method: automated-test
-      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, a_chat_path_that_leaves_this_machine_is_refused, a_model_without_a_price_is_refused_before_the_run, what_one_case_costs_is_gone_for_the_next, an_abandoned_request_costs_the_most_it_can, a_redirect_from_the_provider_is_not_followed, a_redirect_is_not_followed, a_plan_whose_worker_could_not_start_is_refused_before_the_run, only_a_loopback_provider_is_free_to_run
+      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, a_chat_path_that_leaves_this_machine_is_refused, a_model_without_a_price_is_refused_before_the_run, what_one_case_costs_is_gone_for_the_next, an_abandoned_request_costs_the_most_it_can, an_abandoned_request_counts_only_new_text_by_its_bytes, a_redirect_from_the_provider_is_not_followed, a_redirect_is_not_followed, a_plan_whose_worker_could_not_start_is_refused_before_the_run, only_a_loopback_provider_is_free_to_run
       test-location: src/worker/meter_tests.rs, src/worker/cli_tests.rs, src/worker/host_tests.rs, src/eval/run_tests.rs, src/eval/judge_tests.rs, tests/eval_run.rs
     links:
       - type: verifies

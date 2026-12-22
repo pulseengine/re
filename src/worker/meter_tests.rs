@@ -132,3 +132,22 @@ fn output_room_is_what_the_rest_of_the_cap_pays_for() {
     .unwrap();
     assert_eq!(free.output_room(), None);
 }
+
+#[test]
+fn an_abandoned_request_counts_only_new_text_by_its_bytes() {
+    let price = Price {
+        input_per_mtok: 1.0,
+        output_per_mtok: 1.0,
+    };
+    for (last, input) in [
+        (None, 90_000),
+        (Some((60_000, 15_000)), 45_000),
+        // A shorter request does not repeat the last one.
+        (Some((95_000, 20_000)), 90_000),
+    ] {
+        let mut m = Meter::new(price, 1.0).unwrap();
+        m.abandon(90_000, 10, last);
+        assert_eq!((m.input_tokens, m.output_tokens), (input, 10));
+        assert_eq!(m.spent_micro, input + 10);
+    }
+}

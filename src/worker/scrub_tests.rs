@@ -296,12 +296,40 @@ fn code_words_and_base64_digests_stay() {
 }
 
 #[test]
+fn a_host_before_a_parenthesis_goes() {
+    let text = "dial ci01.acme.ch(10.0.0.5:443)";
+    assert_eq!(one(text), "dial <host>(<ip>:443)");
+}
+
+#[test]
 fn a_user_on_another_volume_goes() {
     assert_eq!(
         one("run /Volumes/Data/alice/x"),
         "run /Volumes/Data/<user>/x"
     );
     assert_eq!(one("run /mnt/c/Users/alice/x"), "run /mnt/c/Users/<user>/x");
+    for home in [
+        "/Volumes/Data/Users",
+        "/Volumes/Data/home",
+        "/System/Volumes/Data/Users",
+    ] {
+        let path = |name: &str| format!("run {home}/{name}/x");
+        assert_eq!(one(&path("alice")), path("<user>"));
+    }
+}
+
+#[test]
+fn a_secret_without_a_digit_goes_after_a_flag_or_an_arrow() {
+    for log in [
+        "x --token hunterSECRET now",
+        "x --token hunter\\\"SECRET",
+        "x --token averylonghunterSECRET",
+        "api_key => hunterSECRET,",
+        "token => abc-hunterSECRET",
+    ] {
+        gone(log, "SECRET");
+    }
+    gone("x --token abcdefghijklmnop", "abcdefghijklmnop");
 }
 
 /// Anyone can write a log: a long word of colons must not take quadratic time.

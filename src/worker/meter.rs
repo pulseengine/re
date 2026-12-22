@@ -152,10 +152,16 @@ impl Meter {
         }
     }
 
-    /// Count a request given up while pending, at the most it can be billed: its answer never
-    /// came, so the provider's own count is unknown.
-    pub fn abandon(&mut self, most_input: u64, most_output: u64) {
-        self.add(most_input, most_output);
+    /// Count a request of `bytes` given up while pending, at the most it can be billed: its
+    /// answer never came, so the provider's own count is unknown. A token is at least one byte.
+    /// `last` is the bytes and the prompt tokens of the request before it, whose text a longer
+    /// one repeats: only what came since is counted by its bytes.
+    pub fn abandon(&mut self, bytes: u64, most_output: u64, last: Option<(u64, u64)>) {
+        let input = match last {
+            Some((before, tokens)) if before <= bytes => bytes.min(tokens + bytes - before),
+            _ => bytes,
+        };
+        self.add(input, most_output);
     }
 
     fn spend_all(&mut self, why: &str) {

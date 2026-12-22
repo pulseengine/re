@@ -31,7 +31,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::provider::Caps;
 
-use super::meter::Meter;
+use super::meter::{Meter, usage_of};
 use super::shape::{self, MAX_OUTPUT_TOKENS};
 
 use crate::channel::{
@@ -95,6 +95,8 @@ pub struct Host {
     stopping: bool,
     /// Directories of this machine that no request may name.
     hidden: Vec<String>,
+    /// The bytes and the prompt tokens of the last request the provider counted.
+    last: Option<(u64, u64)>,
 }
 
 impl Host {
@@ -116,6 +118,7 @@ impl Host {
             lines: LineReader::default(),
             stopping: false,
             hidden: Vec::new(),
+            last: None,
         })
     }
 
@@ -274,12 +277,8 @@ impl Host {
             self.capped += 1;
             return Ok((402, "relay: cost cap reached".to_string()));
         }
-        // A token is at least one byte, so this is the most the request can cost.
-        let most = self.meter.as_ref().map(|_| {
-            let output = body.get("max_tokens").and_then(Value::as_u64);
-            let input = body.to_string().len() as u64;
-            (input, output.unwrap_or(MAX_OUTPUT_TOKENS))
-        });
+        let output = body.get("max_tokens").and_then(Value::as_u64);
+        let bytes = body.to_string().len() as u64;
         // Biased: a line already waiting is a second line while this request is pending,
         // even when the answer is ready at the same moment.
         let answer = tokio::select! {
@@ -292,8 +291,8 @@ impl Host {
             Ok(answer) => answer,
             Err(ended) => {
                 // The provider may bill the request even though nobody waits for its answer.
-                if let (Some(m), Some((input, output))) = (self.meter.as_mut(), most) {
-                    m.abandon(input, output);
+                if let Some(m) = self.meter.as_mut() {
+                    m.abandon(bytes, output.unwrap_or(MAX_OUTPUT_TOKENS), self.last);
                 }
                 return Err(match ended {
                     Some(extra) => self.while_pending(extra),
@@ -304,6 +303,7 @@ impl Host {
         if let Some(m) = self.meter.as_mut() {
             m.account(status, &text, whole);
         }
+        self.last = usage_of(&text).map(|(input, _)| (bytes, input));
         Ok((status, text))
     }
 
@@ -375,7 +375,7 @@ fn hide(v: &mut Value, paths: &[String]) {
         Value::String(s) => {
             for p in paths {
                 if s.contains(p.as_str()) {
-                    *s = s.replace(p.as_str(), ".");
+                    *s = without_path(s, p);
                 }
             }
         }
@@ -383,6 +383,20 @@ fn hide(v: &mut Value, paths: &[String]) {
         Value::Object(o) => o.values_mut().for_each(|v| hide(v, paths)),
         _ => {}
     }
+}
+
+/// `s` with `.` for each `path` that ends there: `/srv/re` is no part of `/srv/remote`.
+fn without_path(s: &str, path: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find(path) {
+        let after = &rest[at + path.len()..];
+        let longer = after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'));
+        out.push_str(&rest[..at]);
+        out.push_str(if longer { path } else { "." });
+        rest = after;
+    }
+    out + rest
 }
 
 /// Resolves at `deadline`, never without one.

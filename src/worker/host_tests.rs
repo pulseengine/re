@@ -699,3 +699,9 @@ async fn an_answer_the_relay_could_not_read_whole_spends_the_cap() {
         Some("an answer the relay could not read whole")
     );
 }
+
+#[test]
+fn a_hidden_path_ends_at_a_name() {
+    let shown = without_path("/srv/re/x /srv/remote \"/srv/re\"", "/srv/re");
+    assert_eq!(shown, "./x /srv/remote \".\"");
+}
