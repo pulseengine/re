@@ -154,3 +154,17 @@ fn an_abandoned_request_counts_only_new_text_by_its_bytes() {
         assert_eq!(most(&changed), changed.to_string().len() as u64);
     }
 }
+
+/// A provider may leave tools out of its count when the request rules them out.
+#[test]
+fn an_abandoned_request_with_other_settings_is_counted_whole() {
+    let body = |choice: &str, max: u64| {
+        serde_json::json!({"messages": [{"role": "user", "content": "x".repeat(9_000)}],
+            "tools": ["read"], "tool_choice": choice, "max_tokens": max})
+    };
+    let last = Counted::new(&body("none", 10), 20);
+    let changed = body("auto", 10);
+    let whole = changed.to_string().len() as u64;
+    assert_eq!(most_input(&changed, Some(&last)), whole);
+    assert_eq!(most_input(&body("none", 99), Some(&last)), 20);
+}
