@@ -641,6 +641,44 @@ async fn each_metered_request_is_cut_to_the_output_the_cap_still_pays_for() {
     assert!(seen[1].contains("\"max_tokens\":500"), "{}", seen[1]);
 }
 
+/// The provider may have billed a request whose answer nobody waited for.
+#[tokio::test]
+async fn an_abandoned_request_spends_the_cap() {
+    let (url, _) = upstream_with(Duration::from_secs(5), SSE_USAGE).await;
+    for last in [
+        "",
+        "{\"type\":\"final\",\"v\":1,\"record\":{\"status\":\"budget\"}}\n",
+    ] {
+        let mut host = Host::new(metered(url.clone(), 100.0)).unwrap();
+        let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+        let mut r = BufReader::new(host_in);
+        let lines = format!("{}{last}", streamed(1));
+        to_host.write_all(lines.as_bytes()).await.unwrap();
+        let by = Some(Instant::now() + Duration::from_millis(300));
+        let end = host.serve(&mut r, &mut Vec::new(), GAP, by).await;
+        assert!(end.is_ok(), "{end:?}");
+        assert!(!host.meter.unwrap().open(), "{last}");
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_provider_is_not_followed() {
+    let (elsewhere, seen) = upstream(Duration::ZERO).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut [0u8; 8192]).await;
+        let head = format!(
+            "HTTP/1.1 307 Go\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+    });
+    let (statuses, _, _) = serve_one_by_one(up(url, "tok", 5), 1).await;
+    assert_eq!(statuses, vec![307]);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn an_answer_the_relay_could_not_read_whole_spends_the_cap() {
     let (url, _) = upstream_with(Duration::from_secs(3), SSE_USAGE).await;

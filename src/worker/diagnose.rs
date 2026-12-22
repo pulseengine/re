@@ -14,7 +14,7 @@ use super::cli::{Task, spec};
 use super::fetch::{self, Fetched, Source};
 use super::meter::Cost;
 use super::run::{Status, run};
-use super::scrub::Counts;
+use super::scrub::{Counts, scrub};
 use super::worktree::run_git;
 use crate::config::Config;
 use crate::eval::gate::{Evidence as Shown, GateReport, check_diagnosis, quoted_lines};
@@ -51,7 +51,9 @@ pub enum Standing {
     Supported,
     /// The worker answered, but a check failed.
     Unsupported,
-    /// The worker gave no whole answer.
+    /// The worker used up its own steps, tokens or time before it answered.
+    Unfinished,
+    /// Something broke, or the parent stopped the worker: this says nothing about the model.
     Failed,
 }
 
@@ -122,9 +124,13 @@ pub async fn diagnose_fetched(
     task.tools = vec!["read".into(), "search".into()];
     let report = run(&spec(task, &dir, config, re_bin)?).await?;
     let answer = report.answer.unwrap_or_default();
+    let status = match report.status {
+        Status::Incomplete if report.stopped.is_some() => Status::Failed,
+        status => status,
+    };
     Ok(record(
         fetched,
-        (report.status, &answer, report.error),
+        (status, &answer, report.error),
         (report.forwarded, report.cost),
     ))
 }
@@ -151,7 +157,8 @@ fn record(
     let standing = match status {
         Status::Done if gate.passed && !evidence.is_empty() => Standing::Supported,
         Status::Done => Standing::Unsupported,
-        _ => Standing::Failed,
+        Status::Incomplete => Standing::Unfinished,
+        Status::Failed => Standing::Failed,
     };
     Diagnosis {
         repo: f.repo.clone(),
@@ -166,7 +173,7 @@ fn record(
         scrubbed: f.scrubbed.clone(),
         requests,
         cost,
-        error: error.map(|e| e.chars().take(MAX_ERROR).collect()),
+        error: error.map(|e| scrub(&e).0.chars().take(MAX_ERROR).collect()),
     }
 }
 

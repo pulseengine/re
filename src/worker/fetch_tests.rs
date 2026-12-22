@@ -55,8 +55,11 @@ const RUN: &str =
     r#"{"run_attempt":2,"head_sha":"abc","status":"completed","conclusion":"failure"}"#;
 const JOBS: &str = r#"{"total_count":2,"jobs":[
     {"id":1,"name":"fine","conclusion":"success","steps":[]},
-    {"id":2,"name":"test","conclusion":"failure","steps":[
-        {"name":"Set up","conclusion":"success"},{"name":"Run tests","conclusion":"failure"}]}]}"#;
+    {"id":2,"name":"test /home/alice","conclusion":"failure","steps":[
+        {"name":"Set up","conclusion":"success"},
+        {"name":"Run /home/alice/tests","conclusion":"failure"}]}]}"#;
+const MERGED: &str = r#"{"title":"fix /home/alice","body":"by bob@example.org","merged":true}"#;
+const OPEN: &str = r#"{"title":"fix","body":null,"merged":false}"#;
 
 struct World {
     source: Source,
@@ -74,6 +77,9 @@ async fn world(visible: fn(usize) -> &'static str, log: &str) -> World {
             body => ok(body),
         },
         "/repos/o/r/actions/runs/7" => ok(RUN),
+        "/repos/o/r/pulls/8" if nth == 1 => ok(MERGED),
+        "/repos/o/r/pulls/8" => ok("+let dir = \"/home/alice/x\";\n"),
+        "/repos/o/r/pulls/9" => ok(OPEN),
         "/repos/o/r/actions/runs/7/attempts/2/jobs?per_page=100&page=1" => ok(JOBS),
         "/repos/o/r/actions/jobs/2/logs" => format!(
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{storage_port}/l?sig=SIGNED\r\n{EMPTY}"
@@ -104,13 +110,24 @@ async fn a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt() {
     let got = fetch(&w.source, "o/r", 7).await.unwrap();
     assert_eq!((got.attempt, got.head_sha.as_str()), (2, "abc"));
     assert_eq!(got.jobs.len(), 1);
-    assert_eq!(got.jobs[0].name, "test");
-    assert_eq!(got.jobs[0].failing_steps, ["Run tests"]);
+    assert_eq!(got.jobs[0].name, "test /home/<user>");
+    assert_eq!(got.jobs[0].failing_steps, ["Run /home/<user>/tests"]);
     assert_eq!(
         got.jobs[0].log,
         "mkdir '/home/<user>/x'\ntest a ... FAILED\n"
     );
-    assert_eq!(got.scrubbed.home_paths, 1);
+    assert_eq!(got.scrubbed.home_paths, 3);
+}
+
+#[tokio::test]
+async fn a_fix_comes_back_scrubbed_and_only_when_it_was_merged() {
+    let w = world(|_| PUBLIC, "").await;
+    let fix = fix_pr(&w.source, "o/r", 8).await.unwrap();
+    assert_eq!(fix.title, "fix /home/<user>");
+    assert_eq!(fix.body, "by <email>");
+    assert_eq!(fix.diff, "+let dir = \"/home/<user>/x\";\n");
+    let e = fix_pr(&w.source, "o/r", 9).await.unwrap_err().to_string();
+    assert!(e.contains("not merged"), "{e}");
 }
 
 #[tokio::test]

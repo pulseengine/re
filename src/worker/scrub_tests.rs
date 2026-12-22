@@ -196,3 +196,75 @@ fn a_path_before_a_key_does_not_hide_it() {
 fn a_token_right_after_a_word_goes() {
     gone(&format!("x{}{}", "AKIA", "ABCDEFGH12345678"), "ABCDEFGH");
 }
+
+#[test]
+fn private_host_names_with_other_endings_go() {
+    for host in [
+        "ci01.corp.acme.ch",
+        "build.intranet.acme.co.uk",
+        "db.prod.corp",
+        "wiki.intranet",
+    ] {
+        assert_eq!(
+            one(&format!("dial {host}: refused")),
+            "dial <host>: refused"
+        );
+    }
+    for code in [
+        "src/eval/run_tests.rs:3",
+        "self.at.is_some()",
+        "Cargo.toml",
+        "foo.it",
+    ] {
+        assert_eq!(one(code), code);
+    }
+}
+
+#[test]
+fn a_secret_after_a_flag_an_arrow_or_a_wrapper_goes() {
+    for log in [
+        "login --password hunter2 now",
+        "login --token abc-hunter2",
+        "login --token \"two hunter2\"",
+        "password => 'hunter2'",
+        "password => hunter2",
+        "password: Some(\"two hunter2\")",
+        "got Bearer abcDEF123hunter2abc",
+    ] {
+        gone(log, "hunter2");
+    }
+    for text in [
+        "cargo publish --token --dry-run",
+        "docker login --password-stdin\nDocker login for 'ghcr.io' failed",
+        "west sdk install --personal-access-token \"${GITHUB_TOKEN}\"; do",
+        "if token == expected {",
+        "a bearer authentication-scheme-name",
+    ] {
+        assert_eq!(one(text), text);
+    }
+}
+
+#[test]
+fn a_letters_only_provider_token_goes() {
+    let key = "abcdefghijKLMNOPQRSTuvwxyzABCD";
+    gone(&format!("x hf_{key}"), key);
+}
+
+#[test]
+fn only_a_real_digest_stays_after_its_mark() {
+    let key = "Zk3vQ9xT7bLm2RpW8sYc4HnD6fGjA1eU";
+    gone(&format!("sha256:{key}"), key);
+    let digest = format!("a@sha256:{}, b", "0123456789abcdef".repeat(4));
+    assert_eq!(one(&digest), digest);
+}
+
+#[test]
+fn windows_homes_and_joined_addresses_go() {
+    assert_eq!(one(r"C:\\Users\\alice\\x"), r"C:\\Users\\<user>\\x");
+    assert_eq!(one(r"c:\users\alice\x"), r"c:\users\<user>\x");
+    assert_eq!(
+        one("ip_10.0.0.5 v10.1.2.3 10.0.0.6_x"),
+        "ip_<ip> v<ip> <ip>_x"
+    );
+    assert_eq!(one("1.2.3 and 300.1.1.1"), "1.2.3 and 300.1.1.1");
+}

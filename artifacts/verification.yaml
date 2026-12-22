@@ -142,10 +142,12 @@ artifacts:
       unlisted and a malformed repository get one refusal; a repository that turns private
       before the download is refused; the token stays with the API host; a redirect to
       another host is not followed and its signed URL is not in the error; logs over the
-      size limit are refused. Not covered: the fetcher in its own zwinger profile.
+      size limit are refused; a fix PR that was not merged is refused. Not covered: the fetcher
+      in its own zwinger profile. Partial: the eval's allow list is its own list of cases, not
+      a fleet list.
     fields:
       method: automated-test
-      test-name: private_missing_and_unlisted_repositories_get_one_refusal, a_repository_gone_private_before_the_download_is_refused, the_token_goes_to_the_api_and_never_to_the_storage_host, a_redirect_elsewhere_is_not_followed_and_its_url_is_not_told, logs_over_the_limit_are_refused_and_at_the_limit_pass
+      test-name: private_missing_and_unlisted_repositories_get_one_refusal, a_repository_gone_private_before_the_download_is_refused, the_token_goes_to_the_api_and_never_to_the_storage_host, a_redirect_elsewhere_is_not_followed_and_its_url_is_not_told, logs_over_the_limit_are_refused_and_at_the_limit_pass, a_fix_comes_back_scrubbed_and_only_when_it_was_merged
       test-location: src/worker/fetch_tests.rs
     links:
       - type: verifies
@@ -158,13 +160,15 @@ artifacts:
     description: >
       Partial: credentials, home paths, runner, machine and host names, IP addresses and
       e-mail addresses are replaced and counted per class; test names, source positions,
-      package versions and marked sha256 digests stay. The fetcher returns logs, job names and step names only
-      scrubbed. Not covered: a one-word host name outside a URL and a short unnamed secret,
+      package versions and marked sha256 digests stay. The fetcher returns logs, job names, step
+      names and fix PRs only scrubbed; a worker's requests show the provider no path of its
+      worktree, and a diagnosis's error names no user. Not covered: a one-word host name outside
+      a URL, a host name with an ending that is not on the list, and a short unnamed secret,
       which the scrubber cannot tell from text; the counts in the worker's result.
     fields:
       method: automated-test
-      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_named_secret_goes_whole, a_url_password_with_quotes_or_brackets_goes, a_path_before_a_key_does_not_hide_it, a_token_right_after_a_word_goes, terminal_codes_cannot_hide_or_split_a_token, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
-      test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs
+      test-name: every_class_is_replaced_and_counted, credentials_go_in_every_shape, an_unfinished_key_block_goes_to_the_end_of_the_log, runner_and_machine_names_go, what_a_diagnosis_needs_stays, a_lookalike_of_a_public_host_goes, scrubbing_twice_changes_nothing_more, addresses_go_and_rust_paths_stay, a_key_with_slashes_goes_and_a_path_stays, a_named_secret_goes_whatever_it_looks_like, a_header_value_goes_to_the_end_of_its_line, an_armored_key_block_goes, separated_secrets_go, a_url_password_goes_with_its_host, a_named_secret_goes_whole, a_url_password_with_quotes_or_brackets_goes, a_path_before_a_key_does_not_hide_it, a_token_right_after_a_word_goes, private_host_names_with_other_endings_go, a_secret_after_a_flag_an_arrow_or_a_wrapper_goes, a_letters_only_provider_token_goes, only_a_real_digest_stays_after_its_mark, windows_homes_and_joined_addresses_go, a_fix_comes_back_scrubbed_and_only_when_it_was_merged, an_error_names_no_user, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, terminal_codes_cannot_hide_or_split_a_token, a_failed_run_comes_back_scrubbed_and_bound_to_its_attempt
+      test-location: src/worker/scrub_tests.rs, src/worker/fetch_tests.rs, src/worker/diagnose_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
         target: REQ-WORKER-002
@@ -182,7 +186,7 @@ artifacts:
       (re worker), whose answer is neither cut nor marked.
     fields:
       method: automated-test
-      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail, a_quoted_diagnosis_is_supported_and_bound_to_its_run, a_made_up_or_missing_quote_is_unsupported, a_long_answer_is_cut_and_unsupported, nothing_a_model_wrote_gets_past_the_length_limits, a_worker_that_did_not_finish_is_failed
+      test-name: a_grounded_answer_passes, a_made_up_quote_fails, a_quote_must_be_a_whole_log_line, empty_long_or_stepless_answers_fail, a_quoted_diagnosis_is_supported_and_bound_to_its_run, a_made_up_or_missing_quote_is_unsupported, a_long_answer_is_cut_and_unsupported, nothing_a_model_wrote_gets_past_the_length_limits, a_worker_that_did_not_finish_is_never_supported
       test-location: src/eval/gate_tests.rs, src/worker/diagnose_tests.rs
     links:
       - type: verifies
@@ -229,11 +233,13 @@ artifacts:
     status: draft
     description: >
       The judge's request holds the diagnosis and the fix PR's title, body and diff, and
-      neither the worker's prompt nor its log. Each verdict carries the judge's model id;
+      neither the worker's prompt nor a log line the diagnosis quotes. Partial: a worker can
+      still repeat log text in its own words. A worker out of steps is not judged and counts as
+      a disagreement. Each verdict carries the judge's model id;
       anything but agree or disagree with a reason is an error.
     fields:
       method: automated-test
-      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, a_verdict_is_read_with_and_without_a_fence, anything_but_a_verdict_is_an_error, a_request_that_could_pass_the_limits_is_not_sent
+      test-name: a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix, a_worker_out_of_steps_counts_against_the_score, a_verdict_is_read_with_and_without_a_fence, anything_but_a_verdict_is_an_error, a_request_that_could_pass_the_limits_is_not_sent
       test-location: tests/eval_run.rs, src/eval/judge_tests.rs
     links:
       - type: verifies
@@ -248,12 +254,13 @@ artifacts:
       case's logs and fix from GitHub (all six on 2026-12-18); the eval reads a case's log with the
       worker's fetcher and refuses a fix PR that was not merged. Cases saved by --fetch are
       scored with one visibility question each and no other GitHub request, and a file saved
-      for another case stops the run before any model is asked. Partial: that each PR fixes
+      for any other case stops the run before any model is asked; a saved case whose repository
+      is no longer public is not used. Partial: that each PR fixes
       its run's failure was checked by hand on 2026-12-18.
     fields:
       method: automated-test
-      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, live_every_case_of_the_corpus_can_be_fetched, saved_cases_are_scored_without_fetching_logs_or_fixes_again, a_saved_file_for_another_case_stops_the_run_before_any_model, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
-      test-location: src/eval/run_tests.rs, tests/eval_run.rs
+      test-name: the_committed_corpus_is_readable_and_has_five_to_ten_cases, live_every_case_of_the_corpus_can_be_fetched, saved_cases_are_scored_without_fetching_logs_or_fixes_again, a_saved_file_for_another_case_stops_the_run_before_any_model, a_saved_case_whose_repository_closed_is_not_used, a_fix_comes_back_scrubbed_and_only_when_it_was_merged, a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix
+      test-location: src/eval/run_tests.rs, src/worker/fetch_tests.rs, tests/eval_run.rs
     links:
       - type: verifies
         target: REQ-EVAL-003
@@ -283,10 +290,13 @@ artifacts:
       The worker's meter counts input and output tokens and the money spent per run from the
       provider's usage, using a price table; re eval records them for the whole run and per
       diagnosis, and refuses a provider that is not on this machine without a cost cap and a
-      named approval. Partial: it cannot check that the approval was given.
+      named approval, or a model without a price, before any request. What one case costs is
+      gone for the next. A request given up while the provider still works on it spends the
+      cap, because it may be billed. Partial: it cannot check that the approval was given, nor
+      that a server on this machine is free.
     fields:
       method: automated-test
-      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, a_chat_path_that_leaves_this_machine_is_refused, only_a_loopback_provider_is_free_to_run
+      test-name: the_meter_counts_until_the_cap, a_cost_cap_takes_its_price_from_the_table, the_cost_cap_stops_forwarding_and_the_host_asks_for_usage_itself, a_provider_elsewhere_needs_a_cap_and_an_approval, a_chat_path_that_leaves_this_machine_is_refused, a_model_without_a_price_is_refused_before_the_run, what_one_case_costs_is_gone_for_the_next, an_abandoned_request_spends_the_cap, a_redirect_from_the_provider_is_not_followed, only_a_loopback_provider_is_free_to_run
       test-location: src/worker/meter_tests.rs, src/worker/cli_tests.rs, src/worker/host_tests.rs, src/eval/run_tests.rs, tests/eval_run.rs
     links:
       - type: verifies

@@ -125,6 +125,18 @@ pub fn quoted_lines(answer: &str) -> Vec<&str> {
     out
 }
 
+/// `answer` without the lines it quotes: what the model wrote itself.
+pub fn without_quotes(answer: &str) -> String {
+    let mut fenced = false;
+    let own = answer.lines().filter(|line| {
+        let line = line.trim_start();
+        let fence = line.starts_with("```");
+        fenced ^= fence;
+        !(fence || fenced || line.starts_with('>'))
+    });
+    own.collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 fn quotes_exist(answer: &str, log: &str) -> CheckResult {
     let quotes = quoted_lines(answer);
     let lines: std::collections::HashSet<&str> = log.lines().map(str::trim).collect();

@@ -146,6 +146,11 @@ fn denied(providers: &[crate::provider::ProviderConfig], deny: &[PathBuf]) -> Re
 /// and, when it is a link, as the file it points to too.
 fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    for q in providers {
+        if !q.token_file.trim().is_empty() && q.token_path().is_none() {
+            tracing::warn!(provider = %q.name, "worker: its token file is unknown here (variable not set), so no profile denies it");
+        }
+    }
     for path in providers.iter().filter_map(|q| q.token_path()) {
         let Ok(abs) = std::path::absolute(&path) else {
             continue;

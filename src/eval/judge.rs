@@ -56,6 +56,8 @@ pub struct Judge {
     /// The tokens the eval has left, prompt and answer together.
     pub max_tokens: u64,
     pub meter: Option<Meter>,
+    /// Whether the request went out.
+    pub sent: bool,
 }
 
 impl Judge {
@@ -85,6 +87,7 @@ impl Judge {
                 {"role": "user", "content": shown},
             ],
         });
+        self.sent = true;
         let answer = self.post(&body).await;
         if let Some(m) = self.meter.as_mut() {
             match &answer {

@@ -39,9 +39,11 @@ async fn a_request_that_could_pass_the_limits_is_not_sent() {
             timeout: Duration::from_secs(5),
             max_tokens,
             meter: Some(Meter::new(price, cap).unwrap()),
+            sent: false,
         };
         let e = judge.ask("d", &fix).await.unwrap_err().to_string();
         assert!(e.contains("what the eval has left"), "{e}");
+        assert!(!judge.sent);
         assert_eq!(judge.meter.unwrap().spent_micro, 0);
     }
 }

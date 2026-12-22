@@ -415,8 +415,9 @@ artifacts:
     description: >
       A diagnosis agrees when it names the same root cause the merged fix PR addressed. A
       cold judge sees only the diagnosis and the fix PR (title, body, diff), answers agree or
-      disagree with one reason, and its model id is recorded with every verdict. Fixed
-      before any scored run.
+      disagree with one reason, and its model id is recorded with every verdict. Log lines the
+      diagnosis quotes must not reach the judge. A worker that uses up its own steps or time
+      counts as a disagreement. Fixed before any scored run.
     fields:
       priority: must
       category: non-functional

@@ -113,6 +113,7 @@ pub fn worker_env(home: &Path) -> Vec<(String, String)> {
 pub async fn run(spec: &Spec) -> Result<Report> {
     let mut host = Host::new(spec.upstream.clone())?;
     let wt = Worktree::create(&spec.repo, &spec.workers_dir, &spec.name, &spec.base).await?;
+    host.hide(&wt.path);
     let dir = spec.workers_dir.join(format!("{}.d", spec.name));
     std::fs::create_dir(&dir).context("worker: cannot create its directory")?;
     let dir = dir.canonicalize()?;

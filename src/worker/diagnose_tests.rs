@@ -50,9 +50,18 @@ fn a_long_answer_is_cut_and_unsupported() {
 }
 
 #[test]
-fn a_worker_that_did_not_finish_is_failed() {
-    let d = of(Status::Incomplete, "Run tests\n> error: boom");
-    assert_eq!(d.status, Standing::Failed);
+fn a_worker_that_did_not_finish_is_never_supported() {
+    let of = |status| of(status, "Run tests\n> error: boom").status;
+    assert_eq!(of(Status::Incomplete), Standing::Unfinished);
+    assert_eq!(of(Status::Failed), Standing::Failed);
+}
+
+#[test]
+fn an_error_names_no_user() {
+    let error = "worker profile does not deny: read /home/alice/.config/tok".to_string();
+    let d = record(&fetched(), (Status::Failed, "", Some(error)), (0, None));
+    let shown = serde_json::to_string(&d).unwrap();
+    assert!(!shown.contains("alice"), "{shown}");
 }
 
 #[test]

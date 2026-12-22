@@ -76,16 +76,18 @@ const SECRET: &str = concat!(
     r"(?:secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signature)",
     r"[\w-]*"
 );
-/// Values named as a secret, whatever they look like. A quoted value goes up to its quote, and
-/// one after `=` up to the next space. After a colon, a secret that is not a password needs
+/// What may stand between a name and its value.
+const IS: &str = r"(?:=>|:=|[:=])\s*";
+/// Values named as a secret, whatever they look like. A quoted value goes up to its quote, also
+/// inside a wrapper (`Some("x")`), and one after `=` or `=>` up to the next space. After a colon, a secret that is not a password needs
 /// eight characters, so `unexpected token: x` stays; a second colon makes it a Rust path
 /// (`signature::keyless`).
 static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let name = format!(r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?\s*"#);
     vec![
-        re(&format!(r#"{name}[:=]\s*\\*")[^"\r\n]+"#)),
-        re(&format!(r#"{name}[:=]\s*\\*')[^'\r\n]+"#)),
-        re(&format!(r#"{name}=\s*)[^\s"'<=]\S*"#)),
+        re(&format!(r#"{name}{IS}(?:[\w:]+\(\s*)*\\*")[^"\r\n]+"#)),
+        re(&format!(r#"{name}{IS}(?:[\w:]+\(\s*)*\\*')[^'\r\n]+"#)),
+        re(&format!(r#"{name}(?:=>|:=|=)\s*)[^\s"'<=>]\S*"#)),
         re(&format!(r#"(?i)({PASSWORD}\\*["']?\s*:\s*)[^\s"'`<:]\S*"#)),
         re(&format!(
             r#"(?i)({SECRET}\\*["']?\s*:\s*)[^\s"'`<:]\S{{7,}}"#
@@ -93,30 +95,43 @@ static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(r#"(?i)(\b(?:key|sig)=)[^\s"'<=]\S{7,}"#),
     ]
 });
+/// `--token x`, on one line. The name of a variable (`"$TOKEN"`) is no secret and stays.
+static FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)(--(?:[\w-]*-)?(?:{PASSWORD}|{SECRET})[ \t]+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'<-]\S*)"#
+    ))
+});
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| re(r#"^["']?\$\{?[A-Za-z_]\w*\}?["';)]*$"#));
+/// A value with a digit in it: `bearer` is a word too.
+static BEARER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(bearer\s+)([a-z0-9._~+/=-]{16,})"));
 static UUID: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"));
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}",
         r"|\bsk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}",
-        r"|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)"
+        r"|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)"
     ))
 });
 static LONG: LazyLock<Regex> = LazyLock::new(|| re(r"(sha256:)?([A-Za-z0-9+/%_-]{32,}={0,2})"));
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b"));
 static HOME: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(/home/|/Users/|[A-Za-z]:\\Users\\)[^/\\\s:'"`,;)<>]+"#));
+    LazyLock::new(|| re(r#"(/home/|/Users/|[A-Za-z]:\\+(?i:users)\\+)[^/\\\s:'"`,;)<>]+"#));
 static MACHINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)((?:Runner|Machine) name: )[^\r\n]+"));
-static IPV4: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"));
+/// Also right after a letter or `_` (`ip_10.0.0.5`), but not within a longer number.
+static IPV4: LazyLock<Regex> = LazyLock::new(|| re(r"(^|\D)(\d{1,3}(?:\.\d{1,3}){3})(\d*)"));
 /// A whole word with two or more colons, so no part of a Rust path (`std::ops`) is taken alone.
 static IPV6: LazyLock<Regex> = LazyLock::new(|| re(r"\w*(?:(?:::?\w+)+(?:::)?|::)"));
 static URL_HOST: LazyLock<Regex> =
     LazyLock::new(|| re(r"([a-zA-Z][a-zA-Z0-9+.-]*://(?:<credential>@)?)([A-Za-z0-9.-]+)"));
+/// Up to the last ending in the word, so no part of a name stays.
 static BARE_HOST: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)\b(?:[a-z0-9-]+\.)+",
-        r"(?:ai|arpa|box|cloud|com|de|dev|eu|internal|io|lan|local|net|org)\b"
+        r"(?:ai|arpa|box|cloud|com|corp|de|dev|eu|internal|intranet|io|lan|local|localdomain",
+        r"|net|org",
+        r"|(at|au|be|br|ca|ch|cn|cz|dk|es|fi|fr|ie|it|jp|kr|nl|no|nz|pt|ru|se|uk|us))\b"
     ))
 });
 
@@ -137,11 +152,7 @@ pub fn scrub(log: &str) -> (String, Counts) {
             Some("<credential>".into())
         });
     }
-    for named in NAMED.iter() {
-        s = replace(named, &s, &mut n.credentials, |c| {
-            Some(format!("{}<credential>", &c[1]))
-        });
-    }
+    s = named_secrets(s, &mut n.credentials);
     s = replace(&EMAIL, &s, &mut n.emails, |_| Some("<email>".into()));
     s = replace(&HOME, &s, &mut n.home_paths, |c| {
         Some(format!("{}<user>", &c[1]))
@@ -150,13 +161,19 @@ pub fn scrub(log: &str) -> (String, Counts) {
         Some(format!("{}<host>", &c[1]))
     });
     s = replace(&LONG, &s, &mut n.credentials, |c| {
-        if c.get(1).is_some() {
-            return None;
+        let Some(mark) = c.get(1) else {
+            return mask_random(&c[2]);
+        };
+        let (digest, rest) = c[2].split_at_checked(64).unwrap_or(("", &c[2]));
+        let hex = !digest.is_empty() && digest.chars().all(|c| c.is_ascii_hexdigit());
+        if hex && !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return mask_random(rest).map(|r| format!("{}{digest}{r}", mark.as_str()));
         }
-        mask_random(&c[2])
+        Some(format!("{}{MASK}", mark.as_str()))
     });
     s = replace(&IPV4, &s, &mut n.ips, |c| {
-        c[0].parse::<IpAddr>().is_ok().then(|| "<ip>".into())
+        let whole = c[3].is_empty() && c[2].parse::<IpAddr>().is_ok();
+        whole.then(|| format!("{}<ip>", &c[1]))
     });
     s = replace(&IPV6, &s, &mut n.ips, |c| {
         ipv6_start(&c[0]).map(|at| format!("{}<ip>", &c[0][..at]))
@@ -165,9 +182,25 @@ pub fn scrub(log: &str) -> (String, Counts) {
         (!is_public(&c[2])).then(|| format!("{}<host>", &c[1]))
     });
     s = replace(&BARE_HOST, &s, &mut n.hosts, |c| {
-        (!is_public(&c[0])).then(|| "<host>".into())
+        // A country's ending counts from three labels on: `foo.it` and `a.at` are code.
+        let code = c.get(1).is_some() && c[0].matches('.').count() < 2;
+        (!code && !is_public(&c[0])).then(|| "<host>".into())
     });
     (s, n)
+}
+
+/// `s` without the values that something next to them names as a secret.
+fn named_secrets(mut s: String, count: &mut usize) -> String {
+    for named in NAMED.iter() {
+        s = replace(named, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
+    }
+    s = replace(&FLAG, &s, count, |c| {
+        (!VARIABLE.is_match(&c[2])).then(|| format!("{}{MASK}", &c[1]))
+    });
+    replace(&BEARER, &s, count, |c| {
+        c[2].contains(|c: char| c.is_ascii_digit())
+            .then(|| format!("{}{MASK}", &c[1]))
+    })
 }
 
 /// Replace each match `with` gives a text for, and count those.

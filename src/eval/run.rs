@@ -19,9 +19,13 @@
 //! run then needs no GitHub token (`super::saved`).
 //!
 //! A provider that is not on this machine may cost money: the run then needs `max_cost` and
-//! `--approved REF`, which names the approval and is kept in the report (REQ-EVAL-004). The
-//! first worker or judge that fails ends the run, and nothing is tried again. Only a whole run
-//! has a score. Under half agreement the worker is not used for this job; only a set of
+//! `--approved REF`, which names the approval and is kept in the report (REQ-EVAL-004). The price
+//! table must price both models. A server on this machine that passes requests on to a paid
+//! provider cannot be told apart from a free one.
+//!
+//! The first worker or judge that fails ends the run, and nothing is tried again. Only a whole
+//! run has a score; a worker that used up its own steps or time counts as a disagreement
+//! there. Under half agreement the worker is not used for this job; only a set of
 //! `DECIDING_CASES` or more can retire it (REQ-EVAL-001).
 
 use std::path::{Path, PathBuf};
@@ -30,6 +34,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::gate::without_quotes;
 use super::judge::{Agreement, Judge, Verdict};
 use super::saved::{self, Saved};
 use crate::config::Config;
@@ -38,6 +43,7 @@ use crate::worker::cli::Task;
 use crate::worker::diagnose::{Diagnosis, Standing, diagnose_fetched};
 use crate::worker::fetch::{self, LOG_HOSTS, Source};
 use crate::worker::meter::{Meter, PriceTable};
+use crate::worker::scrub::scrub;
 
 /// The most bytes of logs one case may have.
 const MAX_LOG_BYTES: usize = 20 * 1024 * 1024;
@@ -104,6 +110,8 @@ const DECIDING_CASES: usize = 30;
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Score {
     pub agreed: usize,
+    /// Of those, the diagnoses whose quoted evidence is in the log.
+    pub agreed_supported: usize,
     pub total: usize,
     /// Under half agreement: the worker is not used for this job yet.
     pub under_half: bool,
@@ -145,6 +153,7 @@ pub struct Ready {
 }
 
 pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Ready> {
+    let approved = approved.filter(|a| !a.trim().is_empty());
     let ready = read_plan(path, config, approved)?;
     for m in [&ready.plan.worker, &ready.plan.judge] {
         let p = provider::find(&ready.config.providers, &m.provider)?;
@@ -155,6 +164,9 @@ pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Rea
                 p.name
             );
         }
+        // Whatever would stop the run later is refused before anything is paid.
+        p.token()?;
+        ready.meter(m, ready.plan.max_cost)?;
     }
     Ok(ready)
 }
@@ -240,17 +252,25 @@ impl Ready {
         Ok(out)
     }
 
-    /// The case's logs and fix: from `saved` when the plan has it, else from GitHub.
-    async fn inputs(&self, case: &Case) -> Result<Saved> {
-        let Some(dir) = self.saved_dir() else {
+    /// Every saved case, checked, or `None` for each when the plan has no `saved`.
+    fn saved_cases(&self) -> Result<Vec<Option<Saved>>> {
+        let dir = self.saved_dir();
+        let read = |case| dir.as_deref().map(|d| saved::read(d, case)).transpose();
+        self.cases.iter().map(read).collect()
+    }
+
+    /// The case's logs and fix: `saved` if the repository is still public, else from GitHub.
+    async fn inputs(&self, case: &Case, saved: Option<Saved>) -> Result<Saved> {
+        let Some(saved) = saved else {
             return saved::fetch_case(&self.source, case).await;
         };
         fetch::require_public(&self.source, &case.repo).await?;
-        saved::read(&dir, case)
+        Ok(saved)
     }
 
     /// Run every case in order, until one fails.
     pub async fn run(&self, re_bin: &Path) -> Result<Report> {
+        let saved = self.saved_cases()?;
         std::fs::create_dir(&self.plan.work_dir).with_context(|| {
             format!(
                 "work_dir {} must be new and its parent must exist",
@@ -266,9 +286,10 @@ impl Ready {
             stopped: None,
             score: None,
         };
-        for case in &self.cases {
-            if let Err(e) = self.one(case, re_bin, &mut report).await {
-                report.stopped = Some(format!("{} run {}: {e:#}", case.repo, case.run_id));
+        for (case, saved) in self.cases.iter().zip(saved) {
+            if let Err(e) = self.one((case, saved), re_bin, &mut report).await {
+                let why = scrub(&format!("{e:#}")).0;
+                report.stopped = Some(format!("{} run {}: {why}", case.repo, case.run_id));
                 return Ok(report);
             }
         }
@@ -276,8 +297,13 @@ impl Ready {
         Ok(report)
     }
 
-    async fn one(&self, case: &Case, re_bin: &Path, report: &mut Report) -> Result<()> {
-        let Saved { fix, run, .. } = self.inputs(case).await?;
+    async fn one(
+        &self,
+        (case, saved): (&Case, Option<Saved>),
+        re_bin: &Path,
+        report: &mut Report,
+    ) -> Result<()> {
+        let Saved { fix, run, .. } = self.inputs(case, saved).await?;
         let task = self.task(&report.used)?;
         let diagnosis = diagnose_fetched(
             &run,
@@ -293,23 +319,24 @@ impl Ready {
                 .used
                 .add(c.input_tokens, c.output_tokens, c.spent_micro);
         }
-        let failed = diagnosis.status == Standing::Failed;
+        let status = diagnosis.status;
         let why = diagnosis.error.clone().unwrap_or_default();
-        let answer = diagnosis.root_cause.clone();
+        // Without the quotes: they are log text, which anyone can write to sway the judge.
+        let answer = without_quotes(&diagnosis.root_cause);
         report.results.push(Scored {
             case: case.clone(),
             diagnosis,
             verdict: None,
         });
-        if failed {
+        if status == Standing::Failed {
             bail!("the worker did not finish: {why}");
         }
-        if answer.trim().is_empty() {
+        if status == Standing::Unfinished || answer.is_empty() {
             return Ok(());
         }
         let mut judge = self.judge(&report.used)?;
-        report.used.requests += 1;
         let verdict = judge.ask(&answer, &fix).await;
+        report.used.requests += u64::from(judge.sent);
         if let Some(c) = judge.meter.as_ref().map(Meter::cost) {
             report
                 .used
@@ -371,18 +398,23 @@ impl Ready {
         Ok(Some(std::path::absolute(self.dir.join(file))?))
     }
 
+    /// A meter for `m` with `cap`; none without a cap.
+    fn meter(&self, m: &Model, cap: Option<f64>) -> Result<Option<Meter>> {
+        let Some(cap) = cap else {
+            return Ok(None);
+        };
+        let Some(file) = self.prices_path()? else {
+            bail!("the eval plan: max_cost needs prices_file");
+        };
+        let price = PriceTable::load(&file)?.price(&m.provider, &m.model)?;
+        Meter::new(price, cap).map(Some)
+    }
+
     fn judge(&self, used: &Used) -> Result<Judge> {
         let (_, max_tokens, max_cost) = self.left(used)?;
         let m = &self.plan.judge;
         let p: &ProviderConfig = provider::find(&self.config.providers, &m.provider)?;
-        let meter = match (max_cost, self.prices_path()?) {
-            (None, _) => None,
-            (Some(_), None) => bail!("the eval plan: max_cost needs prices_file"),
-            (Some(cap), Some(file)) => {
-                let price = PriceTable::load(&file)?.price(&p.name, &m.model)?;
-                Some(Meter::new(price, cap)?)
-            }
-        };
+        let meter = self.meter(m, max_cost)?;
         Ok(Judge {
             url: p.chat_url()?,
             token: p.token()?,
@@ -390,6 +422,7 @@ impl Ready {
             timeout: Duration::from_secs(120),
             max_tokens,
             meter,
+            sent: false,
         })
     }
 }
@@ -408,8 +441,12 @@ fn score(results: &[Scored]) -> Score {
             .as_ref()
             .is_some_and(|v| v.verdict == Agreement::Agree)
     };
-    let agreed = results.iter().filter(agree).count();
-    Score::of(agreed, results.len())
+    let agreed: Vec<&Scored> = results.iter().filter(agree).collect();
+    let supported = |s: &&&Scored| s.diagnosis.status == Standing::Supported;
+    Score {
+        agreed_supported: agreed.iter().filter(supported).count(),
+        ..Score::of(agreed.len(), results.len())
+    }
 }
 
 impl Score {
@@ -418,6 +455,7 @@ impl Score {
         let decisive = total >= DECIDING_CASES;
         Self {
             agreed,
+            agreed_supported: 0,
             total,
             under_half,
             decisive,

@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use re::config::Config;
@@ -76,8 +77,16 @@ fn github() -> String {
 }
 
 fn github_seen() -> (String, Seen) {
-    serve(|path, request| {
+    github_while(Default::default())
+}
+
+/// GitHub, whose repository is public until `closed` is set.
+fn github_while(closed: Arc<AtomicBool>) -> (String, Seen) {
+    serve(move |path, request| {
         let body = match path {
+            "/repos/o/r" if closed.load(Ordering::SeqCst) => {
+                r#"{"private":true,"visibility":"private"}"#
+            }
             "/repos/o/r" => r#"{"private":false,"visibility":"public"}"#,
             p if p.ends_with("/logs") => "step one\nerror: THE-LOG-LINE\n",
             p if p.contains("/jobs?") => {
@@ -102,14 +111,16 @@ fn models(judge: &'static str) -> (String, Seen) {
                 "" => http("429 Too Many Requests", "{}"),
                 verdict => {
                     let said = format!(r#"{{"verdict":"{verdict}","reason":"r"}}"#);
-                    let body = serde_json::json!({"choices": [{"message": {"content": said}}]});
+                    let body = serde_json::json!({"choices": [{"message": {"content": said}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50}});
                     http("200 OK", &body.to_string())
                 }
             };
         }
         let text = "Run tests: THE-DIAGNOSIS\n> error: THE-LOG-LINE";
         let delta = serde_json::json!({"choices": [
-            {"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]});
+            {"index": 0, "delta": {"content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 500}});
         http("200 OK", &format!("data: {delta}\n\ndata: [DONE]\n\n"))
     })
 }
@@ -142,6 +153,10 @@ fn plan(base: &Path, url: &str) -> (PathBuf, Config) {
         base.join("work")
     );
     std::fs::write(base.join("plan.yaml"), text).unwrap();
+    let prices = "currency: EUR\nprices:\n\
+        \x20 - {provider: stub, model: small, input_per_mtok: 1, output_per_mtok: 2}\n\
+        \x20 - {provider: stub, model: large, input_per_mtok: 1, output_per_mtok: 2}\n";
+    std::fs::write(base.join("prices.yaml"), prices).unwrap();
     let config = format!("provider:\n  - name: stub\n    url: {url}\n    model: small\n");
     std::fs::write(base.join("config.yaml"), config).unwrap();
     let config = re::exec::load_config(Some(&base.join("config.yaml"))).unwrap();
@@ -178,6 +193,10 @@ async fn a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix() {
         "a worker and a judge call per case"
     );
     let seen = seen.lock().unwrap();
+    let here = w.base.file_name().unwrap().to_str().unwrap();
+    for r in seen.iter() {
+        assert!(!r.contains(here), "a path of this machine went out: {r}");
+    }
     let judge: Vec<&String> = seen
         .iter()
         .filter(|r| r.contains("\"stream\":false"))
@@ -188,6 +207,7 @@ async fn a_whole_run_is_scored_and_the_judge_sees_only_diagnosis_and_fix() {
         assert!(r.contains("THE-DIAGNOSIS") && r.contains("THE-FIX"), "{r}");
         assert!(r.contains("the fixed line"), "{r}");
         assert!(!r.contains(asked) && !r.contains("step one"), "{r}");
+        assert!(!r.contains("THE-LOG-LINE"), "a quoted log line: {r}");
     }
 }
 
@@ -231,6 +251,8 @@ fn a_provider_elsewhere_needs_a_cap_and_an_approval() {
     assert!(refused("", ok.clone()).unwrap().contains("--approved"));
     assert!(refused(cap, None).unwrap().contains("--approved"));
     assert_eq!(refused(cap, ok), None);
+    let blank = refused(cap, Some(" ".into()));
+    assert!(blank.unwrap().contains("--approved"));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -279,10 +301,9 @@ async fn a_saved_file_for_another_case_stops_the_run_before_any_model() {
     let (w, _) = world_with("swapped", &url, "saved: saved\n");
     w.ready.fetch().await.unwrap();
     let dir = w.base.join("saved");
-    std::fs::copy(dir.join("run-2.json"), dir.join("run-1.json")).unwrap();
-    let report = w.ready.run(re_bin()).await.unwrap();
-    assert!(report.stopped.unwrap().contains("not the plan's case"));
-    assert_eq!(report.score, None);
+    std::fs::copy(dir.join("run-1.json"), dir.join("run-2.json")).unwrap();
+    let e = w.ready.run(re_bin()).await.err().map(|e| e.to_string());
+    assert!(e.is_some_and(|e| e.contains("not the plan's case")));
     assert!(seen.lock().unwrap().is_empty());
 }
 
@@ -312,4 +333,77 @@ fn profiles(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+const CAPPED: &str = "prices_file: prices.yaml\nmax_cost: ";
+
+/// A worker call costs 2000 and a judge call 200 millionths here; the judge may ask only with
+/// room for its longest answer (4000) and its prompt.
+#[tokio::test]
+async fn what_one_case_costs_is_gone_for_the_next() {
+    let (url, seen) = models("agree");
+    let (w, _) = world_with("carried", &url, &format!("{CAPPED}0.008\n"));
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert!(report.stopped.unwrap().contains("what the eval has left"));
+    assert_eq!(report.score, None);
+    assert_eq!(report.used.cost_micro, 4_200);
+    assert_eq!(report.used.requests, 3, "a refused judge call is not one");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_model_without_a_price_is_refused_before_the_run() {
+    let base = std::env::temp_dir().join(format!("re-eval-price-{}", std::process::id()));
+    let (path, config) = plan(&base, "http://127.0.0.1:1");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}{CAPPED}1\n")).unwrap();
+    assert!(load(&path, config.clone(), None).is_ok());
+    let prices = std::fs::read_to_string(base.join("prices.yaml")).unwrap();
+    std::fs::write(base.join("prices.yaml"), prices.replace("large", "other")).unwrap();
+    let e = load(&path, config, None).err().map(|e| format!("{e:#}"));
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(e.is_some_and(|e| e.contains("no price for stub/large")));
+}
+
+#[tokio::test]
+async fn a_saved_case_whose_repository_closed_is_not_used() {
+    let (url, seen) = models("agree");
+    let (mut w, _) = world_with("closed", &url, "saved: saved\n");
+    w.ready.fetch().await.unwrap();
+    let closed = Arc::new(AtomicBool::new(true));
+    let (path, config) = (w.base.join("plan.yaml"), w.base.join("config.yaml"));
+    let config = re::exec::load_config(Some(&config)).unwrap();
+    w.ready = load(&path, config, None)
+        .unwrap()
+        .with_github(&github_while(closed).0, "127.0.0.1");
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert!(report.stopped.unwrap().contains("not one this worker"));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// A worker that never answers uses up its own steps: that is a wrong answer, not a broken run.
+#[tokio::test]
+async fn a_worker_out_of_steps_counts_against_the_score() {
+    let (url, seen) = serve(|_, request| {
+        let n = request.matches("\"tool_call_id\"").count();
+        let call = serde_json::json!({"index": 0, "id": format!("c{n}"), "type": "function",
+            "function": {"name": "search", "arguments": format!("{{\"pattern\":\"p{n}\"}}")}});
+        let delta = serde_json::json!({"choices": [
+            {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]});
+        http("200 OK", &format!("data: {delta}\n\ndata: [DONE]\n\n"))
+    });
+    let base = std::env::temp_dir().join(format!("re-eval-steps-{}", std::process::id()));
+    let (path, config) = plan(&base, &url);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("max_requests: 10", "max_requests: 60")).unwrap();
+    let ready = load(&path, config, None)
+        .unwrap()
+        .with_github(&github(), "127.0.0.1");
+    let w = World { base, ready };
+    let report = w.ready.run(re_bin()).await.unwrap();
+    assert_eq!(report.stopped, None);
+    let score = report.score.unwrap();
+    assert_eq!((score.agreed, score.total), (0, 2));
+    let judged = |r: &String| r.contains("\"stream\":false");
+    assert!(!seen.lock().unwrap().iter().any(judged));
 }

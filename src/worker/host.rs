@@ -20,6 +20,7 @@
 //! - **An upstream failure** is a generic 502 to the worker; the detail goes to the parent's
 //!   log only.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -92,12 +93,16 @@ pub struct Host {
     lines: LineReader,
     /// Set once the worker was told to stop: from then on only its final record is accepted.
     stopping: bool,
+    /// Directories of this machine that no request may name.
+    hidden: Vec<String>,
 }
 
 impl Host {
     pub fn new(up: Upstream) -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            // A redirect would send the prompt a second time, to a host nobody configured.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let meter = up.meter.clone();
         Ok(Self {
@@ -110,7 +115,16 @@ impl Host {
             capped: 0,
             lines: LineReader::default(),
             stopping: false,
+            hidden: Vec::new(),
         })
+    }
+
+    /// Show the provider `.` in place of `dir`: its path can hold a user's name.
+    pub fn hide(&mut self, dir: &Path) {
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        self.hidden = vec![real.display().to_string(), dir.display().to_string()];
+        // The longer first: `/private/var/x` holds `/var/x`.
+        self.hidden.sort_by_key(|p| std::cmp::Reverse(p.len()));
     }
 
     /// The worker was told to stop: any further request is a violation.
@@ -237,6 +251,7 @@ impl Host {
         }
         self.next_id += 1;
         self.forwarded += 1;
+        hide(&mut body, &self.hidden);
         Ok(body)
     }
 
@@ -257,11 +272,24 @@ impl Host {
         }
         // Biased: a line already waiting is a second line while this request is pending,
         // even when the answer is ready at the same moment.
-        let (status, text, whole) = tokio::select! {
+        let answer = tokio::select! {
             biased;
-            extra = lines.read(r, MAX_REQUEST_LINE) => return Err(self.while_pending(extra)),
-            () = until(deadline) => return Err(Ok(End::Silent)),
-            answer = self.forward(body) => answer,
+            extra = lines.read(r, MAX_REQUEST_LINE) => Err(Some(extra)),
+            () = until(deadline) => Err(None),
+            answer = self.forward(body) => Ok(answer),
+        };
+        let (status, text, whole) = match answer {
+            Ok(answer) => answer,
+            Err(ended) => {
+                // The provider may bill the request even though nobody waits for its answer.
+                if let Some(m) = self.meter.as_mut() {
+                    m.account(0, "", false);
+                }
+                return Err(match ended {
+                    Some(extra) => self.while_pending(extra),
+                    None => Ok(End::Silent),
+                });
+            }
         };
         if let Some(m) = self.meter.as_mut() {
             m.account(status, &text, whole);
@@ -328,6 +356,22 @@ fn metered(obj: &mut serde_json::Map<String, Value>, m: &Meter) {
             let cut = asked.unwrap_or(u64::MAX).min(room.max(1));
             obj.insert(field.into(), Value::from(cut));
         }
+    }
+}
+
+/// Replace every one of `paths` in every string of `v` by `.`.
+fn hide(v: &mut Value, paths: &[String]) {
+    match v {
+        Value::String(s) => {
+            for p in paths {
+                if s.contains(p.as_str()) {
+                    *s = s.replace(p.as_str(), ".");
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| hide(v, paths)),
+        Value::Object(o) => o.values_mut().for_each(|v| hide(v, paths)),
+        _ => {}
     }
 }
 
