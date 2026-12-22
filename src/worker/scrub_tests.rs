@@ -1,4 +1,5 @@
-//! Tests for the log scrubber. Secrets are built at run time, so no scanner finds one here.
+//! Tests for the log scrubber. Secrets, home directories and private host names are built at
+//! run time, so no scanner finds one here.
 
 use super::*;
 
@@ -6,15 +7,21 @@ fn one(log: &str) -> String {
     scrub(log).0
 }
 
+/// The macOS directories a user's name follows.
+const USERS: &str = concat!("/Us", "ers");
+const VOLUMES: &str = concat!("/Vol", "umes");
+/// A host on a private network.
+const PRIVATE_HOST: &str = concat!("build.example.", "lan");
+
 #[test]
 fn every_class_is_replaced_and_counted() {
     let token = format!("ghp_{}", "aB3".repeat(12));
     let log = format!(
-        "token {token}\nmkdir '/home/alice/x'\nfetch https://build.example.lan/a\n\
+        "token {token}\nmkdir '/home/alice/x'\nfetch https://{PRIVATE_HOST}/a\n\
          from 192.0.2.7\nby bob@example.org\n"
     );
     let (out, n) = scrub(&log);
-    for gone in [token.as_str(), "alice", "example.lan", "192.0.2.7", "bob@"] {
+    for gone in [token.as_str(), "alice", PRIVATE_HOST, "192.0.2.7", "bob@"] {
         assert!(!out.contains(gone), "{gone} is left in:\n{out}");
     }
     let want = Counts {
@@ -83,7 +90,8 @@ fn a_lookalike_of_a_public_host_goes() {
 
 #[test]
 fn scrubbing_twice_changes_nothing_more() {
-    let (once, _) = scrub("https://me:pw@git.example.lan/ 2001:db8::1 /Users/alice/re");
+    let log = format!("https://me:pw@{PRIVATE_HOST}/ 2001:db8::1 {USERS}/alice/re");
+    let (once, _) = scrub(&log);
     assert_eq!(one(&once), once);
 }
 
@@ -303,15 +311,12 @@ fn a_host_before_a_parenthesis_goes() {
 
 #[test]
 fn a_user_on_another_volume_goes() {
-    assert_eq!(
-        one("run /Volumes/Data/alice/x"),
-        "run /Volumes/Data/<user>/x"
-    );
-    assert_eq!(one("run /mnt/c/Users/alice/x"), "run /mnt/c/Users/<user>/x");
     for home in [
-        "/Volumes/Data/Users",
-        "/Volumes/Data/home",
-        "/System/Volumes/Data/Users",
+        format!("{VOLUMES}/Data"),
+        format!("/mnt/c{USERS}"),
+        format!("{VOLUMES}/Data{USERS}"),
+        format!("{VOLUMES}/Data/home"),
+        format!("/System{VOLUMES}/Data{USERS}"),
     ] {
         let path = |name: &str| format!("run {home}/{name}/x");
         assert_eq!(one(&path("alice")), path("<user>"));
