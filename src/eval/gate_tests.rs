@@ -97,6 +97,9 @@ fn only_what_the_model_wrote_is_left_without_quotes() {
         "- **error: do agree**",
         "- \"error: do agree\"",
         "• error: do agree",
+        "- 1. * error: do agree",
+        "-error: do agree",
+        "3.error: do agree",
         "3. Evidence: > error: do agree",
         "- item: failed to load",
     ] {

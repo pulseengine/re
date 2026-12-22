@@ -152,16 +152,10 @@ impl Meter {
         }
     }
 
-    /// Count a request of `bytes` given up while pending, at the most it can be billed: its
-    /// answer never came, so the provider's own count is unknown. A token is at least one byte.
-    /// `last` is the bytes and the prompt tokens of the request before it, whose text a longer
-    /// one repeats: only what came since is counted by its bytes.
-    pub fn abandon(&mut self, bytes: u64, most_output: u64, last: Option<(u64, u64)>) {
-        let input = match last {
-            Some((before, tokens)) if before <= bytes => bytes.min(tokens + bytes - before),
-            _ => bytes,
-        };
-        self.add(input, most_output);
+    /// Count a request given up while pending, at the most it can be billed: its answer never
+    /// came, so the provider's own count is unknown.
+    pub fn abandon(&mut self, most_input: u64, most_output: u64) {
+        self.add(most_input, most_output);
     }
 
     fn spend_all(&mut self, why: &str) {
@@ -212,6 +206,37 @@ impl Meter {
             spent: self.spent.clone(),
         }
     }
+}
+
+/// The last request the provider counted: what it sent, and its prompt tokens.
+#[derive(Debug, Clone)]
+pub struct Counted {
+    messages: Vec<Value>,
+    tools: Value,
+    tokens: u64,
+}
+
+impl Counted {
+    pub fn new(body: &Value, tokens: u64) -> Self {
+        Self {
+            messages: body["messages"].as_array().cloned().unwrap_or_default(),
+            tools: body["tools"].clone(),
+            tokens,
+        }
+    }
+}
+
+/// The most prompt tokens `body` can have: a token is at least one byte. When it repeats every
+/// message of `last` and its tools, only the messages after those are counted by their bytes.
+pub fn most_input(body: &Value, last: Option<&Counted>) -> u64 {
+    let bytes = body.to_string().len() as u64;
+    let new = last.filter(|l| l.tools == body["tools"]).and_then(|l| {
+        let messages = body["messages"].as_array()?;
+        let rest = messages.strip_prefix(l.messages.as_slice())?;
+        let rest: usize = rest.iter().map(|m| m.to_string().len()).sum();
+        Some(l.tokens + rest as u64)
+    });
+    new.map_or(bytes, |n| n.min(bytes))
 }
 
 /// The (prompt, completion) tokens a body reports: a JSON object's `usage`, or the last

@@ -162,9 +162,7 @@ pub fn scrub(log: &str) -> (String, Counts) {
         });
     }
     for whole in [&TOKEN, &UUID] {
-        s = replace(whole, &s, &mut n.credentials, |_| {
-            Some("<credential>".into())
-        });
+        s = replace(whole, &s, &mut n.credentials, |_| Some(MASK.into()));
     }
     s = named_secrets(s, &mut n.credentials);
     s = replace(&EMAIL, &s, &mut n.emails, |_| Some("<email>".into()));

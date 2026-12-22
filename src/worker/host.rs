@@ -31,7 +31,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::provider::Caps;
 
-use super::meter::{Meter, usage_of};
+use super::meter::{Counted, Meter, most_input, usage_of};
 use super::shape::{self, MAX_OUTPUT_TOKENS};
 
 use crate::channel::{
@@ -95,8 +95,8 @@ pub struct Host {
     stopping: bool,
     /// Directories of this machine that no request may name.
     hidden: Vec<String>,
-    /// The bytes and the prompt tokens of the last request the provider counted.
-    last: Option<(u64, u64)>,
+    /// The last request the provider counted, when the upstream has a cap.
+    last: Option<Counted>,
 }
 
 impl Host {
@@ -278,7 +278,7 @@ impl Host {
             return Ok((402, "relay: cost cap reached".to_string()));
         }
         let output = body.get("max_tokens").and_then(Value::as_u64);
-        let bytes = body.to_string().len() as u64;
+        let sent = self.meter.is_some().then(|| body.clone());
         // Biased: a line already waiting is a second line while this request is pending,
         // even when the answer is ready at the same moment.
         let answer = tokio::select! {
@@ -291,8 +291,9 @@ impl Host {
             Ok(answer) => answer,
             Err(ended) => {
                 // The provider may bill the request even though nobody waits for its answer.
-                if let Some(m) = self.meter.as_mut() {
-                    m.abandon(bytes, output.unwrap_or(MAX_OUTPUT_TOKENS), self.last);
+                if let (Some(m), Some(body)) = (self.meter.as_mut(), &sent) {
+                    let input = most_input(body, self.last.as_ref());
+                    m.abandon(input, output.unwrap_or(MAX_OUTPUT_TOKENS));
                 }
                 return Err(match ended {
                     Some(extra) => self.while_pending(extra),
@@ -303,7 +304,9 @@ impl Host {
         if let Some(m) = self.meter.as_mut() {
             m.account(status, &text, whole);
         }
-        self.last = usage_of(&text).map(|(input, _)| (bytes, input));
+        self.last = sent
+            .zip(usage_of(&text))
+            .map(|(body, (input, _))| Counted::new(&body, input));
         Ok((status, text))
     }
 
@@ -385,15 +388,22 @@ fn hide(v: &mut Value, paths: &[String]) {
     }
 }
 
-/// `s` with `.` for each `path` that ends there: `/srv/re` is no part of `/srv/remote`.
+/// `s` with `.` for each `path`. Where the name goes on (`/srv/re` in `/srv/remote`) it is
+/// another place, shown without its parent: `<dir>/remote`.
 fn without_path(s: &str, path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or("");
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find(path) {
         let after = &rest[at + path.len()..];
         let longer = after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'));
         out.push_str(&rest[..at]);
-        out.push_str(if longer { path } else { "." });
+        if longer {
+            out.push_str("<dir>/");
+            out.push_str(name);
+        } else {
+            out.push('.');
+        }
         rest = after;
     }
     out + rest

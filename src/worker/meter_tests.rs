@@ -135,19 +135,22 @@ fn output_room_is_what_the_rest_of_the_cap_pays_for() {
 
 #[test]
 fn an_abandoned_request_counts_only_new_text_by_its_bytes() {
-    let price = Price {
-        input_per_mtok: 1.0,
-        output_per_mtok: 1.0,
+    let body = |texts: &[&str], tool: &str| {
+        let messages: Vec<Value> = texts
+            .iter()
+            .map(|t| serde_json::json!({"role": "user", "content": t}))
+            .collect();
+        serde_json::json!({"messages": messages, "tools": [tool]})
     };
-    for (last, input) in [
-        (None, 90_000),
-        (Some((60_000, 15_000)), 45_000),
-        // A shorter request does not repeat the last one.
-        (Some((95_000, 20_000)), 90_000),
-    ] {
-        let mut m = Meter::new(price, 1.0).unwrap();
-        m.abandon(90_000, 10, last);
-        assert_eq!((m.input_tokens, m.output_tokens), (input, 10));
-        assert_eq!(m.spent_micro, input + 10);
+    let old = "x".repeat(60_000);
+    let last = Counted::new(&body(&[&old], "read"), 15_000);
+    let most = |b: &Value| most_input(b, Some(&last));
+    let longer = body(&[&old, "new"], "read");
+    assert!((15_003..15_100).contains(&most(&longer)));
+    assert!(most_input(&longer, None) > 60_000);
+    // Any other text, however long, is counted whole.
+    let other = "y".repeat(60_000);
+    for changed in [body(&[&other, "new"], "read"), body(&[&old, "new"], "edit")] {
+        assert_eq!(most(&changed), changed.to_string().len() as u64);
     }
 }

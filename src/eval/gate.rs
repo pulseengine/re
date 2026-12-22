@@ -165,7 +165,10 @@ fn after_tool_mark(text: &str) -> &str {
 
 /// `line` without list, tool, quote and code marks around it, and whether a quote mark was one.
 fn unmarked(line: &str) -> (&str, bool) {
-    let rest = after_list_mark(line);
+    let mut rest = after_list_mark(line);
+    while after_list_mark(rest) != rest {
+        rest = after_list_mark(rest);
+    }
     let quoted = rest.starts_with('>');
     let marks = |c: char| c.is_whitespace() || matches!(c, '>' | '`' | '"' | '\'' | '*' | '…');
     let rest = after_tool_mark(rest.trim_matches(marks));
@@ -191,9 +194,13 @@ pub fn without_quotes(answer: &str, log: &str) -> String {
         let (text, quoted) = unmarked(line);
         let least = if fenced { MIN_COPIED.0 } else { MIN_COPIED.1 };
         let copied = |t: &str| lines.contains(t) || t.len() >= least && log.contains(t);
+        // `-line`: a mark without its space, so only a whole log line counts.
+        let list = |c: char| c.is_whitespace() || c.is_ascii_digit() || "-*•.)".contains(c);
+        let bare = unmarked(line.trim_start_matches(list)).0;
         // `Evidence: > line`
         let labelled = line.split_once(": > ").map(|(_, t)| unmarked(t).0);
-        if text.is_empty() || !(quoted || copied(text) || labelled.is_some_and(copied)) {
+        let taken = quoted || copied(text) || lines.contains(bare) || labelled.is_some_and(copied);
+        if text.is_empty() || !taken {
             own.push(line);
         }
     }
