@@ -425,13 +425,15 @@ artifacts:
     description: >
       Partial: a 1777 directory in the deny list lands in the profile's deny list and the run
       completes; a path the (fake) zwinger allows fails the run before the worker starts, with
-      the path named. The task's deny list keeps every absolute path, a missing one
-      included, and refuses a relative one. The refusal verdict needs every probe answered and none allowed. Under a
-      real zwinger only on a host that has it (ignored otherwise).
+      the path named. A deny entry that is relative, a pattern, missing or has a `..` is refused by
+      name, and a token file by its provider without the path; one the user may not look at stays. Missing fixed
+      paths are found by full path; that the start prints them is not tested. The refusal verdict
+      needs every probe answered and none allowed. Under a real zwinger only on a host that has
+      it (ignored otherwise).
     fields:
       method: automated-test
-      test-name: denied_paths_are_proven_refused_before_the_worker_starts, the_task_deny_list_is_absolute_and_keeps_missing_paths, refuses_all_needs_every_probe_refused_and_answered, zwinger_accepts_the_profile_and_grants_only_the_worktree
-      test-location: src/worker/run_tests.rs, src/worker/cli_tests.rs, src/worker/profile_tests.rs
+      test-name: denied_paths_are_proven_refused_before_the_worker_starts, a_deny_entry_names_one_existing_path, a_bad_token_file_is_refused_by_its_provider_not_its_path, a_denied_path_this_user_cannot_look_at_stays, missing_fixed_paths_are_named_and_stay_denied, a_pattern_is_no_deny_entry, refuses_all_needs_every_probe_refused_and_answered, zwinger_accepts_the_profile_and_grants_only_the_worktree, a_confined_worker_edits_its_worktree_and_nothing_else
+      test-location: src/worker/run_tests.rs, src/worker/cli_tests.rs, src/worker/profile_tests.rs, tests/worker_zwinger.rs
     links:
       - type: verifies
         target: REQ-WORKER-015

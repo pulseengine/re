@@ -158,6 +158,7 @@ pub(super) async fn prepare(spec: &Spec, wt: &Worktree, dir: &Path) -> Result<Pr
     std::fs::write(dir.join("prompt.txt"), &spec.prompt)?;
     let reads = vec![spec.re_bin.canonicalize()?, dir.to_path_buf()];
     let git_dir = worktree::git_dir(&wt.repo).await?;
+    profile::name_missing();
     let text = profile::render(&ProfileSpec {
         worktree: &wt.path,
         git_dir: &git_dir,

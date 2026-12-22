@@ -48,8 +48,84 @@ fn system_read(linux: bool) -> &'static [&'static str] {
     if linux { LINUX_READ } else { MACOS_READ }
 }
 
-/// Denied even where a broader read would cover them.
+/// Denied even where a broader read would cover them. They may be missing: a host need not have
+/// them, and they stay denied if someone creates them later.
 const DENY_READ: &[&str] = &["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains"];
+
+/// Those of [`DENY_READ`] that are missing in `home`, by their full path.
+fn missing_in(home: &Path) -> Vec<PathBuf> {
+    DENY_READ
+        .iter()
+        .map(|p| home.join(p.trim_start_matches("~/")))
+        .filter(|p| is_missing(p))
+        .collect()
+}
+
+/// Name the missing ones, so that a wrong home directory shows.
+pub fn name_missing() {
+    let Some(home) = home() else {
+        tracing::warn!("worker: this user has no home directory in the user database");
+        return;
+    };
+    let missing = missing_in(&home);
+    if !missing.is_empty() {
+        tracing::warn!(paths = ?missing, "worker: always denied, but missing here");
+    }
+}
+
+/// Whether nothing is or can be at `p`. A path this user may not look at is not missing.
+pub(super) fn is_missing(p: &Path) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, InvalidInput, NotADirectory, NotFound};
+    p.metadata().is_err_and(|e| {
+        matches!(
+            e.kind(),
+            NotFound | NotADirectory | InvalidFilename | InvalidInput
+        )
+    })
+}
+
+/// This user's home as zwinger reads it for `~`: from the user database, not from `$HOME`.
+#[cfg(unix)]
+fn home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0; 1 << 16];
+    // SAFETY: an all-zero passwd (null pointers and integers) is a valid value.
+    let mut user: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buf.len()` is the size of `buf`.
+    let failed = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut user,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if failed != 0 || found.is_null() || user.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_dir` is a C string inside `buf`, which is still alive.
+    let dir = unsafe { std::ffi::CStr::from_ptr(user.pw_dir) };
+    Some(std::ffi::OsStr::from_bytes(dir.to_bytes()).into())
+}
+
+#[cfg(not(unix))]
+fn home() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// A deny entry must name one path as it is written: `*`, `?`, `[`, `{` and `..` are refused.
+/// The reason leaves the path out: the caller knows whether it may be shown.
+pub(super) fn literal(p: &Path) -> std::result::Result<(), &'static str> {
+    if p.to_string_lossy().contains(['*', '?', '[', '{']) {
+        return Err("is a pattern; a denied path must be one literal path");
+    }
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err("has a `..`; name the path itself");
+    }
+    Ok(())
+}
 
 /// What one worker's profile grants.
 pub struct ProfileSpec<'a> {
@@ -75,8 +151,10 @@ pub fn render(spec: &ProfileSpec) -> Result<String> {
         read.push(quote(p)?);
     }
     let mut deny: Vec<String> = DENY_READ.iter().map(|s| quote_str(s)).collect();
-    deny.push(quote(spec.git_dir)?);
-    for p in &spec.deny {
+    for p in std::iter::once(spec.git_dir).chain(spec.deny.iter().map(PathBuf::as_path)) {
+        if let Err(why) = literal(p) {
+            bail!("deny: {} {why}", p.display());
+        }
         deny.push(quote(p)?);
     }
     Ok(format!(

@@ -39,7 +39,7 @@ use super::judge::{Agreement, Judge, Verdict};
 use super::saved::{self, Saved};
 use crate::config::Config;
 use crate::provider::{self, ProviderConfig};
-use crate::worker::cli::Task;
+use crate::worker::cli::{Task, denied};
 use crate::worker::diagnose::{Diagnosis, Standing, diagnose_fetched};
 use crate::worker::fetch::{self, LOG_HOSTS, Source};
 use crate::worker::meter::{Meter, PriceTable};
@@ -155,6 +155,8 @@ pub struct Ready {
 pub fn load(path: &Path, config: Config, approved: Option<String>) -> Result<Ready> {
     let approved = approved.filter(|a| !a.trim().is_empty());
     let ready = read_plan(path, config, approved)?;
+    // Before a token is read, so that every provider's token file is checked the same way.
+    denied(&ready.config.providers, &ready.plan.deny).context("the eval plan")?;
     for m in [&ready.plan.worker, &ready.plan.judge] {
         let p = provider::find(&ready.config.providers, &m.provider)?;
         let capped = ready.plan.max_cost.is_some() && ready.approved.is_some();
@@ -241,9 +243,6 @@ impl Ready {
                 "provider {} needs tools, and stream_usage for max_cost",
                 p.name
             );
-        }
-        if let Some(path) = self.plan.deny.iter().find(|d| !d.is_absolute()) {
-            bail!("the eval plan: deny {} is not absolute", path.display());
         }
         if !self.plan.zwinger.is_file() {
             bail!(

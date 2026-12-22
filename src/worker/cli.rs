@@ -22,8 +22,8 @@
 //! request_timeout_secs: 120          # one provider request
 //! prices_file: prices.yaml          # optional, relative to the task file; see `meter`
 //! max_cost: 0.50                     # optional, in the table's currency; needs prices_file
-//! deny: [/srv/secrets]               # optional: absolute paths denied read and write; the
-//!                                    # pre-flight check must confirm zwinger refuses both,
+//! deny: [/srv/secrets]               # optional: existing absolute paths, no patterns; the
+//!                                    # pre-flight check must confirm zwinger refuses read and write,
 //!                                    # and a path zwinger cannot deny stops the run
 //! ```
 //!
@@ -38,6 +38,7 @@ use serde::Deserialize;
 
 use super::host::Upstream;
 use super::meter::{Meter, PriceTable};
+use super::profile;
 use super::run::{Spec, Status, run};
 
 /// One task file.
@@ -74,8 +75,8 @@ pub struct Task {
     pub prices_file: Option<PathBuf>,
     #[serde(default)]
     pub max_cost: Option<f64>,
-    /// Absolute paths the worker must neither read nor write, on top of the token files. A path
-    /// that does not exist is skipped: the worker cannot create it (no write grant there).
+    /// Absolute paths the worker must neither read nor write, on top of the token files. Each
+    /// must exist: see [`denied`].
     #[serde(default)]
     pub deny: Vec<PathBuf>,
 }
@@ -127,15 +128,33 @@ pub fn load(path: &Path) -> Result<Task> {
 }
 
 /// What the worker's profile denies: every provider's token file and every path in the task's
-/// `deny`, whether it exists yet or not (a path the parent cannot see, or one made later, must
-/// not drop out; zwinger refuses the profile if it cannot deny one). A relative path is refused.
-fn denied(providers: &[crate::provider::ProviderConfig], deny: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut out = secrets(providers);
+/// `deny`. A path that is relative, missing, a pattern or has a `..` is refused, so a misspelled
+/// one cannot pass for a denied one. One this user may not look at is not missing: it stays,
+/// with a warning. The message names a `deny` entry by its path, and a token file only by its
+/// provider: someone may have put the token itself there.
+pub(crate) fn denied(
+    providers: &[crate::provider::ProviderConfig],
+    deny: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut all = secrets(providers);
     for p in deny {
         if !p.is_absolute() {
             bail!("deny: {} is not an absolute path", p.display());
         }
-        out.push(p.clone());
+        all.push((p.clone(), format!("deny: {}", p.display())));
+    }
+    let mut out = Vec::new();
+    for (p, what) in all {
+        if let Err(why) = profile::literal(&p) {
+            bail!("{what} {why}");
+        }
+        if profile::is_missing(&p) {
+            bail!("{what} does not exist");
+        }
+        if let Err(e) = p.metadata() {
+            tracing::warn!("worker: {what} is denied, but its spelling is unchecked: {e}");
+        }
+        out.push(p);
     }
     out.sort();
     out.dedup();
@@ -144,26 +163,28 @@ fn denied(providers: &[crate::provider::ProviderConfig], deny: &[PathBuf]) -> Re
 
 /// The token files of every configured provider, not only the task's: each as an absolute path
 /// and, when it is a link, as the file it points to too.
-fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<PathBuf> {
+fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for q in providers {
         if !q.token_file.trim().is_empty() && q.token_path().is_none() {
             tracing::warn!(provider = %q.name, "worker: its token file is unknown here (variable not set), so no profile denies it");
         }
     }
-    for path in providers.iter().filter_map(|q| q.token_path()) {
+    for (q, path) in providers.iter().filter_map(|q| Some((q, q.token_path()?))) {
+        let what = match q.token_file.trim().strip_prefix('$') {
+            Some(var) => format!("provider {}: the file named by ${var}", q.name),
+            None => format!("provider {}: token_file", q.name),
+        };
         let Ok(abs) = std::path::absolute(&path) else {
             continue;
         };
         if let Ok(real) = abs.canonicalize() {
             if real != abs {
-                out.push(real);
+                out.push((real, what.clone()));
             }
         }
-        out.push(abs);
+        out.push((abs, what));
     }
-    out.sort();
-    out.dedup();
     out
 }
 
@@ -191,6 +212,8 @@ pub fn spec(
         bail!("provider {} names no model; set model in the task", p.name);
     }
     let meter = meter_for(&task, dir, p, &model)?;
+    // Before a token is read, so that every provider's token file is checked the same way.
+    let secrets = denied(&config.providers, &task.deny)?;
     let upstream = Upstream {
         url: p.chat_url()?,
         token: p.token()?,
@@ -215,7 +238,7 @@ pub fn spec(
         zwinger: task.zwinger,
         re_bin,
         upstream,
-        secrets: denied(&config.providers, &task.deny)?,
+        secrets,
     })
 }
 

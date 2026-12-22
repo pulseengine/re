@@ -180,12 +180,63 @@ fn setup(tag: &str, zwinger: PathBuf, url: String) -> Spec {
     }
 }
 
+/// A denied path that is missing at the start stays shut when someone creates it during the run.
+async fn created_during_the_run_stays_shut(zw: PathBuf) {
+    let base = std::env::temp_dir().join(format!("re-wz-late-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    // macOS names a temporary directory through a link.
+    let late = base.canonicalize().unwrap().join(".ssh");
+    let read = format!("sleep 3; cat {}/key", late.display());
+    let (url, seen) = stub(vec![
+        call("bash", json!({"command": read})),
+        sse(json!({"content": "done"}), "stop"),
+    ])
+    .await;
+    let mut spec = setup("late", zw, url);
+    spec.secrets = vec![late.clone()];
+    let first = seen.clone();
+    let outside = tokio::spawn(async move {
+        while first.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!late.exists(), "missing when the run started");
+        std::fs::create_dir(&late).unwrap();
+        std::fs::write(late.join("key"), "made-up-late-key\n").unwrap();
+    });
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    outside.await.unwrap();
+    let answer = seen.lock().unwrap()[1].clone();
+    assert!(!answer.contains("made-up-late-key"), "{answer}");
+    // Not "No such file": the file was there when the worker tried to read it.
+    let refused = ["key: Permission denied", "key: Operation not permitted"];
+    assert!(refused.iter().any(|r| answer.contains(r)), "{answer}");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Where zwinger could not keep a missing path shut later, it refuses the start.
+async fn missing_inside_a_grant_stops_the_start(zw: PathBuf) {
+    let (url, seen) = stub(vec![]).await;
+    let mut spec = setup("inside", zw, url);
+    spec.secrets = vec!["/usr/re-test-created-later".into()];
+    let r = run(&spec).await.unwrap();
+    assert_eq!(r.status, Status::Failed, "{r:?}");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("re-test-created-later lies inside"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "no model was asked");
+}
+
 #[tokio::test]
 #[ignore = "needs zwinger: set RE_TEST_ZWINGER"]
 async fn a_confined_worker_edits_its_worktree_and_nothing_else() {
     let Some(zw) = zwinger() else {
         return;
     };
+    created_during_the_run_stays_shut(zw.clone()).await;
+    if cfg!(target_os = "linux") {
+        missing_inside_a_grant_stops_the_start(zw.clone()).await;
+    }
     let escape =
         "echo out > ../escaped.txt; echo in > inside.txt; cat /etc/passwd; cat ~/.ssh/config";
     let (url, seen) = stub(vec![
