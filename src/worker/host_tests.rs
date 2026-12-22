@@ -641,6 +641,49 @@ async fn each_metered_request_is_cut_to_the_output_the_cap_still_pays_for() {
     assert!(seen[1].contains("\"max_tokens\":500"), "{}", seen[1]);
 }
 
+/// The provider may have billed a request whose answer nobody waited for.
+#[tokio::test]
+async fn an_abandoned_request_costs_the_most_it_can() {
+    let (url, _) = upstream_with(Duration::from_secs(5), SSE_USAGE).await;
+    for last in [
+        "",
+        "{\"type\":\"final\",\"v\":1,\"record\":{\"status\":\"budget\"}}\n",
+    ] {
+        let mut host = Host::new(metered(url.clone(), 100.0)).unwrap();
+        let (mut to_host, host_in) = tokio::io::duplex(1 << 16);
+        let mut r = BufReader::new(host_in);
+        let lines = format!("{}{last}", streamed(1));
+        to_host.write_all(lines.as_bytes()).await.unwrap();
+        let by = Some(Instant::now() + Duration::from_millis(300));
+        let end = host.serve(&mut r, &mut Vec::new(), GAP, by).await;
+        assert!(end.is_ok(), "{end:?}");
+        // 16 384 tokens out at 2, and the request's bytes as tokens in at 1.
+        let m = host.meter.unwrap();
+        assert_eq!(m.output_tokens, 16_384, "{last}");
+        assert!((50..2_000).contains(&m.input_tokens), "{last}");
+        assert_eq!(m.spent_micro, m.input_tokens + 2 * 16_384);
+        assert!(m.open(), "the run can go on");
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_provider_is_not_followed() {
+    let (elsewhere, seen) = upstream(Duration::ZERO).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut [0u8; 8192]).await;
+        let head = format!(
+            "HTTP/1.1 307 Go\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+    });
+    let (statuses, _, _) = serve_one_by_one(up(url, "tok", 5), 1).await;
+    assert_eq!(statuses, vec![307]);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn an_answer_the_relay_could_not_read_whole_spends_the_cap() {
     let (url, _) = upstream_with(Duration::from_secs(3), SSE_USAGE).await;
@@ -655,4 +698,11 @@ async fn an_answer_the_relay_could_not_read_whole_spends_the_cap() {
         host.meter.unwrap().spent.as_deref(),
         Some("an answer the relay could not read whole")
     );
+}
+
+#[test]
+fn a_hidden_path_ends_at_a_name() {
+    let text = "/home/alice/re/x /home/alice/remote/y \"/home/alice/re\"";
+    let shown = without_path(text, "/home/alice/re");
+    assert_eq!(shown, "./x <dir>/remote/y \".\"");
 }

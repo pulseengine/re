@@ -393,7 +393,10 @@ artifacts:
     status: draft
     description: >
       If the worker's diagnoses agree with the known causes on fewer than 50% of the eval
-      set, the worker is retired for this job. Registered before the first scored run.
+      set, the worker must not be used for this job, and its failures are examined. A set of
+      at least 30 cases is needed to retire or adopt the worker; under 50% on such a set
+      retires it. Registered 2026-12-11, and the 30-case minimum added 2026-12-19, both
+      before the first scored run.
     fields:
       priority: must
       category: non-functional
@@ -412,8 +415,10 @@ artifacts:
     description: >
       A diagnosis agrees when it names the same root cause the merged fix PR addressed. A
       cold judge sees only the diagnosis and the fix PR (title, body, diff), answers agree or
-      disagree with one reason, and its model id is recorded with every verdict. Fixed
-      before any scored run.
+      disagree with one reason, and its model id is recorded with every verdict. Log lines the
+      diagnosis quotes must not reach the judge. A worker that uses up its own steps or time
+      counts as a disagreement; one stopped by the run's tokens or money ends the run without
+      a score. Fixed before any scored run.
     fields:
       priority: must
       category: non-functional
@@ -432,7 +437,9 @@ artifacts:
     description: >
       Each eval case is a failed run of a public repository whose cause is pinned by a
       merged fix PR, stored as {repo, run_id, fix_pr}. Logs are fetched and scrubbed by the
-      same code path the worker uses.
+      same code path the worker uses. They may be fetched ahead of the run, so that the
+      machine that runs it holds no GitHub token; the run must then ask again whether each
+      repository is public, and must refuse a file saved for another case.
     fields:
       priority: must
       category: functional

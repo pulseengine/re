@@ -132,3 +132,25 @@ fn output_room_is_what_the_rest_of_the_cap_pays_for() {
     .unwrap();
     assert_eq!(free.output_room(), None);
 }
+
+#[test]
+fn an_abandoned_request_counts_only_new_text_by_its_bytes() {
+    let body = |texts: &[&str], tool: &str| {
+        let messages: Vec<Value> = texts
+            .iter()
+            .map(|t| serde_json::json!({"role": "user", "content": t}))
+            .collect();
+        serde_json::json!({"messages": messages, "tools": [tool]})
+    };
+    let old = "x".repeat(60_000);
+    let last = Counted::new(&body(&[&old], "read"), 15_000);
+    let most = |b: &Value| most_input(b, Some(&last));
+    let longer = body(&[&old, "new"], "read");
+    assert!((15_003..15_100).contains(&most(&longer)));
+    assert!(most_input(&longer, None) > 60_000);
+    // Any other text, however long, is counted whole.
+    let other = "y".repeat(60_000);
+    for changed in [body(&[&other, "new"], "read"), body(&[&old, "new"], "edit")] {
+        assert_eq!(most(&changed), changed.to_string().len() as u64);
+    }
+}

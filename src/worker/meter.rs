@@ -16,7 +16,8 @@
 //!
 //! The parent meters each answer it forwards, from the `usage` the provider reports (the last
 //! one in a streamed body). An answer without usage, or one the relay could not read whole,
-//! spends the whole cap, so nothing more is forwarded. The check comes before each request,
+//! spends the whole cap, so nothing more is forwarded. A request the worker gave up while it
+//! was pending is charged the most it can cost. The check comes before each request,
 //! and each request's `max_tokens` is cut to what the rest of the cap pays for, so a run can
 //! pass its cap only by the prompt tokens of its last request.
 
@@ -151,6 +152,12 @@ impl Meter {
         }
     }
 
+    /// Count a request given up while pending, at the most it can be billed: its answer never
+    /// came, so the provider's own count is unknown.
+    pub fn abandon(&mut self, most_input: u64, most_output: u64) {
+        self.add(most_input, most_output);
+    }
+
     fn spend_all(&mut self, why: &str) {
         self.spent_micro = self.spent_micro.max(self.cap_micro);
         self.spent = Some(why.into());
@@ -163,12 +170,23 @@ impl Meter {
             .then(|| (left / self.price.output_per_mtok).floor() as u64)
     }
 
+    /// Whether the rest of the cap pays for `input` and `output` tokens.
+    pub fn affords(&self, input: u64, output: u64) -> bool {
+        let micro =
+            input as f64 * self.price.input_per_mtok + output as f64 * self.price.output_per_mtok;
+        self.open() && self.spent_micro as f64 + micro <= self.cap_micro as f64
+    }
+
     /// Count one answer's body. Without usage in it, the cap counts as spent.
     pub fn charge(&mut self, body: &str) {
         let Some((input, output)) = usage_of(body) else {
             self.spend_all("an answer without token usage");
             return;
         };
+        self.add(input, output);
+    }
+
+    fn add(&mut self, input: u64, output: u64) {
         self.input_tokens += input;
         self.output_tokens += output;
         let micro =
@@ -188,6 +206,37 @@ impl Meter {
             spent: self.spent.clone(),
         }
     }
+}
+
+/// The last request the provider counted: what it sent, and its prompt tokens.
+#[derive(Debug, Clone)]
+pub struct Counted {
+    messages: Vec<Value>,
+    tools: Value,
+    tokens: u64,
+}
+
+impl Counted {
+    pub fn new(body: &Value, tokens: u64) -> Self {
+        Self {
+            messages: body["messages"].as_array().cloned().unwrap_or_default(),
+            tools: body["tools"].clone(),
+            tokens,
+        }
+    }
+}
+
+/// The most prompt tokens `body` can have: a token is at least one byte. When it repeats every
+/// message of `last` and its tools, only the messages after those are counted by their bytes.
+pub fn most_input(body: &Value, last: Option<&Counted>) -> u64 {
+    let bytes = body.to_string().len() as u64;
+    let new = last.filter(|l| l.tools == body["tools"]).and_then(|l| {
+        let messages = body["messages"].as_array()?;
+        let rest = messages.strip_prefix(l.messages.as_slice())?;
+        let rest: usize = rest.iter().map(|m| m.to_string().len()).sum();
+        Some(l.tokens + rest as u64)
+    });
+    new.map_or(bytes, |n| n.min(bytes))
 }
 
 /// The (prompt, completion) tokens a body reports: a JSON object's `usage`, or the last

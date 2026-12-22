@@ -1,0 +1,10 @@
+# The eval corpus (REQ-EVAL-003): failed runs of public repositories, each with the merged PR
+# that fixed the cause. Fixed before any scored run; a change after one starts a new corpus.
+# The worker sees only repo and run_id. fix_pr is for the judge.
+cases:
+  - {repo: pulseengine/loom, run_id: 37676935416, fix_pr: 411}
+  - {repo: pulseengine/kiln, run_id: 40884009877, fix_pr: 608}
+  - {repo: pulseengine/kiln, run_id: 44881431413, fix_pr: 710}
+  - {repo: pulseengine/gale, run_id: 48220892748, fix_pr: 585}
+  - {repo: pulseengine/sigil, run_id: 36766894579, fix_pr: 285}
+  - {repo: pulseengine/meld, run_id: 37315125974, fix_pr: 453}

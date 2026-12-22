@@ -61,11 +61,14 @@ impl GateReport {
     }
 }
 
+/// The most characters of a check's detail: it can hold a line the model wrote.
+const MAX_DETAIL: usize = 200;
+
 fn result(name: &str, passed: bool, detail: impl Into<String>) -> CheckResult {
     CheckResult {
         name: name.into(),
         passed,
-        detail: detail.into(),
+        detail: detail.into().chars().take(MAX_DETAIL).collect(),
     }
 }
 
@@ -106,7 +109,7 @@ pub fn quoted_lines(answer: &str) -> Vec<&str> {
     let mut fenced = false;
     let mut out = Vec::new();
     for line in answer.lines() {
-        if line.trim_start().starts_with("```") {
+        if is_fence(line) {
             fenced = !fenced;
             continue;
         }
@@ -120,6 +123,88 @@ pub fn quoted_lines(answer: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+/// A line that opens or closes a block, and does not do both.
+fn is_fence(line: &str) -> bool {
+    let rest = line.trim_start().strip_prefix("```");
+    rest.is_some_and(|r| !r.contains("```"))
+}
+
+/// `text` after a list mark (`- `, `* `, `• `, `3. `, `3) `), or as it is.
+fn after_list_mark(text: &str) -> &str {
+    let text = text.trim_start();
+    let number = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marks: &[char] = if number.len() < text.len() {
+        &['.', ')']
+    } else {
+        &['-', '*', '•']
+    };
+    match number.strip_prefix(marks) {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => text,
+    }
+}
+
+/// `text` after what the worker's tools put before a log line: `     2  ` (read) or
+/// `job-1.log:2:` (search).
+fn after_tool_mark(text: &str) -> &str {
+    let numbered = |t: &'_ str| t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let n = numbered(text);
+    if n > 0 && text[n..].starts_with("  ") {
+        return text[n..].trim_start();
+    }
+    if let Some((file, rest)) = text.split_once(':') {
+        let n = numbered(rest);
+        if n > 0 && !file.contains(char::is_whitespace) && rest[n..].starts_with(':') {
+            return &rest[n + 1..];
+        }
+    }
+    text
+}
+
+/// `line` without list, tool, quote and code marks around it, and whether a quote mark was one.
+fn unmarked(line: &str) -> (&str, bool) {
+    let mut rest = after_list_mark(line);
+    while after_list_mark(rest) != rest {
+        rest = after_list_mark(rest);
+    }
+    let quoted = rest.starts_with('>');
+    let marks = |c: char| c.is_whitespace() || matches!(c, '>' | '`' | '"' | '\'' | '*' | '…');
+    let rest = after_tool_mark(rest.trim_matches(marks));
+    (rest.trim_matches(marks), quoted)
+}
+
+/// The shortest piece of a log line that counts as copied from it: in a fenced block, and
+/// elsewhere, where a sentence of the model's own may share some words with the log.
+const MIN_COPIED: (usize, usize) = (12, 40);
+
+/// `answer` without the lines it quotes: those after a `>`, and those that are a whole line of
+/// `log`, or a long piece of one, however they are marked. A log line inside a sentence of the
+/// model's own stays.
+pub fn without_quotes(answer: &str, log: &str) -> String {
+    let lines: std::collections::HashSet<&str> = log.lines().map(|l| unmarked(l).0).collect();
+    let mut fenced = false;
+    let mut own = Vec::new();
+    for line in answer.lines() {
+        if is_fence(line) {
+            fenced = !fenced;
+            continue;
+        }
+        let (text, quoted) = unmarked(line);
+        let least = if fenced { MIN_COPIED.0 } else { MIN_COPIED.1 };
+        let copied = |t: &str| lines.contains(t) || t.len() >= least && log.contains(t);
+        // `-line`: a mark without its space, so only a whole log line counts.
+        let list = |c: char| c.is_whitespace() || c.is_ascii_digit() || "-*•.)".contains(c);
+        let bare = unmarked(line.trim_start_matches(list)).0;
+        // `Evidence: > line`
+        let labelled = line.split_once(": > ").map(|(_, t)| unmarked(t).0);
+        let taken = quoted || copied(text) || lines.contains(bare) || labelled.is_some_and(copied);
+        if text.is_empty() || !taken {
+            own.push(line);
+        }
+    }
+    own.join("\n").trim().to_string()
 }
 
 fn quotes_exist(answer: &str, log: &str) -> CheckResult {

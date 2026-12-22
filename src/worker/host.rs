@@ -20,6 +20,7 @@
 //! - **An upstream failure** is a generic 502 to the worker; the detail goes to the parent's
 //!   log only.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -30,7 +31,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::provider::Caps;
 
-use super::meter::Meter;
+use super::meter::{Counted, Meter, most_input, usage_of};
 use super::shape::{self, MAX_OUTPUT_TOKENS};
 
 use crate::channel::{
@@ -92,12 +93,18 @@ pub struct Host {
     lines: LineReader,
     /// Set once the worker was told to stop: from then on only its final record is accepted.
     stopping: bool,
+    /// Directories of this machine that no request may name.
+    hidden: Vec<String>,
+    /// The last request the provider counted, when the upstream has a cap.
+    last: Option<Counted>,
 }
 
 impl Host {
     pub fn new(up: Upstream) -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            // A redirect would send the prompt a second time, to a host nobody configured.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let meter = up.meter.clone();
         Ok(Self {
@@ -110,7 +117,21 @@ impl Host {
             capped: 0,
             lines: LineReader::default(),
             stopping: false,
+            hidden: Vec::new(),
+            last: None,
         })
+    }
+
+    /// Show the provider `.` in place of each of `dirs`: a path can hold a user's name.
+    pub fn hide(&mut self, dirs: &[&Path]) {
+        for dir in dirs {
+            let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            self.hidden.push(real.display().to_string());
+            self.hidden.push(dir.display().to_string());
+        }
+        // The longer first: `/private/var/x` holds `/var/x`.
+        self.hidden.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        self.hidden.dedup();
     }
 
     /// The worker was told to stop: any further request is a violation.
@@ -237,6 +258,7 @@ impl Host {
         }
         self.next_id += 1;
         self.forwarded += 1;
+        hide(&mut body, &self.hidden);
         Ok(body)
     }
 
@@ -255,17 +277,36 @@ impl Host {
             self.capped += 1;
             return Ok((402, "relay: cost cap reached".to_string()));
         }
+        let output = body.get("max_tokens").and_then(Value::as_u64);
+        let sent = self.meter.is_some().then(|| body.clone());
         // Biased: a line already waiting is a second line while this request is pending,
         // even when the answer is ready at the same moment.
-        let (status, text, whole) = tokio::select! {
+        let answer = tokio::select! {
             biased;
-            extra = lines.read(r, MAX_REQUEST_LINE) => return Err(self.while_pending(extra)),
-            () = until(deadline) => return Err(Ok(End::Silent)),
-            answer = self.forward(body) => answer,
+            extra = lines.read(r, MAX_REQUEST_LINE) => Err(Some(extra)),
+            () = until(deadline) => Err(None),
+            answer = self.forward(body) => Ok(answer),
+        };
+        let (status, text, whole) = match answer {
+            Ok(answer) => answer,
+            Err(ended) => {
+                // The provider may bill the request even though nobody waits for its answer.
+                if let (Some(m), Some(body)) = (self.meter.as_mut(), &sent) {
+                    let input = most_input(body, self.last.as_ref());
+                    m.abandon(input, output.unwrap_or(MAX_OUTPUT_TOKENS));
+                }
+                return Err(match ended {
+                    Some(extra) => self.while_pending(extra),
+                    None => Ok(End::Silent),
+                });
+            }
         };
         if let Some(m) = self.meter.as_mut() {
             m.account(status, &text, whole);
         }
+        self.last = sent
+            .zip(usage_of(&text))
+            .map(|(body, (input, _))| Counted::new(&body, input));
         Ok((status, text))
     }
 
@@ -329,6 +370,43 @@ fn metered(obj: &mut serde_json::Map<String, Value>, m: &Meter) {
             obj.insert(field.into(), Value::from(cut));
         }
     }
+}
+
+/// Replace every one of `paths` in every string of `v` by `.`.
+fn hide(v: &mut Value, paths: &[String]) {
+    match v {
+        Value::String(s) => {
+            for p in paths {
+                if s.contains(p.as_str()) {
+                    *s = without_path(s, p);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| hide(v, paths)),
+        Value::Object(o) => o.values_mut().for_each(|v| hide(v, paths)),
+        _ => {}
+    }
+}
+
+/// `s` with `.` for each `path`. Where the name goes on (`/srv/re` in `/srv/remote`) it is
+/// another place, shown without its parent: `<dir>/remote`.
+fn without_path(s: &str, path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or("");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find(path) {
+        let after = &rest[at + path.len()..];
+        let longer = after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'));
+        out.push_str(&rest[..at]);
+        if longer {
+            out.push_str("<dir>/");
+            out.push_str(name);
+        } else {
+            out.push('.');
+        }
+        rest = after;
+    }
+    out + rest
 }
 
 /// Resolves at `deadline`, never without one.

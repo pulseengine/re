@@ -363,7 +363,7 @@ fn endpoint(
 /// have no home directory at all), and its absence means defaults.
 /// `--config`, else a non-empty `$RE_CONFIG`, must name a file that loads; only the default
 /// location may be missing.
-pub(crate) fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
+pub fn load_config(explicit: Option<&Path>) -> Result<crate::config::Config> {
     let env = std::env::var_os("RE_CONFIG").map(PathBuf::from);
     load_config_from(
         chosen(explicit, env.as_deref()),
