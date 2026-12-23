@@ -1345,8 +1345,8 @@ artifacts:
       that grants write in that clone and a per-session temporary directory, read on the system
       and named toolchain paths, and connections to one local port. That port shall be a relay
       that passes on the list of models and text-only chat requests to the configured server on
-      this machine, refuses every other request, and never passes a broken-off answer as whole. It shall refuse to start when the server is not
-      on this machine, and when zwinger's check gives any answer other than the expected one.
+      this machine, refuses every other request, and never passes a broken-off answer as whole. It shall refuse to start when that server is
+      not on this machine, unless the config names a hosted model for it, and when zwinger's check gives any answer other than the expected one.
       The session shall get no token, MCP server or Copilot login from the user's config, and
       only a fixed list of environment variables. After a session, re shall start no program on
       its folder except through zwinger, without a terminal and with a time limit, and shall print commands that fetch one branch, named
@@ -1363,3 +1363,35 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-6
       timestamp: 2026-12-23T15:00:00Z
+
+  - id: REQ-CONF-009
+    type: requirement
+    title: re confined keeps a hosted model's key outside the session and its cost under a limit
+    status: draft
+    description: >
+      When the config names a hosted provider for confined sessions, the relay shall add the
+      provider's key to each chat request and set the model. re shall read the key only from a
+      file that no other user of the machine can read, and shall put it in no environment,
+      argument, log, error text or file; the profile shall deny that file, and zwinger's check
+      shall confirm it. The relay shall answer only requests that show the session's own
+      password, and shall send the key over https only, or within this machine. Before each
+      request it shall take the most the request can cost from the session's and the month's limit,
+      together with every session that runs at the same time, cut the
+      answer to what is left, and send nothing the rest does not pay for. It shall count what
+      the provider reports for a whole answer, and the most possible otherwise, also after a
+      crash; a request the provider did no work for costs nothing. When the window is closed re shall commit the work as at any other end. Before a session
+      re shall say where the project's text goes and shall start only after a yes. At the end it
+      shall say what the session and this month's sessions on this machine cost, and whether a
+      limit was reached.
+    fields:
+      priority: must
+      category: constraint
+    links:
+      - type: constraint-satisfies
+        target: SC-007
+      - type: satisfies
+        target: SSC-002
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T16:45:00Z

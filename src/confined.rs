@@ -3,7 +3,7 @@
 //! The whole of re runs in the sandbox, so every tool, shell command and language server the
 //! model starts is held to one profile: it writes in the session's clone and nowhere else,
 //! reads the system and the toolchains, and connects to one local port only: this part's relay
-//! to the model server ([`relay`]).
+//! to the model server ([`relay`]), or to a hosted model whose key stays out here ([`hosted`]).
 //!
 //! This part runs outside. It clones the user's repository into a new folder, writes the
 //! profile and a config for the session, asks zwinger what they allow, and starts the session
@@ -17,7 +17,8 @@
 //! (no token, no MCP server, no Copilot login) and the environment variables in [`KEEP_ENV`].
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +26,14 @@ use anyhow::{Context, Result, bail};
 use crate::config::Config;
 use crate::worker::profile;
 
+mod hosted;
 mod relay;
+mod terminal;
+
+pub use hosted::ConfinedConfig;
+use hosted::Hosted;
+use relay::Upstream;
+use terminal::{agreed, say};
 
 /// Toolchains, read only. Single files where a credential lies beside them. The user's git config
 /// is not here: it can hold a login.
@@ -124,6 +132,8 @@ struct Session {
     port: u16,
     home: PathBuf,
     cargo_config: bool,
+    /// The file of a hosted model's key: denied, and asked about.
+    key_file: Option<PathBuf>,
 }
 
 pub async fn run(args: ConfinedArgs, config: Option<PathBuf>, new: bool) -> Result<()> {
@@ -131,62 +141,153 @@ pub async fn run(args: ConfinedArgs, config: Option<PathBuf>, new: bool) -> Resu
     if !cfg.server.api_token.is_empty() {
         bail!("[server] api_token is set; a confined session gets no token, so remove it");
     }
-    let server = local_server(&cfg.server.url)?;
+    let home = profile::home().context("this user has no home directory")?;
+    let state = args.state_dir.clone();
+    let state = state.unwrap_or_else(|| home.join(".local/state/re/confined"));
+    let hosted = hosted::open(&cfg, &home, &state)?;
+    let local = match hosted {
+        Some(_) => String::new(),
+        None => local_server(&cfg.server.url)?,
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let s = prepare(&args, listener.local_addr()?.port())?;
+    let port = listener.local_addr()?.port();
+    let mut s = prepare(&args, home, &state, port)?;
+    let mut session = session_config(&cfg, port);
+    let up = match hosted {
+        Some(mut h) => {
+            h.work = s.work.clone();
+            s.key_file = Some(h.key_file.clone());
+            use_hosted(&mut session, &h);
+            Upstream::Hosted(Arc::new(h))
+        }
+        None => Upstream::Local(local),
+    };
     let profile = replace(&s.dir, "profile.yaml", &render(&s)?)?;
     let config = s.dir.join("config.toml");
-    Config::save(&config, &session_config(&cfg, s.port))?;
+    Config::save(&config, &session)?;
     verify(&s, &profile).await?;
     if args.check {
-        println!("{}", reach(&s, &server));
+        println!("{}", reach(&s, &up));
         return Ok(());
     }
-    if cfg.copilot.enabled {
-        println!("GitHub Copilot is off in a confined session; it uses {server}.");
-    }
-    if !s.cargo_config {
-        println!("{CARGO_CONFIG} may hold a login, so the session cannot read it or run cargo.");
+    if !ready(&s, &cfg, &up)? {
+        return Ok(());
     }
     clone(&s)?;
     // Before the session, so that it is there however the session ends.
     replace(&s.dir, "fetch.txt", &farewell(&s))?;
 
-    let relay = tokio::spawn(relay::serve(listener, server));
     let mut re = confined(&s, &profile);
     re.arg(&s.re_bin).arg("--config").arg(&config);
     if new {
         re.arg("--new");
     }
-    let ended = re.status().await.context("cannot start zwinger");
+    let relay = tokio::spawn(relay::serve(listener, up.clone()));
+    let ended = until_end(re).await;
     relay.abort();
-    let ended = ended?;
-    let saved = commit_rest(&s, &profile, COMMIT_LIMIT).await;
-    println!("{}", farewell(&s));
-    if let Err(e) = saved {
-        println!("What the agent had not committed is not in the fetch: {e:#}");
+    finish(&s, &profile, &up, ended?).await
+}
+
+/// Run the session to its end; `None` when the window was closed. The terminal is usable
+/// afterwards, whatever ended it.
+async fn until_end(mut re: tokio::process::Command) -> Result<Option<ExitStatus>> {
+    let (before, closed) = (terminal::Before::save(), closed()?);
+    let mut re = re.spawn().context("cannot start zwinger")?;
+    let ended = tokio::select! {
+        r = re.wait() => Some(r?),
+        () = closed => {
+            stop(&mut re).await;
+            None
+        }
+    };
+    if !ended.is_some_and(|e| e.success()) {
+        before.restore();
     }
-    match ended.code() {
-        Some(0) => Ok(()),
-        Some(75) => bail!("zwinger could not end every process of the session"),
-        _ => bail!("the session ended with {ended}"),
+    Ok(ended)
+}
+
+/// Resolves when the terminal's window is closed or re is told to end. From the call on, neither
+/// ends this process, so that it can commit the work.
+#[cfg(unix)]
+fn closed() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut end = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = hangup.recv() => {}
+            _ = end.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn closed() -> Result<impl Future<Output = ()>> {
+    Ok(std::future::pending())
+}
+
+/// Say what is different in this session; for a hosted model, ask first.
+fn ready(s: &Session, cfg: &Config, up: &Upstream) -> Result<bool> {
+    if let Upstream::Hosted(h) = up {
+        if !agreed(&h.question(&s.source)?)? {
+            println!("Nothing was started.");
+            return Ok(false);
+        }
+    }
+    if cfg.copilot.enabled {
+        println!("GitHub Copilot is off in a confined session.");
+    }
+    if !s.cargo_config {
+        println!("{CARGO_CONFIG} may hold a login, so the session cannot read it or run cargo.");
+    }
+    Ok(true)
+}
+
+/// Commit what is left, and say where the work is and what it cost.
+async fn finish(
+    s: &Session,
+    profile: &Path,
+    up: &Upstream,
+    ended: Option<ExitStatus>,
+) -> Result<()> {
+    let saved = commit_rest(s, profile, COMMIT_LIMIT).await;
+    let mut text = farewell(s);
+    if let Err(e) = saved {
+        text += &format!("What the agent had not committed is not in the fetch: {e:#}\n");
+    }
+    if let Upstream::Hosted(h) = up {
+        text += &format!("\n{}\n", h.bill());
+    }
+    say(&text);
+    // For a window that is gone.
+    replace(&s.dir, "fetch.txt", &text)?;
+    match ended.map(|e| (e.code(), e)) {
+        None | Some((Some(0), _)) => Ok(()),
+        Some((Some(75), _)) => bail!("zwinger could not end every process of the session"),
+        Some((_, e)) => bail!("the session ended with {e}"),
     }
 }
 
+/// The session knows a hosted model by its name and the relay's password only.
+fn use_hosted(c: &mut Config, h: &Hosted) {
+    c.model.name = h.model.clone();
+    c.agent.scout_model = String::new();
+    // Set for the local model, and it would replace the hosted one's context.
+    c.model.max_tokens = None;
+    c.server.api_token = h.password.clone();
+}
+
 /// Find everything the session is made of, and make its folder.
-fn prepare(args: &ConfinedArgs, port: u16) -> Result<Session> {
-    let home = profile::home().context("this user has no home directory")?;
+fn prepare(args: &ConfinedArgs, home: PathBuf, state: &Path, port: u16) -> Result<Session> {
     let source = top(&std::env::current_dir()?)?;
     let re_bin = std::env::current_exe()?.canonicalize()?;
     let zwinger = find_zwinger(args.zwinger.clone())?;
-    let state = args.state_dir.clone();
-    let state = state.unwrap_or_else(|| home.join(".local/state/re/confined"));
     let name = if args.check {
         "check".to_string()
     } else {
         session_name(&source)
     };
-    let (dir, work) = folders(&state, &name, args.check)?;
+    let (dir, work) = folders(state, &name, args.check)?;
     Ok(Session {
         source,
         dir,
@@ -197,6 +298,7 @@ fn prepare(args: &ConfinedArgs, port: u16) -> Result<Session> {
         port,
         cargo_config: plain(&in_home(&home, CARGO_CONFIG)),
         home,
+        key_file: None,
     })
 }
 
@@ -266,7 +368,7 @@ async fn stop(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         // SAFETY: plain syscall; the child is not reaped yet, so the pid is still its own.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        if tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
             .is_ok()
         {
@@ -277,12 +379,16 @@ async fn stop(child: &mut tokio::process::Child) {
 }
 
 /// What `--check` says, once zwinger has confirmed it.
-fn reach(s: &Session, server: &str) -> String {
+fn reach(s: &Session, up: &Upstream) -> String {
+    let ask = match up {
+        Upstream::Local(server) => format!("{server} for its models and for chat answers"),
+        Upstream::Hosted(h) => format!("{} for chat answers, for {} at most", h.label(), h.limit()),
+    };
     format!(
         "zwinger accepts the profile and refuses what re expects it to. A session here could:\n  \
          write   its own clone of {}, and a temporary folder\n  \
          read    the system, Homebrew, ~/.cargo and ~/.rustup without logins\n  \
-         ask     {server} for its models and for chat answers\n\
+         ask     {ask}\n\
          It could not read or write any other file, your own clone included.\n\
          Profile: {}",
         s.source.display(),
@@ -341,6 +447,12 @@ fn folders(state: &Path, name: &str, again: bool) -> Result<(PathBuf, PathBuf)> 
     }
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
     let work = work.canonicalize()?;
+    // The config in there holds the relay's password.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(state.join(name), std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok((state.join(name).canonicalize()?, work))
 }
 
@@ -434,6 +546,9 @@ fn render(s: &Session) -> Result<String> {
     };
     cargo.push(profile::quote_str(CARGO_CONFIG));
     deny.extend(list(DENY_FILES));
+    if let Some(key) = &s.key_file {
+        deny.push(profile::quote(key)?);
+    }
     Ok(format!(
         "name: re-confined\n\
          read_if_present: [{}]\n\
@@ -494,6 +609,9 @@ async fn verify(s: &Session, profile: &Path) -> Result<()> {
     for p in profile::DENY_READ.iter().chain(DENY_FILES) {
         let p = in_home(&s.home, p);
         refused.extend([ask("read", &p), ask("write", &p)]);
+    }
+    if let Some(key) = &s.key_file {
+        refused.extend([ask("read", key), ask("write", key)]);
     }
     let no = profile::check(&s.zwinger, profile, &refused).await?;
     no.refuses_all(refused.len())

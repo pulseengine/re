@@ -17,6 +17,7 @@ fn session(base: &Path) -> Session {
         port: 1234,
         home: base.join("home"),
         cargo_config: true,
+        key_file: None,
     }
 }
 
@@ -221,8 +222,10 @@ fn no_token_variable_is_inherited() {
 fn every_denied_path_is_in_the_profile() {
     let mut s = session(Path::new("/base"));
     s.cargo_config = false;
+    s.key_file = Some("/keys/one".into());
     let text = render(&s).unwrap();
     let deny = text.lines().find(|l| l.starts_with("deny_read:")).unwrap();
+    assert!(deny.contains("\"/keys/one\""), "{deny}");
     for p in profile::DENY_READ
         .iter()
         .chain(DENY_FILES)

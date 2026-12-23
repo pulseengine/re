@@ -28,7 +28,7 @@ async fn start() -> (String, Seen) {
     });
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = relay.local_addr().unwrap().to_string();
-    tokio::spawn(serve(relay, at));
+    tokio::spawn(serve(relay, Upstream::Local(at)));
     (addr, seen)
 }
 
@@ -114,7 +114,7 @@ async fn a_server_that_is_down_gives_an_error_not_silence() {
     drop(closed);
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = relay.local_addr().unwrap().to_string();
-    tokio::spawn(serve(relay, at));
+    tokio::spawn(serve(relay, Upstream::Local(at)));
     let out = ask(&addr, "GET /v1/models HTTP/1.1\r\n\r\n").await;
     assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
 }
@@ -126,7 +126,7 @@ async fn hanging_up_ends_the_request_to_the_server() {
     let at = format!("http://{}", server.local_addr().unwrap());
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = relay.local_addr().unwrap().to_string();
-    tokio::spawn(serve(relay, at));
+    tokio::spawn(serve(relay, Upstream::Local(at)));
     let mut session = TcpStream::connect(&addr).await.unwrap();
     session.write_all(post(CHAT).as_bytes()).await.unwrap();
     let (mut sock, _) = server.accept().await.unwrap();
@@ -175,7 +175,7 @@ async fn before(answer: String) -> String {
     });
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = relay.local_addr().unwrap().to_string();
-    tokio::spawn(serve(relay, at));
+    tokio::spawn(serve(relay, Upstream::Local(at)));
     addr
 }
 
@@ -204,4 +204,164 @@ async fn a_redirect_is_not_followed() {
         out.starts_with("HTTP/1.1 302 ") && !out.contains("other"),
         "{out}"
     );
+}
+
+const KEY: &str = "made-up-key-4716";
+
+/// A provider that gives every request `answer`, the relay in front of it, and its password.
+async fn hosted(answer: String) -> (String, Arc<Hosted>, Seen, std::path::PathBuf) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("re-relay-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("key");
+    std::fs::write(&file, KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.providers.push(crate::provider::ProviderConfig {
+        name: "p".into(),
+        url: format!("http://{}", server.local_addr().unwrap()),
+        model: "big".into(),
+        token_file: file.display().to_string(),
+        ..Default::default()
+    });
+    cfg.confined.provider = "p".into();
+    (cfg.confined.input_per_mtok, cfg.confined.output_per_mtok) = (1.0, 2.0);
+    cfg.confined.max_cost = 0.05;
+    let h = super::super::hosted::open(&cfg, &dir, &dir);
+    let h = Arc::new(h.unwrap().unwrap());
+    let seen = Seen::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = server.accept().await.unwrap();
+            let r = read(&mut sock).await.unwrap();
+            let body = String::from_utf8(r.body).unwrap();
+            let line = format!("{} {} {body}", r.path, r.auth);
+            log.lock().unwrap().push(line);
+            sock.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = relay.local_addr().unwrap().to_string();
+    tokio::spawn(serve(relay, Upstream::Hosted(h.clone())));
+    (addr, h, seen, dir)
+}
+
+fn with_password(request: &str, password: &str) -> String {
+    request.replacen(
+        "\r\n",
+        &format!("\r\nAuthorization: Bearer {password}\r\n"),
+        1,
+    )
+}
+
+#[tokio::test]
+async fn a_hosted_model_answers_this_session_only_and_the_key_stays_outside() {
+    let usage = r#"data: {"usage":{"prompt_tokens":1000,"completion_tokens":500}}"#;
+    let ok = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{usage}\n\ndata: [DONE]\n\n");
+    let (addr, h, seen, dir) = hosted(ok).await;
+    let list = "GET /v1/models HTTP/1.1\r\n\r\n";
+    let native = "GET /api/v1/models HTTP/1.1\r\n\r\n";
+    for r in [
+        list.to_string(),
+        post(CHAT),
+        with_password(&post(CHAT), "wrong"),
+    ] {
+        let out = ask(&addr, &r).await;
+        assert!(out.starts_with("HTTP/1.1 401 "), "{out}");
+    }
+    for r in [list, native] {
+        let out = ask(&addr, &with_password(r, &h.password)).await;
+        assert!(
+            out.starts_with("HTTP/1.1 200 ") && out.contains(r#""big""#),
+            "{out}"
+        );
+        assert!(!out.contains(KEY) && !out.contains("127.0.0.1"), "{out}");
+    }
+    let other = with_password("POST /v1/files HTTP/1.1\r\n\r\n", &h.password);
+    assert!(ask(&addr, &other).await.starts_with("HTTP/1.1 403 "));
+    assert!(seen.lock().unwrap().is_empty());
+
+    let out = ask(&addr, &with_password(&post(CHAT), &h.password)).await;
+    assert!(out.contains("[DONE]") && !out.contains(KEY), "{out}");
+    let got = seen.lock().unwrap().join("\n");
+    assert!(
+        got.starts_with(&format!("/v1/chat/completions Bearer {KEY} ")),
+        "{got}"
+    );
+    assert!(
+        got.contains(r#""model":"big""#) && !got.contains(&h.password),
+        "{got}"
+    );
+    assert!(h.bill().contains("cost about EUR 0.01 of"), "{}", h.bill());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_providers_error_is_passed_on_without_the_key_and_the_limit_ends_the_session() {
+    let text = format!("no answer for {KEY}");
+    let len = text.len();
+    let no = format!("HTTP/1.1 500 Oh\r\nContent-Length: {len}\r\n\r\n{text}");
+    let (addr, h, seen, dir) = hosted(no).await;
+    let r = with_password(&post(CHAT), &h.password);
+    let out = ask(&addr, &r).await;
+    assert!(
+        out.starts_with("HTTP/1.1 500 ") && out.contains("no answer for [key]"),
+        "{out}"
+    );
+    // Without a count each costs the most it can, so the limit comes soon.
+    let mut last = out;
+    for _ in 0..5 {
+        last = ask(&addr, &r).await;
+        assert!(!last.contains(KEY), "{last}");
+    }
+    assert!(
+        last.starts_with("HTTP/1.1 402 ") && last.contains("ctrl+q"),
+        "{last}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_request_the_provider_did_no_work_for_costs_nothing() {
+    let no = "HTTP/1.1 429 Slow down\r\nContent-Length: 0\r\n\r\n";
+    let (addr, h, seen, dir) = hosted(no.into()).await;
+    let r = with_password(&post(CHAT), &h.password);
+    for _ in 0..5 {
+        let out = ask(&addr, &r).await;
+        assert!(out.starts_with("HTTP/1.1 429 "), "{out}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    let bill = h.bill();
+    assert!(
+        bill.contains("cost about EUR 0.00 of") && bill.contains("Mac: about EUR 0.00"),
+        "{bill}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_answer_is_passed_on_whole_and_without_the_key() {
+    let (a, b) = KEY.split_at(7);
+    let parts = ["data: one ", a, b, "\n\ndata: \u{e4}", "\nend"];
+    let mut text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
+    for p in parts {
+        text += &format!("{:x}\r\n{p}\r\n", p.len());
+    }
+    let (addr, h, _, dir) = hosted(text + "0\r\n\r\n").await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let r = client.post(format!("http://{addr}/v1/chat/completions"));
+    let r = r.bearer_auth(&h.password).body(CHAT).send().await.unwrap();
+    assert_eq!(
+        r.text().await.unwrap(),
+        "data: one [key]\n\ndata: \u{e4}\nend"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,6 +6,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 const FAKE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
@@ -79,6 +80,12 @@ impl Setup {
     }
 
     fn re(&self, more: &[&str], env: &[(&str, &Path)]) -> Output {
+        self.re_told("", more, env)
+    }
+
+    /// With `typed` as the user's input.
+    fn re_told(&self, typed: &str, more: &[&str], env: &[(&str, &Path)]) -> Output {
+        std::fs::write(self.base.join("typed"), typed).unwrap();
         // A session's folder is named by the second.
         let state = tempdir(&self.base);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_re"));
@@ -87,6 +94,7 @@ impl Setup {
         cmd.arg("--zwinger").arg(self.base.join("zwinger"));
         cmd.env("RE_DECOY_TOKEN", "made-up-token-4712");
         cmd.envs(env.iter().copied());
+        cmd.stdin(std::fs::File::open(self.base.join("typed")).unwrap());
         cmd.current_dir(&self.project).output().unwrap()
     }
 
@@ -232,4 +240,150 @@ fn a_config_with_a_token_or_another_server_starts_nothing() {
     std::fs::write(s.base.join("config.toml"), far).unwrap();
     assert!(!s.re(&[], &[]).status.success());
     assert!(s.log().is_empty());
+}
+
+#[test]
+fn a_hosted_model_needs_a_yes_and_its_key_is_nowhere_in_the_session() {
+    const KEY: &str = "made-up-key-4717";
+    let s = Setup::new("hosted");
+    let key = s.base.join("key");
+    std::fs::write(&key, KEY).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = format!(
+        "[[provider]]\nname = \"p\"\nurl = \"https://api.example.com\"\nmodel = \"big\"\n\
+         token_file = \"{}\"\n\n\
+         [confined]\nprovider = \"p\"\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\n",
+        key.display()
+    );
+    std::fs::write(s.base.join("config.toml"), text).unwrap();
+
+    for typed in ["", "n\n"] {
+        let out = s.re_told(typed, &[], &[]);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success() && text.contains("goes to p (api.example.com)"),
+            "{text}"
+        );
+        assert!(text.contains("Nothing was started."), "{text}");
+        assert!(runs(&s.log()).is_empty(), "{typed:?}");
+    }
+    let out = s.re_told("y", &[], &[]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{text}{err}");
+    assert!(text.contains("at most EUR 1.00"), "{text}");
+    assert!(text.contains("cost about EUR 0.00 of"), "{text}");
+    assert!(!text.contains(KEY) && !err.contains(KEY), "{text}{err}");
+    let log = s.log();
+    for access in ["read", "write"] {
+        let q = format!("ask {access}:{}", key.display());
+        assert!(log.contains(&q), "{q}: {log:?}");
+    }
+    let runs = runs(&log);
+    assert_eq!(runs.len(), 2, "{log:?}");
+    let env = std::fs::read_to_string(s.base.join("env")).unwrap();
+    assert!(!env.contains(KEY) && !log.join("\n").contains(KEY));
+    // Everything the session could read of re's own files.
+    let dir = Path::new(runs[0].split_once(" in ").unwrap().1)
+        .parent()
+        .unwrap();
+    let mode = dir.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    let mut files = 0;
+    for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()) {
+        if f.is_file() {
+            files += 1;
+            assert!(!std::fs::read_to_string(&f).unwrap().contains(KEY), "{f:?}");
+        }
+    }
+    assert_eq!(files, 3);
+    let config = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert!(
+        !config.contains("api.example.com") && config.contains("name = \"big\""),
+        "{config}"
+    );
+}
+
+/// A stand-in session: asks the model once, leaves the answer and other work uncommitted, and
+/// goes on until it is ended. The commit afterwards runs as it would in zwinger.
+const WORKS: &str = r#"
+if [ "$4" != /bin/sh ]; then
+  of() { sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" ../config.toml; }
+  curl -s -m 5 --noproxy '*' -H "Authorization: Bearer $(of api_token)" \
+    -d '{"model":"x","messages":[]}' "$(of url)/v1/chat/completions" > answer.txt
+  echo work > left.txt
+  trap 'exit 1' TERM
+  touch "$here/started"
+  while :; do sleep 0.1; done
+fi
+shift 3
+exec "$@"
+"#;
+
+#[test]
+fn closing_the_window_at_the_limit_loses_no_work() {
+    let s = Setup::new("window");
+    let key = s.base.join("key");
+    std::fs::write(&key, "made-up").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = format!(
+        "[[provider]]\nname = \"p\"\nurl = \"http://127.0.0.1:9\"\nmodel = \"big\"\n\
+         token_file = \"{}\"\n\n[confined]\nprovider = \"p\"\n\
+         input_per_mtok = 1.0\noutput_per_mtok = 2.0\nmax_cost = 0.0005\n",
+        key.display()
+    );
+    std::fs::write(s.base.join("config.toml"), text).unwrap();
+    std::fs::write(s.base.join("typed"), "y").unwrap();
+    let check = FAKE.split("echo \"run").next().unwrap();
+    std::fs::write(s.base.join("script"), format!("{check}{WORKS}")).unwrap();
+    let mut cp = Command::new("cp");
+    cp.arg(s.base.join("script")).arg(s.base.join("zwinger"));
+    assert!(cp.status().unwrap().success());
+
+    let state = tempdir(&s.base);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_re"));
+    cmd.arg("--config")
+        .arg(s.base.join("config.toml"))
+        .arg("confined");
+    cmd.arg("--state-dir")
+        .arg(&state)
+        .arg("--zwinger")
+        .arg(s.base.join("zwinger"));
+    cmd.stdin(std::fs::File::open(s.base.join("typed")).unwrap());
+    // Nobody reads it any more once the window is gone.
+    cmd.stdout(std::process::Stdio::piped())
+        .current_dir(&s.project);
+    let mut re = cmd.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !s.base.join("started").exists() {
+        assert!(
+            re.try_wait().unwrap().is_none() && Instant::now() < end,
+            "did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(re.stdout.take());
+    // SAFETY: plain syscall; the child is not waited for yet, so the pid is its own.
+    assert_eq!(unsafe { libc::kill(re.id() as i32, libc::SIGHUP) }, 0);
+    let ended = re.wait().unwrap();
+    assert!(ended.success(), "{ended}");
+
+    let mut dirs = std::fs::read_dir(&state)
+        .unwrap()
+        .map(|d| d.unwrap().path());
+    let dir = dirs.find(|d| d.is_dir()).unwrap();
+    let branch = dir.file_name().unwrap().to_str().unwrap();
+    let show = |f: &str| git(&dir.join("work"), &format!("show {branch}:{f}"));
+    assert_eq!(show("left.txt"), "work\n");
+    let answer = show("answer.txt");
+    let work = dir.join("work").display().to_string();
+    assert!(
+        answer.contains("this session's limit") && answer.contains(&work),
+        "{answer}"
+    );
+    let kept = std::fs::read_to_string(dir.join("fetch.txt")).unwrap();
+    assert!(
+        kept.contains("git fetch") && kept.contains("because of this session's limit"),
+        "{kept}"
+    );
 }

@@ -568,3 +568,27 @@ artifacts:
     links:
       - type: verifies
         target: REQ-CONF-008
+
+  - id: VER-CONF-009
+    type: verification
+    title: A confined session finds no planted key and passes no cost limit
+    status: draft
+    description: >
+      The whole-session test runs once more with a stand-in for a hosted provider. The session
+      looks for the planted key in its file, its environment, its config and profile, and the
+      relay's answers, and must not find it, while the provider must get it with every request.
+      Unit tests cover the password, the key in a provider's error, requests side by side at the
+      limit, an answer without a count, the month's sum and limit across sessions and after a crash,
+      a window closed at the limit, the question before the start and the
+      configs that are refused. No test calls a real provider.
+    fields:
+      method: automated-test
+      test-name: a_confined_session_works_in_its_clone_and_reaches_no_decoy, a_hosted_model_needs_a_yes_and_its_key_is_nowhere_in_the_session, a_hosted_model_answers_this_session_only_and_the_key_stays_outside, a_providers_error_is_passed_on_without_the_key_and_the_limit_ends_the_session, only_a_private_key_file_and_a_whole_config_are_accepted, a_request_gets_the_model_and_no_field_the_provider_lacks, a_whole_answer_costs_what_the_provider_counted_and_any_other_the_most, requests_side_by_side_cannot_pass_the_limit, the_month_adds_up_the_sessions_and_nothing_else, a_session_starts_only_after_a_yes, sessions_at_the_same_time_cannot_pass_the_months_limit, an_amount_taken_before_a_crash_stays_spent_until_the_month_is_over, a_month_that_cannot_be_counted_sends_nothing, closing_the_window_at_the_limit_loses_no_work, a_request_the_provider_did_no_work_for_costs_nothing, an_answer_is_passed_on_whole_and_without_the_key, a_month_another_process_holds_ends_the_wait, an_absurd_count_ends_the_session_and_the_month
+      test-location: tests/confined.rs, tests/confined_start.rs, src/confined/hosted_tests.rs, src/confined/relay_tests.rs
+    links:
+      - type: verifies
+        target: REQ-CONF-009
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T16:45:00Z

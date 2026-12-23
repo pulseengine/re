@@ -78,7 +78,7 @@ enum Command {
         fetch: bool,
     },
     /// Start the text interface confined by zwinger: it works in a clone of this repository
-    /// and reaches only the model server on this machine (macOS)
+    /// and reaches only the model, on this machine or hosted (macOS)
     Confined(re::confined::ConfinedArgs),
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn

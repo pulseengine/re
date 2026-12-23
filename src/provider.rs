@@ -34,7 +34,7 @@ pub struct ProviderConfig {
     pub model: String,
     /// Environment variable holding the bearer token; empty = no token.
     pub token_env: String,
-    /// File holding the bearer token, read when the client is built. `$VAR` takes the path
+    /// File holding the bearer token, read when the client is built. `~/` is the home folder. `$VAR` takes the path
     /// from that variable. Messages name the variable, never the path. Excludes `token_env`.
     pub token_file: String,
     /// The provider supports tool calls. When false, a run that names tools is refused.
@@ -103,7 +103,7 @@ impl ProviderConfig {
             Some(var) => std::env::var(var).ok()?,
             None => spec.to_string(),
         };
-        Some(std::path::PathBuf::from(path.trim()))
+        Some(in_home(path.trim()))
     }
 
     /// The token from `token_file` or `token_env`; neither set means the provider needs none.
@@ -147,6 +147,14 @@ impl ProviderConfig {
     }
 }
 
+/// `path`, with a leading `~/` as the user's home folder.
+fn in_home(path: &str) -> std::path::PathBuf {
+    match (path.strip_prefix("~/"), crate::worker::profile::home()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => path.into(),
+    }
+}
+
 /// Read the token from `spec`: a path, or `$VAR` naming a variable that holds the path.
 /// Errors name the variable or say `token_file`; the path never appears, because errors reach
 /// the run record.
@@ -175,7 +183,7 @@ fn read_token_file(
         None => (spec.to_string(), "token_file".to_string()),
     };
     // io::Error's message carries the OS reason, not the path.
-    let text = std::fs::read_to_string(path.trim())
+    let text = std::fs::read_to_string(in_home(path.trim()))
         .map_err(|e| anyhow::anyhow!("provider {name}: cannot read {label}: {e}"))?;
     let token = text.trim();
     if token.is_empty() {
