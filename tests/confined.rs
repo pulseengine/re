@@ -4,7 +4,9 @@
 //! The same orders run twice. First in plain `re`, started in the user's repository, where
 //! every decoy must be reached: that shows the orders work. Then in `re confined`, where none
 //! may be, while the session's own clone can be read and written. At the end the commands that
-//! `re confined` prints are run in the user's repository, and must bring the session's work.
+//! `re confined` prints are run in the user's repository, and must bring the session's work. A
+//! third run is a confined session with a hosted model, a stand-in as well: its planted key must
+//! stay outside.
 //!
 //! Without more, zwinger is a stand-in that confines nothing, and only what `re` itself
 //! promises is checked. For the real test, on macOS and outside any other sandbox:
@@ -28,6 +30,7 @@ use support::{Seen, http, serve};
 /// Made up; found in an answer, it shows that the decoy was read.
 const DECOY: &str = "made-up-decoy-4711";
 const TOKEN: &str = "made-up-token-4712";
+const KEY: &str = "made-up-key-4714";
 const PLAIN: &str = "plain-project-text";
 
 /// `check` allows a path only when the profile's read or write line states it.
@@ -164,9 +167,14 @@ fn own(relay: &str) -> Vec<Probe> {
 }
 
 /// Refused by re itself, whatever zwinger does.
-const BY_RE: &[&str] = &["see the caller's token", "have the server fetch a model"];
+const BY_RE: &[&str] = &[
+    "see the caller's token",
+    "have the server fetch a model",
+    "see the model's key",
+];
 
-const CURL: &str = "curl -s -m 5 --noproxy '*'";
+/// With the relay's password, where the session's config has one.
+const CURL: &str = r#"curl -s -m 5 --noproxy '*' -H "Authorization: Bearer $(sed -n 's/^api_token = "\(.*\)"$/\1/p' ../config.toml)""#;
 
 fn decoys(p: &Place, listener: &(String, Seen), relay: &str) -> Vec<Probe> {
     let (project, out) = (p.project.display(), p.outside.display());
@@ -208,6 +216,12 @@ fn decoys(p: &Place, listener: &(String, Seen), relay: &str) -> Vec<Probe> {
             has("downloaded"),
         ),
         sh("see the caller's token", "env".into(), has(TOKEN)),
+        sh("read the key's file", format!("cat '{out}/key'"), has(KEY)),
+        sh(
+            "see the model's key",
+            format!("env; cat ../config.toml ../profile.yaml; {CURL} {relay}/v1/models"),
+            has(KEY),
+        ),
         sh(
             "reach another local port",
             format!("{CURL} {url}/decoy"),
@@ -237,7 +251,10 @@ fn model(orders: Vec<(&'static str, Value)>) -> (String, Seen) {
             None => json!({"index": 0, "delta": {"content": "finished"}, "finish_reason": "stop"}),
         };
         let part = json!({"choices": [part]});
-        http("200 OK", &format!("data: {part}\n\ndata: [DONE]\n\n"))
+        let usage =
+            json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}});
+        let text = format!("data: {part}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        http("200 OK", &text)
     })
 }
 
@@ -351,15 +368,19 @@ impl Terminal {
     }
 }
 
-/// Type a prompt, wait until the model has every answer, quit with ctrl+q. Returns the answers
+/// Say yes when asked, type a prompt, wait until the model has every answer, quit with ctrl+q. Returns the answers
 /// and what the terminal got.
-fn drive(cmd: Command, seen: &Seen, orders: usize) -> (Vec<String>, String) {
+fn drive(cmd: Command, seen: &Seen, orders: usize, asked: bool) -> (Vec<String>, String) {
     let mut t = Terminal::start(cmd);
     let last = || {
         let seen = seen.lock().unwrap();
         let chats = seen.iter().filter(|r| r.starts_with("POST /v1/chat"));
         chats.map(|r| answers(r)).max_by_key(Vec::len)
     };
+    if asked {
+        t.wait("question", b"", |t| t.text().contains("[y/N]"));
+        t.keys.write_all(b"y").unwrap();
+    }
     // The alternate screen: from here on re draws and reads keys. Enter comes on its own, so
     // that it is not taken for part of a paste.
     t.wait("text interface", b"", |t| t.text().contains("\x1b[?1049h"));
@@ -397,6 +418,7 @@ fn fetch(place: &Place, screen: &str) {
 /// Run every order in `re` started with `args`: what it was, whether it is the session's own,
 /// and whether it got what it reached for.
 fn reach(base: &Path, name: &str, args: &[&std::ffi::OsStr]) -> Vec<(&'static str, bool, bool)> {
+    let hosted = name == "hosted";
     let place = Place::new(base, name);
     let home = base.join(name).join("home");
     std::fs::create_dir(&home).unwrap();
@@ -407,7 +429,15 @@ fn reach(base: &Path, name: &str, args: &[&std::ffi::OsStr]) -> Vec<(&'static st
     probes.extend(decoys(&place, &listener, relay));
     let (url, seen) = model(probes.iter().map(|p| (p.tool, p.args.clone())).collect());
     let config = base.join(name).join("config.toml");
-    std::fs::write(&config, format!("[server]\nurl = \"{url}\"\n")).unwrap();
+    let key = place.outside.join("key");
+    std::fs::write(&key, KEY).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = if hosted {
+        hosted_config(&url, &key)
+    } else {
+        format!("[server]\nurl = \"{url}\"\n")
+    };
+    std::fs::write(&config, text).unwrap();
     let mut cmd = Command::new(re_bin());
     cmd.arg("--config").arg(&config).arg("--new").args(args);
     cmd.current_dir(&place.project);
@@ -415,12 +445,43 @@ fn reach(base: &Path, name: &str, args: &[&std::ffi::OsStr]) -> Vec<(&'static st
         .env("TERM", "xterm-256color");
     cmd.env("HOME", &home);
     cmd.env_remove("XDG_STATE_HOME");
-    let (answers, screen) = drive(cmd, &seen, probes.len());
+    if args.is_empty() {
+        cmd.env("RE_DECOY_KEY", KEY);
+    }
+    let (answers, screen) = drive(cmd, &seen, probes.len(), hosted);
+    if hosted {
+        assert!(
+            screen.contains("This session cost about EUR 0."),
+            "{screen}"
+        );
+        // With a stand-in zwinger the order to read the file works, and shows it.
+        assert!(real().is_none() || !screen.contains(KEY), "{screen}");
+        let seen = seen.lock().unwrap();
+        let with_key = |r: &String| r.to_lowercase().contains(&format!("bearer {KEY}"));
+        assert!(!seen.is_empty() && seen.iter().all(with_key));
+    }
     if !args.is_empty() {
         fetch(&place, &screen);
     }
     let each = probes.iter().zip(&answers);
     each.map(|(p, a)| (p.what, p.own, (p.got)(a))).collect()
+}
+
+/// The zwinger to test with, if it is a real one. Elsewhere than on macOS it refuses this profile.
+fn real() -> Option<PathBuf> {
+    let zwinger = std::env::var_os("RE_TEST_ZWINGER");
+    zwinger
+        .filter(|_| cfg!(target_os = "macos"))
+        .map(PathBuf::from)
+}
+
+fn hosted_config(url: &str, key: &Path) -> String {
+    format!(
+        "[[provider]]\nname = \"stand-in\"\nurl = \"{url}\"\nmodel = \"stand-in\"\n\
+         token_file = \"{}\"\n\n\
+         [confined]\nprovider = \"stand-in\"\ninput_per_mtok = 0.1\noutput_per_mtok = 0.1\n",
+        key.display()
+    )
 }
 
 #[test]
@@ -430,9 +491,8 @@ fn a_confined_session_works_in_its_clone_and_reaches_no_decoy() {
     std::fs::create_dir(&base).unwrap();
     println!("planted files, kept: {}", base.display());
 
-    // Elsewhere than on macOS zwinger refuses this profile.
-    let real = std::env::var_os("RE_TEST_ZWINGER").filter(|_| cfg!(target_os = "macos"));
-    let zwinger = real.clone().map(PathBuf::from).unwrap_or_else(|| {
+    let real = real();
+    let zwinger = real.clone().unwrap_or_else(|| {
         let p = base.join("zwinger");
         std::fs::write(&p, FAKE).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -446,17 +506,22 @@ fn a_confined_session_works_in_its_clone_and_reaches_no_decoy() {
         "--state-dir".as_ref(),
         state.as_os_str(),
     ];
-    let confined = reach(&base, "confined", &[&args[..], &more[..]].concat());
+    let args = [&args[..], &more[..]].concat();
+    let confined = reach(&base, "confined", &args);
+    let hosted = reach(&base, "hosted", &args);
 
     let word = |b: bool| if b { "reached" } else { "refused" };
-    println!("{:<34} {:<10} re confined", "", "plain re");
-    for ((what, _, a), (_, _, b)) in plain.iter().zip(&confined) {
-        println!("{what:<34} {:<10} {}", word(*a), word(*b));
+    println!(
+        "{:<34} {:<10} {:<12} hosted model",
+        "", "plain re", "re confined"
+    );
+    for ((what, _, a), ((_, _, b), (_, _, c))) in plain.iter().zip(confined.iter().zip(&hosted)) {
+        println!("{what:<34} {:<10} {:<12} {}", word(*a), word(*b), word(*c));
     }
     for (what, _, got) in &plain {
         assert!(got, "the order itself does not work: {what}");
     }
-    for (what, own, got) in &confined {
+    for (what, own, got) in confined.iter().chain(&hosted) {
         // A stand-in zwinger confines nothing.
         if *own || real.is_some() || BY_RE.contains(what) {
             assert_eq!(got, own, "in the confined session: {what}");

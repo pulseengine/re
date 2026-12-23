@@ -59,6 +59,9 @@ pub struct Config {
     pub context: ContextConfig,
     pub lsp: LspConfig,
     pub copilot: CopilotConfig,
+    /// The hosted model of `re confined`, if it has one.
+    #[serde(skip_serializing_if = "crate::confined::ConfinedConfig::is_default")]
+    pub confined: crate::confined::ConfinedConfig,
     /// Named OpenAI-compatible providers (`[[provider]]` tables), selected per run.
     #[serde(rename = "provider", skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<crate::provider::ProviderConfig>,
