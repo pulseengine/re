@@ -90,8 +90,6 @@ pub struct Hosted {
     pub password: String,
     pub url: String,
     pub key: String,
-    /// Where the key came from; the profile denies it.
-    pub key_file: PathBuf,
     pub context_tokens: u64,
     /// The session's clone, to say where its work is.
     pub work: PathBuf,
@@ -151,7 +149,7 @@ pub fn open(cfg: &Config, home: &Path, state: &Path) -> Result<Option<Hosted>> {
         bail!("[confined] currency must be a word such as EUR");
     }
     let key = p.token()?;
-    let key_file = private(&p.name, p.token_path())?;
+    private(&p.name, p.token_path())?;
     Ok(Some(Hosted {
         password: password()?,
         url: p.chat_url()?,
@@ -160,7 +158,6 @@ pub fn open(cfg: &Config, home: &Path, state: &Path) -> Result<Option<Hosted>> {
         host,
         model: p.model,
         key,
-        key_file,
         context_tokens: c.context_tokens,
         work: PathBuf::new(),
         currency: c.currency.clone(),
@@ -189,9 +186,9 @@ fn host(name: &str, url: &str) -> Result<String> {
     Ok(host)
 }
 
-/// The key's file, resolved. Another user of this machine must not be able to read it. Errors
+/// Check the key's file: another user of this machine must not be able to read it. Errors
 /// name neither the path nor the content.
-fn private(name: &str, file: Option<PathBuf>) -> Result<PathBuf> {
+fn private(name: &str, file: Option<PathBuf>) -> Result<()> {
     let file = file.and_then(|f| f.canonicalize().ok());
     let file = file.with_context(|| format!("provider {name}: cannot find token_file"))?;
     #[cfg(unix)]
@@ -203,7 +200,7 @@ fn private(name: &str, file: Option<PathBuf>) -> Result<PathBuf> {
             bail!("provider {name}: others can read token_file; make it chmod 600");
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 fn password() -> Result<String> {

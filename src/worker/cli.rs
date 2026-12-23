@@ -167,7 +167,7 @@ fn secrets(providers: &[crate::provider::ProviderConfig]) -> Vec<(PathBuf, Strin
     let mut out = Vec::new();
     for q in providers {
         if !q.token_file.trim().is_empty() && q.token_path().is_none() {
-            tracing::warn!(provider = %q.name, "worker: its token file is unknown here (variable not set), so no profile denies it");
+            tracing::warn!(provider = %q.name, "worker: its token file is unknown here (variable empty or not set), so no profile denies it");
         }
     }
     for (q, path) in providers.iter().filter_map(|q| Some((q, q.token_path()?))) {

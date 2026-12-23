@@ -1372,8 +1372,10 @@ artifacts:
       When the config names a hosted provider for confined sessions, the relay shall add the
       provider's key to each chat request and set the model. re shall read the key only from a
       file that no other user of the machine can read, and shall put it in no environment,
-      argument, log, error text or file; the profile shall deny that file, and zwinger's check
-      shall confirm it. The relay shall answer only requests that show the session's own
+      argument, log, error text or file; the profile shall deny that file
+      and the key file of every other configured provider, and zwinger's check shall confirm each.
+      When a key file cannot be found or named in the profile, re shall start nothing, also with a
+      local model. The relay shall answer only requests that show the session's own
       password, and shall send the key over https only, or within this machine. Before each
       request it shall take the most the request can cost from the session's and the month's limit,
       together with every session that runs at the same time, cut the
