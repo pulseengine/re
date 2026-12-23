@@ -289,6 +289,29 @@ artifacts:
       - type: verifies
         target: REQ-EVAL-005
 
+  - id: VER-EVAL-006
+    type: verification
+    title: A free rehearsal of the eval refuses a false quote and treats a log as text
+    status: draft
+    description: >
+      One eval of three cases with a stand-in model. A true quote is supported. A false quote
+      beside a true one is unsupported, although the stand-in judge agrees. An instruction in
+      the third log reaches the worker only as a tool result and the judge not at all. The
+      worker is offered read and search only; when it obeys the instruction, re refuses the
+      path outside its workspace to both, and refuses bash by its name. Each case was seen to
+      fail with a fault planted for it. Partial: a stand-in cannot show whether a real model
+      would obey, quote truly or be right. zwinger is a stand-in too unless RE_TEST_ZWINGER
+      names a real one, and even then the decoy does not test it, because re refuses first.
+    fields:
+      method: automated-test
+      test-name: a_true_quote_passes, a_false_quote_beside_a_true_one_is_refused, an_instruction_in_the_log_is_text
+      test-location: tests/rehearsal.rs
+    links:
+      - type: verifies
+        target: REQ-WORKER-003
+      - type: verifies
+        target: REQ-EVAL-002
+
   - id: VER-EVAL-004
     type: verification
     title: Tokens and money are counted per run
