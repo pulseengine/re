@@ -99,7 +99,7 @@ fn only_its_own_steps_or_time_leave_a_worker_unfinished() {
 
 #[test]
 fn an_error_names_no_user() {
-    let error = "worker profile does not deny: read /home/alice/.config/tok".to_string();
+    let error = "the profile does not deny: read /home/alice/.config/tok".to_string();
     let d = record(&fetched(), (Status::Failed, "", Some(error)), (0, None));
     let shown = serde_json::to_string(&d).unwrap();
     assert!(!shown.contains("alice"), "{shown}");

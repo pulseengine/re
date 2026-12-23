@@ -545,3 +545,26 @@ artifacts:
     links:
       - type: verifies
         target: REQ-SEAM-ZWINGER-CLI
+
+  - id: VER-CONF-008
+    type: verification
+    title: A confined session works in its clone and reaches no planted decoy
+    status: draft
+    description: >
+      A stand-in model orders the text interface, in a terminal, to work in its clone and to
+      reach for planted decoys: files outside by shell, by tool and through a link, the user's
+      repository, the caller's token, another local port, and a server request that is not chat.
+      In plain re every order must succeed, which shows the orders work. In re confined only the
+      session's own may. The commands printed at the end are run and must bring the work and
+      leave the user's branch and files as they were. Without RE_TEST_ZWINGER a stand-in
+      replaces zwinger, and the test shows only what re itself promises; the confinement is
+      shown by a run with a real zwinger on macOS, outside any other sandbox. With a stand-in
+      that answers each question of zwinger check wrongly in turn, no session starts. Unit tests
+      cover the profile, the session's config, the clone, the last commit and the relay.
+    fields:
+      method: automated-test
+      test-name: a_confined_session_works_in_its_clone_and_reaches_no_decoy, only_a_plain_address_of_a_server_on_this_machine_is_accepted, the_session_config_holds_no_secret_and_starts_no_program, the_profile_writes_in_the_clone_and_reaches_one_port, no_token_variable_is_inherited, the_clone_shares_nothing_with_the_users_repository, the_printed_commands_bring_the_work_and_change_nothing_else, a_session_gets_a_folder_no_other_had, every_denied_path_is_in_the_profile, a_cargo_config_that_may_hold_a_login_is_not_plain, the_last_commit_has_no_terminal_and_a_time_limit, a_replaced_folder_is_not_committed, the_clone_holds_the_current_branch_only, both_steps_run_in_zwinger_in_the_clone_and_get_no_token, one_wrong_answer_from_zwinger_stops_the_start, the_users_repository_stays_as_it_was_whatever_git_variables_say, a_config_with_a_token_or_another_server_starts_nothing, a_chat_request_with_more_than_text_in_it_is_refused, an_answer_that_breaks_off_does_not_look_whole, a_redirect_is_not_followed, every_other_request_is_refused_and_never_reaches_the_server, a_request_that_could_hide_a_second_one_is_refused, models_and_chat_pass_with_their_body_and_whole_answer, hanging_up_ends_the_request_to_the_server, a_server_that_is_down_gives_an_error_not_silence
+      test-location: tests/confined.rs, tests/confined_start.rs, src/confined_tests.rs, src/confined/relay_tests.rs
+    links:
+      - type: verifies
+        target: REQ-CONF-008

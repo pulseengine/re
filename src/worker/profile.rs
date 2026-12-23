@@ -34,7 +34,7 @@ const LINUX_READ: &[&str] = &[
 ];
 
 /// The same on macOS, where Seatbelt honours a deny inside a granted tree.
-const MACOS_READ: &[&str] = &[
+pub(crate) const MACOS_READ: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
@@ -50,7 +50,7 @@ fn system_read(linux: bool) -> &'static [&'static str] {
 
 /// Denied even where a broader read would cover them. They may be missing: a host need not have
 /// them, and they stay denied if someone creates them later.
-const DENY_READ: &[&str] = &["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains"];
+pub(crate) const DENY_READ: &[&str] = &["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains"];
 
 /// Those of [`DENY_READ`] that are missing in `home`, by their full path.
 fn missing_in(home: &Path) -> Vec<PathBuf> {
@@ -86,7 +86,7 @@ pub(super) fn is_missing(p: &Path) -> bool {
 
 /// This user's home as zwinger reads it for `~`: from the user database, not from `$HOME`.
 #[cfg(unix)]
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0; 1 << 16];
     // SAFETY: an all-zero passwd (null pointers and integers) is a valid value.
@@ -111,7 +111,7 @@ fn home() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
@@ -173,20 +173,20 @@ pub fn render(spec: &ProfileSpec) -> Result<String> {
     ))
 }
 
-fn quote_str(s: &str) -> String {
+pub(crate) fn quote_str(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
 }
 
 /// `p` as a JSON string: absolute, UTF-8, no control characters.
-fn quote(p: &Path) -> Result<String> {
+pub(crate) fn quote(p: &Path) -> Result<String> {
     let Some(s) = p.to_str() else {
-        bail!("worker profile: path is not UTF-8: {}", p.display());
+        bail!("profile: path is not UTF-8: {}", p.display());
     };
     if !p.is_absolute() {
-        bail!("worker profile: path is not absolute: {s}");
+        bail!("profile: path is not absolute: {s}");
     }
     if s.chars().any(char::is_control) {
-        bail!("worker profile: path has a control character: {s:?}");
+        bail!("profile: path has a control character: {s:?}");
     }
     Ok(quote_str(s))
 }
@@ -199,7 +199,7 @@ pub fn write(dir: &Path, text: &str) -> Result<PathBuf> {
         .write(true)
         .create_new(true)
         .open(&path)
-        .with_context(|| format!("worker profile: create {}", path.display()))?;
+        .with_context(|| format!("profile: create {}", path.display()))?;
     f.write_all(text.as_bytes())?;
     Ok(path)
 }
@@ -235,7 +235,7 @@ impl Check {
         }
         if self.result == "refused" {
             bail!(
-                "zwinger refuses the worker profile: {}",
+                "zwinger refuses the profile: {}",
                 self.refusal.as_deref().unwrap_or("no reason given")
             );
         }
@@ -246,7 +246,7 @@ impl Check {
             .map(|r| format!("{} {}", r.access, r.path))
             .collect();
         if !allowed.is_empty() {
-            bail!("worker profile does not deny: {}", allowed.join("; "));
+            bail!("the profile does not deny: {}", allowed.join("; "));
         }
         if self.requires.len() != asked {
             bail!(
@@ -265,7 +265,7 @@ impl Check {
         match self.result.as_str() {
             "ok" if self.requires.iter().all(|r| r.allowed) => Ok(()),
             "refused" => bail!(
-                "zwinger refuses the worker profile: {}",
+                "zwinger refuses the profile: {}",
                 self.refusal.as_deref().unwrap_or("no reason given")
             ),
             _ => {
@@ -275,7 +275,7 @@ impl Check {
                     .filter(|r| !r.allowed)
                     .map(|r| format!("{} {}: {}", r.access, r.path, r.reason))
                     .collect();
-                bail!("worker profile does not grant: {}", unmet.join("; "))
+                bail!("the profile does not grant: {}", unmet.join("; "))
             }
         }
     }

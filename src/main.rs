@@ -77,6 +77,9 @@ enum Command {
         #[arg(long, conflicts_with = "approved")]
         fetch: bool,
     },
+    /// Start the text interface confined by zwinger: it works in a clone of this repository
+    /// and reaches only the model server on this machine (macOS)
+    Confined(re::confined::ConfinedArgs),
     /// Serve re agents to an MCP client over stdio (JSON-RPC lines): list_agents,
     /// send_message, receive, cancel. Each message runs as one `re exec` turn
     McpServe(re::mcp_serve::McpServeArgs),
@@ -113,7 +116,11 @@ async fn main() {
     let headless = matches!(
         cli.command,
         Some(
-            Command::Exec(_) | Command::Worker { .. } | Command::Eval { .. } | Command::McpServe(_)
+            Command::Exec(_)
+                | Command::Worker { .. }
+                | Command::Eval { .. }
+                | Command::McpServe(_)
+                | Command::Confined(_)
         )
     );
     if headless {
@@ -155,6 +162,7 @@ async fn run(cli: Cli) -> Result<()> {
             std::process::exit(code);
         }
         Some(Command::McpServe(args)) => re::mcp_serve::run(args, cli.config).await,
+        Some(Command::Confined(args)) => re::confined::run(args, cli.config, new_session).await,
         Some(Command::Sessions { rm }) => sessions_cli(rm),
         Some(Command::Auth { cmd }) => auth_cli(cmd).await,
         Some(Command::Init { upgrade }) => {
@@ -475,8 +483,9 @@ fn init_logging(headless: bool) {
         }
         return;
     }
+    // macOS has no state directory; the log must not land in the project.
     let log_dir = dirs::state_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(std::env::temp_dir)
         .join("re");
     let _ = std::fs::create_dir_all(&log_dir);
     let file = log_dir.join("re.log");
