@@ -37,6 +37,12 @@ On startup `re` asks the server for its model list and pins the **loaded**
 model automatically (`[model].name = ""`). The same resolution runs before every
 turn, so loading a different model in LM Studio is picked up live.
 
+## Confined (macOS)
+
+`re confined` starts the text interface inside zwinger, in a clone of the current project. It can
+change that clone and nothing else, and reaches only the model server on this Mac. At the end it
+prints the commands that fetch the work into your own clone. See [docs/confined.md](docs/confined.md).
+
 ## Sessions
 
 Conversations are saved per working directory after every completed turn, under

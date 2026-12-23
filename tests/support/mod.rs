@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 /// `check` grants every `--require` except one on a path the profile lists under deny_read.
+#[allow(dead_code)] // not every test uses it
 pub const FAKE_ZWINGER: &str = r#"#!/bin/sh
 if [ "$1" = check ]; then
   prof=$2; shift 4
@@ -32,6 +33,8 @@ pub fn serve(answer: impl Fn(&str, &str) -> String + Send + 'static) -> (String,
     std::thread::spawn(move || {
         for sock in listener.incoming() {
             let mut sock = sock.unwrap();
+            let slow = std::time::Duration::from_secs(10);
+            sock.set_read_timeout(Some(slow)).unwrap();
             let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
             loop {
                 let n = sock.read(&mut chunk).unwrap_or(0);

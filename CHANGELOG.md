@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`re confined`** (macOS): the text interface inside zwinger, in a clone of the current
+  project. It writes only there and reaches only the local model server, for chat and the list of
+  models. At the end it prints the commands that fetch the work. `--check` says what a session
+  could reach. See `docs/confined.md`.
 - **Parallel subagents (`task` tool)**: the model can fan independent work out to run
   concurrently instead of serially. `scout` subagents are read-only (`search`/`read`/
   `web_fetch`) and can use a cheaper model (`[agent].scout_model`); `worker` subagents get

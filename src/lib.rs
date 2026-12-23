@@ -5,6 +5,7 @@ pub mod agent;
 pub mod agents;
 pub mod channel;
 pub mod config;
+pub mod confined;
 pub mod copilot;
 pub mod diff;
 pub mod eval;
