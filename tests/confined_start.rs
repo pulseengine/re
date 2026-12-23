@@ -387,3 +387,46 @@ fn closing_the_window_at_the_limit_loses_no_work() {
         "{kept}"
     );
 }
+
+/// Also with a local model, and behind a link.
+#[test]
+fn the_key_file_of_every_provider_is_denied_and_asked_about() {
+    let s = Setup::new("keys");
+    let (key, link) = (s.base.join("other-key"), s.base.join("link"));
+    std::fs::write(&key, "made-up").unwrap();
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    let config = |file: &str| {
+        let text = format!(
+            "[[provider]]\nname = \"unused\"\nurl = \"https://api.example.com\"\n\
+             token_file = \"{file}\"\n"
+        );
+        std::fs::write(s.base.join("config.toml"), text).unwrap();
+    };
+    config(&link.display().to_string());
+    let out = s.re(&["--check"], &[]);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{err}");
+    let log = s.log();
+    for file in [&link, &key.canonicalize().unwrap()] {
+        for access in ["read", "write"] {
+            let q = format!("ask {access}:{}", file.display());
+            assert!(log.contains(&q), "{q}: {log:?}");
+        }
+    }
+    let gone = s.base.join("gone").display().to_string();
+    let odd = s.base.join("o\u{7}d");
+    std::fs::write(&odd, "made-up").unwrap();
+    let odd = odd.display().to_string().replace('\u{7}', "\\u0007");
+    for file in ["$RE_TEST_NO_SUCH_VARIABLE", "$RE_TEST_BLANK", &gone, &odd] {
+        config(file);
+        let out = s.re(&[], &[("RE_TEST_BLANK", Path::new(" "))]);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            !out.status.success() && err.contains("provider unused"),
+            "{err}"
+        );
+        let base = s.base.display().to_string();
+        assert!(!err.contains(&base), "{err}");
+    }
+    assert!(runs(&s.log()).is_empty());
+}

@@ -105,6 +105,9 @@ Each session leaves its folder in `~/.local/state/re/confined`. `re` never delet
 
 - `re` gives the session no token from your shell's environment or its own config file. Start it
   from a terminal in which no secret is set.
+- The session can read no `token_file` in your config, whichever provider it belongs to. If one is
+  missing, its variable is empty or not set, or its path has `..`, a control character or one of
+  `* ? [ {`, `re` names the provider and does not start, even if you use a local model.
 - A secret in your branch's history is in the copy too, and the model sees what it reads.
 - If `~/.cargo/config.toml` names a login, a proxy, a variable or any web address, the session
   cannot read it, and cargo does not run there. `re` says so at the start.

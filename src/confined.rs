@@ -132,8 +132,8 @@ struct Session {
     port: u16,
     home: PathBuf,
     cargo_config: bool,
-    /// The file of a hosted model's key: denied, and asked about.
-    key_file: Option<PathBuf>,
+    /// Every configured provider's key file: denied, and asked about.
+    key_files: Vec<PathBuf>,
 }
 
 pub async fn run(args: ConfinedArgs, config: Option<PathBuf>, new: bool) -> Result<()> {
@@ -149,14 +149,15 @@ pub async fn run(args: ConfinedArgs, config: Option<PathBuf>, new: bool) -> Resu
         Some(_) => String::new(),
         None => local_server(&cfg.server.url)?,
     };
+    let keys = key_files(&cfg)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let mut s = prepare(&args, home, &state, port)?;
+    s.key_files = keys;
     let mut session = session_config(&cfg, port);
     let up = match hosted {
         Some(mut h) => {
             h.work = s.work.clone();
-            s.key_file = Some(h.key_file.clone());
             use_hosted(&mut session, &h);
             Upstream::Hosted(Arc::new(h))
         }
@@ -298,8 +299,29 @@ fn prepare(args: &ConfinedArgs, home: PathBuf, state: &Path, port: u16) -> Resul
         port,
         cargo_config: plain(&in_home(&home, CARGO_CONFIG)),
         home,
-        key_file: None,
+        key_files: Vec::new(),
     })
+}
+
+/// The key files of all providers, also of those this session does not use. The key of one
+/// that cannot be found could lie where the session reads, so that is an error.
+fn key_files(cfg: &Config) -> Result<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for p in &cfg.providers {
+        if !p.token_file.trim().is_empty() && p.token_path().is_none() {
+            bail!("provider {}: cannot find token_file", p.name);
+        }
+        let files = crate::worker::cli::denied(std::slice::from_ref(p), &[])?;
+        // The reason would show the path.
+        if files.iter().any(|f| profile::quote(f).is_err()) {
+            bail!(
+                "provider {}: the path of token_file has a character no profile can name",
+                p.name
+            );
+        }
+        all.extend(files);
+    }
+    Ok(all)
 }
 
 fn in_home(home: &Path, p: &str) -> PathBuf {
@@ -546,7 +568,7 @@ fn render(s: &Session) -> Result<String> {
     };
     cargo.push(profile::quote_str(CARGO_CONFIG));
     deny.extend(list(DENY_FILES));
-    if let Some(key) = &s.key_file {
+    for key in &s.key_files {
         deny.push(profile::quote(key)?);
     }
     Ok(format!(
@@ -610,7 +632,7 @@ async fn verify(s: &Session, profile: &Path) -> Result<()> {
         let p = in_home(&s.home, p);
         refused.extend([ask("read", &p), ask("write", &p)]);
     }
-    if let Some(key) = &s.key_file {
+    for key in &s.key_files {
         refused.extend([ask("read", key), ask("write", key)]);
     }
     let no = profile::check(&s.zwinger, profile, &refused).await?;
