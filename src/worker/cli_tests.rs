@@ -233,23 +233,99 @@ fn a_cost_cap_without_a_known_price_or_usage_is_refused() {
     assert!(format!("{e:#}").contains("reports no usage"), "{e:#}");
 }
 
-/// The task's deny list joins the token files: every absolute path, including one that does
-/// not exist (yet, or for the parent); a relative one is refused.
+/// The task's deny list joins the token files. An entry that names no single existing path is
+/// refused by name.
 #[test]
-fn the_task_deny_list_is_absolute_and_keeps_missing_paths() {
+fn a_deny_entry_names_one_existing_path() {
     let d = dir("denylist");
     std::fs::write(d.join("prompt.md"), "x").unwrap();
     std::fs::create_dir_all(d.join("lock")).unwrap();
-    let deny = format!(
-        "deny: [{}, {}]\n",
-        d.join("lock").display(),
-        d.join("absent").display()
-    );
-    let task = task_at(&d, &format!("{TASK}{deny}")).unwrap();
-    let s = spec(task, &d, &config(), PathBuf::new()).unwrap();
-    assert_eq!(s.secrets, vec![d.join("absent"), d.join("lock")]);
+    std::fs::create_dir_all(d.join("odd[1]")).unwrap();
+    let with = |entry: &str| {
+        let task = task_at(&d, &format!("{TASK}deny: ['{entry}']\n")).unwrap();
+        spec(task, &d, &config(), PathBuf::new())
+    };
+    let at = |name: &str| d.join(name).display().to_string();
+    assert_eq!(with(&at("lock")).unwrap().secrets, vec![d.join("lock")]);
     // `src` exists relative to the test's working directory, so only the check refuses it.
-    let task = task_at(&d, &format!("{TASK}deny: [src]\n")).unwrap();
-    let e = spec(task, &d, &config(), PathBuf::new()).err().unwrap();
-    assert!(e.to_string().contains("not an absolute path"), "{e}");
+    for (entry, why) in [
+        ("src".to_string(), "is not an absolute path"),
+        (at("lokc"), "does not exist"),
+        (at("prompt.md/x"), "does not exist"),
+        (at("lo*"), "is a pattern"),
+        (at("loc?"), "is a pattern"),
+        (at("{lock}"), "is a pattern"),
+        (at("odd[1]"), "is a pattern"),
+        (at("lock/../lock"), "has a `..`"),
+    ] {
+        let e = with(&entry).err().unwrap().to_string();
+        assert!(e.contains(&entry) && e.contains(why), "{e}");
+    }
+}
+
+/// Every provider's token file has to exist, the task's own and any other.
+#[test]
+fn a_bad_token_file_is_refused_by_its_provider_not_its_path() {
+    let d = dir("other-token");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    let long = "made-up-token".repeat(40);
+    let cases = [
+        ("made-up-token", "does not exist"),
+        ("made-up-token*", "is a pattern"),
+        ("../made-up-token", "has a `..`"),
+        (long.as_str(), "does not exist"),
+        ("made-up\0token", "does not exist"),
+    ];
+    for (its_own, (file, why)) in [true, false]
+        .into_iter()
+        .flat_map(|o| cases.map(|c| (o, c)))
+    {
+        let mut cfg = config();
+        let mut bad = cfg.providers[0].clone();
+        bad.token_file = file.into();
+        if its_own {
+            cfg.providers[0] = bad;
+        } else {
+            bad.name = "other".into();
+            cfg.providers.push(bad);
+        }
+        let task = task_at(&d, TASK).unwrap();
+        let e = spec(task, &d, &cfg, PathBuf::new()).err().unwrap();
+        let name = if its_own {
+            &cfg.providers[0].name
+        } else {
+            "other"
+        };
+        let e = format!("{e:#}");
+        assert!(
+            e.contains(&format!("provider {name}: token_file {why}")),
+            "{e}"
+        );
+        assert!(!e.contains("made-up"), "{e}");
+    }
+}
+
+/// "Not allowed to look" is not "missing": such an entry stays in the list.
+#[cfg(unix)]
+#[test]
+fn a_denied_path_this_user_cannot_look_at_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unseen");
+    std::fs::write(d.join("prompt.md"), "x").unwrap();
+    let shut = d.join("shut");
+    let mode = |m| std::fs::set_permissions(&shut, PermissionsExt::from_mode(m)).unwrap();
+    std::fs::create_dir_all(&shut).unwrap();
+    mode(0o000);
+    let entry = shut.join("key");
+    let unseen = entry
+        .metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    let deny = format!("{TASK}deny: ['{}']\n", entry.display());
+    let s = spec(task_at(&d, &deny).unwrap(), &d, &config(), PathBuf::new());
+    mode(0o700);
+    // Root may look everywhere: there the entry is just missing.
+    match s {
+        Ok(s) => assert!(unseen && s.secrets == vec![entry]),
+        Err(e) => assert!(!unseen, "{e}"),
+    }
 }

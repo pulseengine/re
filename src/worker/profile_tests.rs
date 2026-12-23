@@ -258,3 +258,35 @@ fn refuses_all_needs_every_probe_refused_and_answered() {
     other.schema = "zwinger-check/2".into();
     assert!(other.refuses_all(1).is_err());
 }
+
+/// A host need not have the fixed paths: the missing ones are named in full, and all of them
+/// stay denied.
+#[test]
+fn missing_fixed_paths_are_named_and_stay_denied() {
+    let home = std::env::temp_dir().join(format!("re-fixed-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".aws")).unwrap();
+    let missing = [".ssh", ".gnupg", "Library/Keychains"].map(|p| home.join(p));
+    assert_eq!(missing_in(&home), missing);
+    std::fs::remove_dir_all(&home).unwrap();
+    let text = render(&spec(Path::new("/w/wt"), Path::new("/w/.git"))).unwrap();
+    for fixed in DENY_READ {
+        assert!(text.contains(&format!("\"{fixed}\"")), "{text}");
+    }
+    #[cfg(unix)]
+    assert!(home_is_absolute());
+}
+
+#[cfg(unix)]
+fn home_is_absolute() -> bool {
+    super::home().is_none_or(|h| h.is_absolute())
+}
+
+#[test]
+fn a_pattern_is_no_deny_entry() {
+    let mut s = spec(Path::new("/w/wt"), Path::new("/w/.git"));
+    s.deny = vec!["/srv/keys/*".into()];
+    let e = render(&s).unwrap_err().to_string();
+    assert!(e.contains("/srv/keys/* is a pattern"), "{e}");
+    let e = render(&spec(Path::new("/w/wt"), Path::new("/w/{a}/.git"))).unwrap_err();
+    assert!(e.to_string().contains("is a pattern"), "{e}");
+}

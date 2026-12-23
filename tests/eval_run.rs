@@ -310,7 +310,9 @@ async fn a_saved_file_for_another_case_stops_the_run_before_any_model() {
 #[tokio::test]
 async fn the_plans_deny_list_reaches_the_workers_profile() {
     let (url, _) = models("agree");
-    let (w, _) = world_with("deny", &url, "deny: [/srv/re-test-secrets]\n");
+    let secrets = std::env::temp_dir().join(format!("re-eval-secrets-{}", std::process::id()));
+    std::fs::create_dir_all(&secrets).unwrap();
+    let (w, _) = world_with("deny", &url, &format!("deny: ['{}']\n", secrets.display()));
     let report = w.ready.run(re_bin()).await.unwrap();
     assert_eq!(report.stopped, None);
     let profiles = profiles(&w.base.join("work"));
@@ -318,8 +320,12 @@ async fn the_plans_deny_list_reaches_the_workers_profile() {
     for p in profiles {
         let text = std::fs::read_to_string(p).unwrap();
         let deny = text.lines().find(|l| l.starts_with("deny_read:")).unwrap();
-        assert!(deny.contains("\"/srv/re-test-secrets\""), "{deny}");
+        assert!(
+            deny.contains(&format!("\"{}\"", secrets.display())),
+            "{deny}"
+        );
     }
+    std::fs::remove_dir(&secrets).unwrap();
 }
 
 fn profiles(dir: &Path) -> Vec<PathBuf> {
@@ -465,20 +471,28 @@ fn a_plan_whose_worker_could_not_start_is_refused_before_the_run() {
         change(&mut config);
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{}{CAPPED}1\n", text.replace(from, to))).unwrap();
-        load(&path, config, None).is_err()
+        let e = load(&path, config, None).err();
+        e.map(|e| format!("{e:#}"))
     };
     let same = "cases:";
-    assert!(!refused(same, same, |_| {}));
-    assert!(refused(same, same, |c| c.providers[0].token_file =
-        "/no/such/token".into()));
-    assert!(refused(same, same, |c| c.providers[0].tools = false));
-    assert!(refused(same, same, |c| c.providers[0].stream_usage = false));
-    assert!(refused("max_requests: 10", "max_requests: 1", |_| {}));
-    assert!(refused(
-        "max_requests",
-        "deny: [secrets]\nmax_requests",
-        |_| {}
-    ));
-    assert!(refused("/zwinger\"", "/no-zwinger\"", |_| {}));
+    assert_eq!(refused(same, same, |_| {}), None);
+    let e = refused(same, same, |c| {
+        c.providers[0].token_file = "/no/such/token".into()
+    });
+    let e = e.unwrap();
+    assert!(
+        e.contains("token_file does not exist") && !e.contains("/no/such"),
+        "{e}"
+    );
+    assert!(refused(same, same, |c| c.providers[0].tools = false).is_some());
+    assert!(refused(same, same, |c| c.providers[0].stream_usage = false).is_some());
+    assert!(refused("max_requests: 10", "max_requests: 1", |_| {}).is_some());
+    assert!(refused("max_requests", "deny: [secrets]\nmax_requests", |_| {}).is_some());
+    for entry in ["/no/such/dir", "/usr/*"] {
+        let deny = format!("deny: ['{entry}']\nmax_requests");
+        let e = refused("max_requests", &deny, |_| {}).unwrap();
+        assert!(e.contains(entry), "{e}");
+    }
+    assert!(refused("/zwinger\"", "/no-zwinger\"", |_| {}).is_some());
     let _ = std::fs::remove_dir_all(&base);
 }
