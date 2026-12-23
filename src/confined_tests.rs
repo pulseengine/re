@@ -300,7 +300,7 @@ async fn the_last_commit_has_no_terminal_and_a_time_limit() {
     let limit = Duration::from_secs(30);
     let (s, profile) = with_zwinger(
         &base,
-        "[ ! -t 0 ] && [ ! -t 1 ] && ! : 2>/dev/null </dev/tty",
+        "[ ! -t 0 ] && [ ! -t 1 ] && ! ( : </dev/tty ) 2>/dev/null",
     );
     commit_rest(&s, &profile, limit).await.unwrap();
     let (s, profile) = with_zwinger(&base, "exit 3");

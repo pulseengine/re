@@ -259,8 +259,10 @@ fn pty() -> (OwnedFd, OwnedFd) {
         ws_ypixel: 0,
     };
     let none = std::ptr::null_mut();
+    // macOS declares it as changeable, Linux does not.
+    let size = std::ptr::from_mut(&mut size);
     // SAFETY: the pointers are valid for the call; a null name and termios are allowed.
-    let r = unsafe { libc::openpty(&mut main, &mut side, none, none.cast(), &mut size) };
+    let r = unsafe { libc::openpty(&mut main, &mut side, none, none.cast(), size) };
     assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
     // SAFETY: openpty succeeded, so both are open and owned by nobody else.
     unsafe { (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side)) }
