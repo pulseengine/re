@@ -90,9 +90,12 @@ fn a_lookalike_of_a_public_host_goes() {
 
 #[test]
 fn scrubbing_twice_changes_nothing_more() {
-    let log = format!("https://me:pw@{PRIVATE_HOST}/ 2001:db8::1 {USERS}/alice/re");
-    let (once, _) = scrub(&log);
-    assert_eq!(one(&once), once);
+    let url = format!("https://me:pw@{PRIVATE_HOST}/ 2001:db8::1 {USERS}/alice/re");
+    let flag = format!("--token --{} x y", "deadbeef".repeat(4));
+    for log in [url, flag] {
+        let (once, _) = scrub(&log);
+        assert_eq!(one(&once), once);
+    }
 }
 
 #[test]
@@ -131,8 +134,6 @@ fn a_named_secret_goes_whatever_it_looks_like() {
     }
     let path = "test signature::keyless::pinning::rejects_a_bad_leaf ... FAILED";
     assert_eq!(one(path), path);
-    let diagnostic = "error: unexpected token: `}` in a list";
-    assert_eq!(one(diagnostic), diagnostic);
 }
 
 #[test]
@@ -245,7 +246,6 @@ fn a_secret_after_a_flag_an_arrow_or_a_wrapper_goes() {
         "cargo publish --token --dry-run",
         "docker login --password-stdin\nDocker login for 'ghcr.io' failed",
         "west sdk install --personal-access-token \"${GITHUB_TOKEN}\"; do",
-        "if token == expected {",
         "a bearer authentication-scheme-name",
     ] {
         assert_eq!(one(text), text);
@@ -293,8 +293,6 @@ fn quoted_bearers_and_odd_flag_values_go() {
 #[test]
 fn code_words_and_base64_digests_stay() {
     for text in [
-        "Token => TokenKind::Ident,",
-        "match token => {",
         "error: --token requires a value",
         "self.items.at(3)",
         "got: sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
@@ -344,4 +342,216 @@ fn a_long_word_of_colons_is_quick() {
     let start = std::time::Instant::now();
     scrub(&log);
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// A name with a mark hides the rest of its line, so nothing around the value can save it.
+#[test]
+fn everything_after_a_named_secret_goes() {
+    for log in [
+        "x --password => hunter2",
+        "credentials: password => hunter2",
+        "api_key => password => hunter2",
+        "token => f(password=>hunter2)",
+        "x --token => hunter2",
+        "x --token Bearer hunter2",
+        "x --password Bearer abcDEF123hunter2abc",
+        "x --token $OLD --password hunter2",
+        "password: Bearer hunter2",
+        "API_TOKEN=Bearer hunter2",
+        "token: x, then hunter2",
+        "password: :hunter2",
+        "password:\u{a0}hunter2",
+        "password:hunter2",
+        "password:x hunter2",
+        "Token::new(\"a\", \"hunter2\")",
+        "Password ::new(\"hunter2\")",
+        "token := x hunter2",
+        "x --token bearer hunter2",
+        "x --token basic a hunter2",
+        "Password::new(\"hunter2\")",
+        "SecretString::from(\\\"hunter2\\\")",
+        "Token::<A>::parse(Some('hunter2'))",
+        "Token::of(a, b(\"hunter2\"))",
+    ] {
+        gone(log, "hunter2");
+    }
+    assert_eq!(
+        one("token: x y\nnext line"),
+        "token: <credential>\nnext line"
+    );
+    for text in [
+        "error: --token requires a value",
+        "token::x and signature::y",
+        "at signature::verify(key)",
+    ] {
+        assert_eq!(one(text), text);
+    }
+}
+
+/// A name and a mark at the end of a line hide the next line that is not blank.
+#[test]
+fn a_value_on_the_next_line_goes() {
+    for log in [
+        "password:\n  hunter2",
+        "password:\r\n\r\n  hunter2",
+        "password: |\n  hunter2",
+        "token: Bearer:\n  hunter2",
+        "password = \"\\\n  hunter2\"",
+        "credentials:\n  password:\n    hunter2",
+        "credentials:\n  registry:\n    hunter2",
+        "password: Some(\n    \"hunter2\",\n)",
+        "password: Some(\n    'hunter2',\n)",
+        "token = Token(\n    Inner {\n        \"hunter2\"",
+        "let p = Some(Password::new(\n    \"hunter2\",",
+        "password:\rhunter2",
+    ] {
+        gone(log, "hunter2");
+    }
+    // Without a mark on its own line, a name says nothing about the next one.
+    // Below an open bracket, a line without a quote explains the source.
+    for log in [
+        "input not supplied: token\n=== next",
+        "3 | fn a(token: &str) {\n  |             ^^^^ expected `u8`",
+        "use signature::{\n    verify,",
+    ] {
+        assert_eq!(one(log).lines().last(), log.lines().last());
+    }
+    let log = "token:\n  a\n  b: c\n";
+    assert_eq!(one(log), "token:\n  <credential>\n  b: c\n");
+}
+
+/// A value counts once, also when an earlier rule has masked it.
+#[test]
+fn a_named_secret_counts_once() {
+    for between in [" ", "\n  "] {
+        let log = format!("token:{between}ghp_{}", "aB3".repeat(12));
+        assert_eq!(scrub(&log).1.credentials, 1, "{log}");
+    }
+}
+
+/// What the rule costs: harmless text after such a name goes too.
+#[test]
+fn harmless_text_after_a_secrets_name_goes_too() {
+    for (log, left) in [
+        (
+            "error: unexpected token: `}`",
+            "error: unexpected token: <credential>",
+        ),
+        ("Token => Kind::Ident,", "Token => <credential>"),
+        ("oauth token: status 403", "oauth token: <credential>"),
+        ("if token == expected {", "if token =<credential>"),
+    ] {
+        assert_eq!(one(log), left);
+    }
+}
+
+/// Lines the by-line rules alone let through and the by-value rules hide.
+#[test]
+fn a_mark_or_a_token_on_the_next_line_goes() {
+    for log in [
+        "password\n: hunter2",
+        "password\n=\nhunter2",
+        "password\n = hunter2",
+        "password\n => hunter2",
+        "password\n::new(\"hunter2\")",
+        "\"token\"\n: \"hunter2\"",
+        "DB_PASSWORD\n: x::new(\n    \"hunter2\")",
+        "password\n: Some('hunter2')",
+        "token => password\n => hunter2",
+        "token => password => hunter2",
+    ] {
+        gone(log, "hunter2");
+    }
+    for log in [
+        "Bearer\nabcDEF123hunter2abc",
+        "password=password Bearer\nabcDEF123hunter2abc",
+        "password: Bearer Bearer\n: abcDEF123hunter2abc",
+        "password --token Bearer\nabcDEF123hunter2abc",
+        "token: Bearer\r\n  abcDEF123hunter2abc",
+    ] {
+        gone(log, "hunter2");
+    }
+}
+
+/// No set of rules may let through what another one hides, in any order of names and marks.
+#[test]
+fn what_one_set_of_rules_hides_stays_hidden() {
+    let names = ["password", "token", "--token", "\"token\"", "Bearer", "sig"];
+    let marks = [
+        " ",
+        "=",
+        ": ",
+        " => ",
+        ": \"",
+        " Bearer ",
+        "::new(\"",
+        ":\n  ",
+        "\n: ",
+        "\n=\n",
+        "\n => ",
+        "\n::new(\"",
+        " Bearer\n",
+        ": Some(\n  \"",
+        ": <",
+        "\r\n",
+    ];
+    let secrets = [
+        "hunter2",
+        "abcDEF123hunter2abc",
+        "=hunter2x",
+        "two hunter2 w",
+    ];
+    let (mut tried, mut hidden) = (0, 0);
+    for (a, m) in names.iter().flat_map(|a| marks.map(|m| (a, m))) {
+        for (b, n) in names.iter().flat_map(|b| marks.map(|n| (b, n))) {
+            for secret in secrets {
+                let log = format!("{a}{m}{b}{n}{secret} é");
+                let shown = |text: &str| text.contains("hunter2");
+                let sets = [hide_lines(&log), hide_values(&log), hide_alone(&log)];
+                assert!(
+                    sets.iter()
+                        .all(|s| s.lines().count() == log.lines().count())
+                );
+                tried += 1;
+                if !sets.iter().all(|s| shown(s)) {
+                    hidden += 1;
+                    let all = named_secrets(&log, &mut 0);
+                    assert!(!shown(&all), "{log:?} -> {all:?}");
+                }
+            }
+        }
+    }
+    assert!(hidden > tried / 2, "{hidden} of {tried}");
+}
+
+/// A name inside a value cuts it short; the rules for unnamed values still have to see it whole.
+#[test]
+fn a_name_inside_a_random_value_does_not_save_it() {
+    gone(
+        "sha256:Zk3vQ9xT7bLm2RpW8sYc4HnD6fGjA1eUabcdeftoken==",
+        "Zk3vQ9",
+    );
+    gone("api_key/abcDEF123hunter2abccredentials==", "hunter2");
+}
+
+/// The line goes from the first difference on, never through the middle of a mask.
+#[test]
+fn only_what_both_versions_show_stays() {
+    for (a, b, both) in [
+        ("a é b", "a é b", "a é b"),
+        ("a é <credential>", "a é b", "a é <credential>"),
+        ("a <credential>", "a <b", "a <credential>"),
+        ("a <credential> b", "a <credential>", "a <credential>"),
+        (
+            "a <credential> b c",
+            "a <credential> b <credential>",
+            "a <credential> b <credential>",
+        ),
+        ("a é\r", "a è\r", "a <credential>\r"),
+    ] {
+        assert_eq!(shown_in_both(a, b), both);
+        assert_eq!(shown_in_both(b, a), both);
+    }
+    let (s, n) = scrub("<credential> password=hunter2 x");
+    assert_eq!((s.contains("hunter2"), n.credentials), (false, 1), "{s}");
 }

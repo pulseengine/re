@@ -6,7 +6,7 @@
 //! - the user's name in home paths, and the runner and machine names the runner prints;
 //! - e-mail addresses, IP addresses, and host names outside [`PUBLIC_HOSTS`].
 //!
-//! Not found: a host name of one word outside a URL, and a short secret that nothing names.
+//! It does not recognise every form of secret.
 //!
 //! Digests marked `sha256:` stay: a checksum mismatch cannot be diagnosed without them.
 //! Every other long hex string goes, commit ids included, because a secret can be hex too.
@@ -76,13 +76,36 @@ const SECRET: &str = concat!(
     r"(?:secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|signature)",
     r"[\w-]*"
 );
+/// Everything after a secret's name and a mark (`=`, `:=`, `=>`, `:`), to the end of the line:
+/// no rule then has to know where the value ends or what stands around it. This also masks
+/// harmless text (`let token = parse(x)`). A second colon makes the name part of a Rust path
+/// (`signature::keyless`), which stays, up to a quoted argument (`Password::new("x")`).
+static NAMED: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    let name = format!(r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?[^\S\r\n]*"#);
+    [
+        re(&format!(
+            r"{name}(?:(?:=>|:=|=)[^\S\r\n]*|:[^\S\r\n]+))(\S[^\r\n]*)"
+        )),
+        re(&format!(r"{name}:)([^\s:][^\r\n]*)")),
+        re(&format!(
+            r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?[^\S\r\n]*::[^\s"'(]*(?:\([^\r\n"'(]*)+\\*["'])([^\r\n]+)"#
+        )),
+    ]
+});
+/// A line whose secret can be on the next one: it ends in a secret's name (or `bearer`) and a
+/// mark, with at most a quote or a YAML block sign after it; or in an open bracket somewhere
+/// after them (`password: Some(`), which the group holds.
+static NAME_LAST: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)(?:{PASSWORD}|{SECRET}|\bbearer)\\*["']?\s*(?:=>|:=|[:=])(?:\s*["'\\]*(?:[|>][+-]?)?|.*([(\[{{])[\s"'`\\]*)$"#
+    ))
+});
 /// What may stand between a name and its value.
 const IS: &str = r"(?:=>|:=|[:=])\s*";
-/// Values named as a secret, whatever they look like. A quoted value goes up to its quote, also
-/// inside a wrapper (`Some("x")`), and one after `=` up to the next space. After a colon, a secret that is not a
-/// password needs eight characters, so `unexpected token: x` stays; a second colon makes it a
-/// Rust path (`signature::keyless`).
-static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+/// The value itself, by the form it is written in: in quotes, also inside a wrapper
+/// (`Some("x")`); after `=`; after a password's colon; after another secret's colon, from eight
+/// characters on.
+static VALUES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let name = format!(r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?\s*"#);
     vec![
         re(&format!(r#"{name}{IS}(?:[\w:]+\(\s*)*\\*")[^"\r\n]+"#)),
@@ -92,7 +115,6 @@ static NAMED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(&format!(
             r#"(?i)({SECRET}\\*["']?\s*:\s*)[^\s"'`<:]\S{{7,}}"#
         )),
-        re(r#"(?i)(\b(?:key|sig)=)[^\s"'<=]\S{7,}"#),
     ]
 });
 /// `token => x`, without quotes. Unless the name is a password's, a path, a call or a value
@@ -102,11 +124,25 @@ static ARROW: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?i)((?:{PASSWORD}|{SECRET})\\*["']?\s*=>\s*)([^\s"'<=>{{]\S*)"#
     ))
 });
+/// A password after `=>`, whatever name stands before it (`token => password => x`).
+static PASSWORD_ARROW: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)({PASSWORD}\\*["']?\s*=>\s*)[^\s"'<=>{{]\S*"#
+    ))
+});
+/// `key=x` and `sig=x`, as in a signed URL: the names are too common for the rule above.
+static SHORT_NAME: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)(\b(?:key|sig)=)[^\s"'<=]\S{7,}"#));
 /// `--token x`, on one line. The name of a variable (`"$TOKEN"`) is no secret and stays, and
 /// so does a short plain word after a flag that is not a password's (`--token requires a value`).
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
         r#"(?i)(--(?:[\w-]*-)?(?:{PASSWORD}|{SECRET})[ \t]+)("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s"'<-]\S*|-[^\s-]\S{{3,}})"#
+    ))
+});
+/// What follows a flag's masked value: `--token Bearer x` has its secret there.
+static AFTER_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?i)(--(?:[\w-]*-)?(?:{PASSWORD}|{SECRET})[ \t]+<credential>)[^\r\n]+"
     ))
 });
 static VARIABLE: LazyLock<Regex> =
@@ -164,7 +200,24 @@ pub fn scrub(log: &str) -> (String, Counts) {
     for whole in [&TOKEN, &UUID] {
         s = replace(whole, &s, &mut n.credentials, |_| Some(MASK.into()));
     }
-    s = named_secrets(s, &mut n.credentials);
+    // The rest reads what the names leave, and could miss a value that a name cut short. So it
+    // also runs on the text the by-value rules alone leave, and only what both show stays.
+    let values = without_unnamed(hide_values(&s), &mut Counts::default());
+    s = named_secrets(&s, &mut n.credentials);
+    s = without_unnamed(s, &mut n);
+    let mut out = String::with_capacity(s.len());
+    for (a, b) in s.split('\n').zip(values.split('\n')) {
+        let line = shown_in_both(a, b);
+        n.credentials += marks(&line).saturating_sub(marks(a));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.pop();
+    (AFTER_FLAG.replace_all(&out, "$1").into_owned(), n)
+}
+
+/// `s` without what is recognised by its own shape, once the named secrets are gone.
+fn without_unnamed(mut s: String, n: &mut Counts) -> String {
     s = replace(&EMAIL, &s, &mut n.emails, |_| Some("<email>".into()));
     s = replace(&HOME, &s, &mut n.home_paths, |c| {
         Some(format!("{}<user>", &c[1]))
@@ -207,14 +260,108 @@ pub fn scrub(log: &str) -> (String, Counts) {
         });
         (!code && !is_public(host)).then(|| format!("<host>{}", &c[2]))
     });
-    (s, n)
+    s
 }
 
-/// `s` without the values that something next to them names as a secret.
-fn named_secrets(mut s: String, count: &mut usize) -> String {
-    for named in NAMED.iter() {
-        s = replace(named, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
+/// `s` without the lines that hold the value of a [`NAME_LAST`]: the next one that is not blank
+/// after a mark; after an open bracket only if it holds a quote, because the lines below a
+/// source line in a compiler's message explain it.
+fn values_on_the_next_line(s: &str, count: &mut usize) -> String {
+    #[derive(PartialEq)]
+    enum Next {
+        Free,
+        Value,
+        Quoted,
     }
+    let mut out = String::with_capacity(s.len());
+    let mut next = Next::Free;
+    for line in s.split_inclusive(['\n', '\r']) {
+        let text = line.trim();
+        if text.is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        let value = next == Next::Value || next == Next::Quoted && text.contains(['"', '\'']);
+        if value && text != MASK {
+            *count += 1;
+            out.push_str(&line.replacen(text, MASK, 1));
+        } else {
+            out.push_str(line);
+        }
+        // Also below a line of its own: `credentials:`, `registry:`, then the value.
+        next = match NAME_LAST.captures(text) {
+            Some(c) if c.get(1).is_none() => Next::Value,
+            Some(_) => Next::Quoted,
+            None if next == Next::Free => Next::Free,
+            None if text.ends_with([':', '=']) => Next::Value,
+            None if text.ends_with(['(', '[', '{']) => Next::Quoted,
+            None => Next::Free,
+        };
+    }
+    out
+}
+
+/// `s` without the values that something next to them names as a secret. Each set of rules reads
+/// the same text, and what any of them hides goes. Run one after the other, the first could take
+/// away the name the next one looks for.
+fn named_secrets(s: &str, count: &mut usize) -> String {
+    let (lines, values, alone) = (hide_lines(s), hide_values(s), hide_alone(s));
+    let mut out = String::with_capacity(s.len());
+    // No set changes the number of lines.
+    let others = values.split('\n').zip(alone.split('\n'));
+    for ((plain, a), (b, c)) in s.split('\n').zip(lines.split('\n')).zip(others) {
+        let line = hidden_in_either(plain, &hidden_in_either(plain, a, b), c);
+        *count += marks(&line).saturating_sub(marks(plain));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.pop();
+    out
+}
+
+fn marks(text: &str) -> usize {
+    text.matches(MASK).count()
+}
+
+/// The line `plain` without what is hidden in `a` or in `b`.
+fn hidden_in_either(plain: &str, a: &str, b: &str) -> String {
+    if b == plain {
+        a.into()
+    } else if a == plain {
+        b.into()
+    } else {
+        shown_in_both(a, b)
+    }
+}
+
+/// What two versions of a line both show: the line up to the first difference, then a mask.
+fn shown_in_both(a: &str, b: &str) -> String {
+    if a == b {
+        return a.into();
+    }
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y);
+    let mut same: usize = same.map(|(c, _)| c.len_utf8()).sum();
+    // Not through the middle of a mask.
+    if let Some(at) = a[..same].rfind('<') {
+        let cut = |s: &str| s[at..].starts_with(MASK) && at + MASK.len() > same;
+        if cut(a) || cut(b) {
+            same = at;
+        }
+    }
+    let kept = a[..same].trim_end_matches('\r');
+    let mask = if kept.ends_with(MASK) { "" } else { MASK };
+    let end = if a.ends_with('\r') { "\r" } else { "" };
+    format!("{kept}{mask}{end}")
+}
+
+/// By value: each form a value is written in has its own rule.
+fn hide_values(s: &str) -> String {
+    let count = &mut 0;
+    let mut s = s.to_string();
+    for value in VALUES.iter() {
+        s = replace(value, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
+    }
+    s = replace(&SHORT_NAME, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
     s = replace(&FLAG, &s, count, |c| {
         let word = c[2].len() <= 10 && c[2].chars().all(|c| c.is_ascii_lowercase());
         let stays = word && !is_password(&c[1]) || VARIABLE.is_match(&c[2]);
@@ -224,10 +371,41 @@ fn named_secrets(mut s: String, count: &mut usize) -> String {
         let code = c[2].len() < 8 || c[2].contains("::") || c[2].contains('(');
         (is_password(&c[1]) || !code).then(|| format!("{}{MASK}", &c[1]))
     });
-    replace(&BEARER, &s, count, |c| {
+    hide_bearers(&s)
+}
+
+/// What needs no other rule to run before it: a password after `=>`, and a bearer token.
+fn hide_alone(s: &str) -> String {
+    let s = replace(&PASSWORD_ARROW, s, &mut 0, |c| {
+        Some(format!("{}{MASK}", &c[1]))
+    });
+    hide_bearers(&s)
+}
+
+fn hide_bearers(s: &str) -> String {
+    replace(&BEARER, s, &mut 0, |c| {
         c[2].contains(|c: char| c.is_ascii_digit())
             .then(|| format!("{}{MASK}", &c[1]))
     })
+}
+
+/// By line: a name and a mark hide the rest of their line, or the next one.
+fn hide_lines(s: &str) -> String {
+    let count = &mut 0;
+    let mut s = values_on_the_next_line(s, count);
+    for named in NAMED.iter() {
+        s = replace(named, &s, count, |c| {
+            (&c[2] != MASK).then(|| format!("{}{MASK}", &c[1]))
+        });
+    }
+    s = replace(&SHORT_NAME, &s, count, |c| Some(format!("{}{MASK}", &c[1])));
+    s = replace(&FLAG, &s, count, |c| {
+        let scheme = matches!(&c[2], "bearer" | "basic");
+        let word = c[2].len() <= 10 && c[2].chars().all(|c| c.is_ascii_lowercase()) && !scheme;
+        let stays = word && !is_password(&c[1]) || VARIABLE.is_match(&c[2]);
+        (!stays).then(|| format!("{}{MASK}", &c[1]))
+    });
+    hide_bearers(&s)
 }
 
 fn is_password(name: &str) -> bool {

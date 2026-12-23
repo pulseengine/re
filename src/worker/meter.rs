@@ -208,11 +208,12 @@ impl Meter {
     }
 }
 
-/// The last request the provider counted: what it sent, and its prompt tokens.
+/// The last request the provider counted: its messages, everything else but the output limit
+/// (tools, settings), and its prompt tokens.
 #[derive(Debug, Clone)]
 pub struct Counted {
     messages: Vec<Value>,
-    tools: Value,
+    other: Value,
     tokens: u64,
 }
 
@@ -220,17 +221,28 @@ impl Counted {
     pub fn new(body: &Value, tokens: u64) -> Self {
         Self {
             messages: body["messages"].as_array().cloned().unwrap_or_default(),
-            tools: body["tools"].clone(),
+            other: other(body),
             tokens,
         }
     }
 }
 
+/// `body` without its messages and its output limit, which change from request to request.
+fn other(body: &Value) -> Value {
+    let mut rest = body.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        fields.remove("messages");
+        fields.remove("max_tokens");
+    }
+    rest
+}
+
 /// The most prompt tokens `body` can have: a token is at least one byte. When it repeats every
-/// message of `last` and its tools, only the messages after those are counted by their bytes.
+/// message of `last` and all its settings, only the messages after those are counted by their
+/// bytes.
 pub fn most_input(body: &Value, last: Option<&Counted>) -> u64 {
     let bytes = body.to_string().len() as u64;
-    let new = last.filter(|l| l.tools == body["tools"]).and_then(|l| {
+    let new = last.filter(|l| l.other == other(body)).and_then(|l| {
         let messages = body["messages"].as_array()?;
         let rest = messages.strip_prefix(l.messages.as_slice())?;
         let rest: usize = rest.iter().map(|m| m.to_string().len()).sum();

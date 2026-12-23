@@ -706,3 +706,26 @@ fn a_hidden_path_ends_at_a_name() {
     let shown = without_path(text, "/home/alice/re");
     assert_eq!(shown, "./x <dir>/remote/y \".\"");
 }
+
+/// An error's token count is no bound for a later request that repeats its messages.
+#[tokio::test]
+async fn only_a_success_is_remembered_as_counted() {
+    let (url, _) = upstream_with(Duration::ZERO, SSE_USAGE).await;
+    assert!(metered_run(url, 100.0, 1).await.1.last.is_some());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut [0u8; 8192]).await;
+        let body = r#"{"usage":{"prompt_tokens":0,"completion_tokens":0}}"#;
+        let len = body.len();
+        let head = format!(
+            "HTTP/1.1 500 Oops\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+    });
+    let (statuses, host) = metered_run(url, 100.0, 1).await;
+    assert_eq!(statuses, vec![500]);
+    assert!(host.last.is_none());
+}

@@ -304,7 +304,9 @@ impl Host {
         if let Some(m) = self.meter.as_mut() {
             m.account(status, &text, whole);
         }
+        // An error's count says nothing about what a later request can cost.
         self.last = sent
+            .filter(|_| (200..300).contains(&status))
             .zip(usage_of(&text))
             .map(|(body, (input, _))| Counted::new(&body, input));
         Ok((status, text))

@@ -258,7 +258,8 @@ artifacts:
     status: draft
     description: >
       The worker shall replace credentials (known token shapes, long high-entropy strings,
-      Authorization headers), home paths, host names outside a public allow list, IP
+      Authorization headers, and the rest of a line, or the next line, after a name and a mark that call
+      it a secret), home paths, host names outside a public allow list, IP
       addresses and e-mail addresses before logs enter the workspace, and record the count
       per class in the result.
     fields:

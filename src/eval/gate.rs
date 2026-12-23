@@ -180,8 +180,8 @@ fn unmarked(line: &str) -> (&str, bool) {
 const MIN_COPIED: (usize, usize) = (12, 40);
 
 /// `answer` without the lines it quotes: those after a `>`, and those that are a whole line of
-/// `log`, or a long piece of one, however they are marked. A log line inside a sentence of the
-/// model's own stays.
+/// `log`, or a long piece of one, bare or behind the marks [`unmarked`] and the list below know.
+/// Any other log line stays.
 pub fn without_quotes(answer: &str, log: &str) -> String {
     let lines: std::collections::HashSet<&str> = log.lines().map(|l| unmarked(l).0).collect();
     let mut fenced = false;
