@@ -35,7 +35,8 @@ currency = "EUR"            # the prices' and the limits' currency
 ```
 
 - **What leaves the Mac:** what the agent reads in the project goes to the provider. `re` says so
-  before every session and starts only when you press `y`.
+  before every session and starts only when you press `y`. That includes any secret the agent
+  happens to read, for example in a `.env` file that is committed to the project.
 - **The key** stays with the part of `re` outside the session, which adds it to each request. `re`
   takes it from a file only, never from a variable.
 - **The cost:** before each request `re` takes the most it can cost from both limits, and
