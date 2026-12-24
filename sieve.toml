@@ -4,7 +4,8 @@ schema = "sieve.config.v1"
 # hand-listed paths are read by tests or the build without Cargo naming them.
 [class.build]
 cargo = ["Cargo.toml"]
-hand = ["tests/"]
+# Cargo.toml until the next sieve release, see [run_all]
+hand = ["Cargo.toml", "tests/"]
 true_inputs = ["src/main.rs"]
 
 # HAND-MAINTAINED: files that no gated job reads. The rivet job and the
@@ -18,3 +19,33 @@ prefixes = ["artifacts/", "ci-controls/"]
 [workflows.job_outputs]     # HAND-MAINTAINED: job -> the classes it reads
 ci = ["build"]
 zwinger = ["build"]
+
+# Until the next sieve release every change runs every job. Cargo.toml is not
+# listed because every class claims it (check-graph needs one such file).
+[run_all]
+prefixes = [
+  "LICENSE",
+  ".github/",
+  "architecture/",
+  "artifacts/",
+  "assets/",
+  "ci-controls/",
+  "docs/",
+  "eval/",
+  "scripts/",
+  "src/",
+  "tests/",
+]
+suffixes = [".md"]
+files = [
+  ".gitignore",
+  "Cargo.lock",
+  "LICENSE",
+  "NOTICE",
+  "ci-controls.toml",
+  "names-patterns.txt",
+  "plant-guard.toml",
+  "rivet.yaml",
+  "varve-realms.toml",
+  "varve.toml",
+]
